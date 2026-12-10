@@ -19,26 +19,64 @@ const (
 	deviceTree   = "DeviceTree.d27ap.im4p"
 )
 
-// install makes a root ikernel boots out of the downloaded members, in `root`, which must
-// not exist yet or be what an interrupted install left (it is started over).
+// install makes a root ikernel boots out of the downloaded members (or directly out of a
+// local IPSW), in `root`, which must not exist yet or be what an interrupted install left
+// (it is started over).
 func install(args []string) error {
 	fl := flag.NewFlagSet("install", flag.ExitOnError)
-	firmware := fl.String("firmware", "", "directory of the downloaded members")
+	firmware := fl.String("firmware", "", "directory of the downloaded members (or key cache for -ipsw)")
+	ipswPath := fl.String("ipsw", "", "local IPSW archive to read directly")
+	ipswSock := fl.String("ipsw-sock", "", "abstract Unix socket name delivering an open IPSW fd")
 	root := fl.String("root", "", "the root to make")
 	ikernel := fl.String("ikernel", "", "ikernel, which runs the firmware's newfs_apfs for the disk")
 	keep := fl.Bool("keep", false, "keep the images afterwards")
 	fl.Parse(args)
-	if *firmware == "" || *root == "" || *ikernel == "" {
+	fromIPSW := *ipswPath != "" || *ipswSock != ""
+	if (*firmware == "" && !fromIPSW) || *root == "" || *ikernel == "" {
 		usage()
 	}
+
+	var src *ipswSource
+	var err error
+	if *ipswSock != "" {
+		src, err = openIPSWSock(*ipswSock)
+	} else if *ipswPath != "" {
+		src, err = openIPSWPath(*ipswPath)
+	}
+	if err != nil {
+		return err
+	}
+	if src != nil {
+		defer src.Close()
+	}
+
 	img := func(name string) string { return filepath.Join(*firmware, name) }
+	keyPath := func(name string) string {
+		if *firmware == "" {
+			return ""
+		}
+		return filepath.Join(*firmware, name+".key")
+	}
+	openSys := func() (*image, error) {
+		if src != nil {
+			return src.openImage(src.system, keyPath(systemImage))
+		}
+		return openImage(img(systemImage))
+	}
+	openCry := func() (*image, error) {
+		if src != nil {
+			return src.openImage(src.cryptex, keyPath(cryptexImage))
+		}
+		return openImage(img(cryptexImage))
+	}
+
 	if err := os.RemoveAll(*root); err != nil {
 		return err
 	}
 
 	// The System volume, with what restore leaves of the Data volume under private/var.
 	step("system")
-	im, err := openImage(img(systemImage))
+	im, err := openSys()
 	if err != nil {
 		return err
 	}
@@ -51,7 +89,7 @@ func install(args []string) error {
 
 	// The OS cryptex, where the System volume's System/Cryptexes/OS points.
 	step("cryptex")
-	im, err = openImage(img(cryptexImage))
+	im, err = openCry()
 	if err != nil {
 		return err
 	}
@@ -72,8 +110,18 @@ func install(args []string) error {
 	if err := os.MkdirAll(filepath.Dir(reg), 0o755); err != nil {
 		return err
 	}
-	if err := makeRegistry(img(deviceTree), reg); err != nil {
-		return fmt.Errorf("registry: %w", err)
+	if src != nil {
+		dtBytes, err := src.readDeviceTree()
+		if err != nil {
+			return fmt.Errorf("registry: %w", err)
+		}
+		if err := makeRegistryBytes(dtBytes, reg); err != nil {
+			return fmt.Errorf("registry: %w", err)
+		}
+	} else {
+		if err := makeRegistry(img(deviceTree), reg); err != nil {
+			return fmt.Errorf("registry: %w", err)
+		}
 	}
 
 	step("data")
@@ -87,7 +135,7 @@ func install(args []string) error {
 			return err
 		}
 	}
-	if !*keep {
+	if !fromIPSW && !*keep {
 		for _, name := range []string{systemImage, cryptexImage} {
 			os.Remove(img(name))
 			os.Remove(img(name) + ".key")

@@ -31,6 +31,7 @@
     <string name="device_storage">Free storage</string>
     <string name="device_storage_ok">%1$s free</string>
     <string name="device_storage_low">%1$s free: %2$s are needed. Free some space, then check again.</string>
+    <string name="device_storage_local">%1$s free: downloading needs %2$s, but you can still install from a local IPSW file.</string>
     <string name="device_storage_installed">%1$s free (the firmware is installed)</string>
     <string name="device_unsupported">This device cannot run iOS.</string>
 
@@ -70,6 +71,8 @@
     <string name="firmware_installed">The firmware is installed.</string>
     <string name="firmware_metered">This is a metered connection (mobile data?). The download is %1$s.</string>
     <string name="firmware_download">Download</string>
+    <string name="firmware_pick_local">Select local IPSW</string>
+    <string name="firmware_pick_local_hint">Or pick a local IPSW file for %3$s iOS %1$s (%2$s) to unpack directly without downloading.</string>
     <string name="firmware_pause">Pause</string>
     <string name="firmware_resume">Continue</string>
     <string name="firmware_progress">%1$s of %2$s</string>

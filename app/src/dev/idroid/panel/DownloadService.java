@@ -10,6 +10,7 @@ import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
 import android.graphics.drawable.Icon;
+import android.net.Uri;
 import android.net.wifi.WifiManager;
 import android.os.Handler;
 import android.os.IBinder;
@@ -22,7 +23,9 @@ import android.os.PowerManager;
  * screen is off: they take a while.
  */
 public final class DownloadService extends Service {
-    static final String START = "dev.idroid.panel.download.START", PAUSE = "dev.idroid.panel.download.PAUSE";
+    static final String START = "dev.idroid.panel.download.START",
+            PAUSE = "dev.idroid.panel.download.PAUSE",
+            INSTALL_LOCAL = "dev.idroid.panel.download.INSTALL_LOCAL";
     private static final String CHANNEL = "download";
     private static final int NOTIFICATION = 1;
 
@@ -36,12 +39,19 @@ public final class DownloadService extends Service {
         c.startForegroundService(new Intent(c, DownloadService.class).setAction(START));
     }
 
+    static void startLocal(Context c, Uri ipswUri) {
+        c.startForegroundService(new Intent(c, DownloadService.class)
+                .setAction(INSTALL_LOCAL)
+                .setData(ipswUri)
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION));
+    }
+
     static void pause(Context c) {
         c.startService(new Intent(c, DownloadService.class).setAction(PAUSE));
     }
 
     static boolean running() {
-        return running != null;
+        return running != null || installing != null;
     }
 
     static boolean installing() {
@@ -57,8 +67,31 @@ public final class DownloadService extends Service {
             else stopSelf();
             return START_NOT_STICKY;
         }
+        if (INSTALL_LOCAL.equals(action)) {
+            final Uri ipswUri = intent.getData();
+            if (ipswUri == null) {
+                stopSelf();
+                return START_NOT_STICKY;
+            }
+            if (running != null || installing != null) return START_NOT_STICKY;
+            installing = new FirmwareInstall(this);
+            startForeground(NOTIFICATION, notification());
+            wake = getSystemService(PowerManager.class).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "iDroid:download");
+            wake.acquire();
+            new Thread(() -> {
+                installing.run(ipswUri);
+                main.post(() -> {
+                    installing = null;
+                    if (wake != null && wake.isHeld()) wake.release();
+                    stopForeground(STOP_FOREGROUND_REMOVE);
+                    stopSelf();
+                });
+            }, "firmware install").start();
+            main.postDelayed(update, 1000);
+            return START_NOT_STICKY;
+        }
         startForeground(NOTIFICATION, notification());
-        if (running != null) return START_NOT_STICKY;
+        if (running != null || installing != null) return START_NOT_STICKY;
         final FirmwareDownload d = new FirmwareDownload(this);
         running = d;
         wake = getSystemService(PowerManager.class).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "iDroid:download");
@@ -75,8 +108,8 @@ public final class DownloadService extends Service {
             }
             main.post(() -> {
                 running = null;
-                wake.release();
-                wifi.release();
+                if (wake != null && wake.isHeld()) wake.release();
+                if (wifi != null && wifi.isHeld()) wifi.release();
                 stopForeground(STOP_FOREGROUND_REMOVE);
                 stopSelf();
             });
@@ -88,7 +121,7 @@ public final class DownloadService extends Service {
     private final Runnable update = new Runnable() {
         @Override
         public void run() {
-            if (running == null) return;
+            if (running == null && installing == null) return;
             getSystemService(NotificationManager.class).notify(NOTIFICATION, notification());
             main.postDelayed(this, 1000);
         }

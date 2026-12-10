@@ -533,7 +533,12 @@ func makeRegistry(devicetree, out string) error {
 	if err != nil {
 		return err
 	}
+	return makeRegistryBytes(b, out)
+}
+
+func makeRegistryBytes(b []byte, out string) error {
 	if len(b) > 0 && b[0] == 0x30 {
+		var err error
 		if b, err = im4pPayload(b); err != nil {
 			return err
 		}

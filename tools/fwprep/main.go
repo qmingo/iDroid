@@ -57,7 +57,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, `usage: fwprep install -firmware DIR -root DIR -ikernel PATH
+	fmt.Fprintln(os.Stderr, `usage: fwprep install (-firmware DIR | -ipsw FILE | -ipsw-sock NAME) -root DIR -ikernel PATH
        fwprep ls IMAGE [PATH]
        fwprep extract IMAGE DEST [PATH]
        fwprep decrypt IMAGE.aea OUT

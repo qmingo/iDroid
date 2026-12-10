@@ -24,7 +24,7 @@ import (
 // concurrent reads; an apfs.Reader does not, so each goroutine takes one of its own.
 type image struct {
 	path   string
-	file   *os.File
+	closer io.Closer
 	source io.ReaderAt
 	size   int64
 }
@@ -42,20 +42,28 @@ func openImage(path string) (*image, error) {
 		f.Close()
 		return nil, err
 	}
-	img := &image{path: path, file: f, source: f, size: info.Size()}
+	return openImageReader(path, f, info.Size(), path+".key", f)
+}
+
+func openImageReader(name string, src io.ReaderAt, size int64, keyFile string, closer io.Closer) (*image, error) {
+	img := &image{path: name, closer: closer, source: src, size: size}
 	magic := make([]byte, 4)
-	if _, err := f.ReadAt(magic, 0); err == nil && string(magic) == "AEA1" {
-		key, err := archiveKey(f, img.size, path+".key")
+	if _, err := src.ReadAt(magic, 0); err == nil && string(magic) == "AEA1" {
+		key, err := archiveKey(src, size, keyFile)
 		if err != nil {
-			f.Close()
+			if closer != nil {
+				closer.Close()
+			}
 			return nil, err
 		}
 		// A few segments (1 MiB each) for every worker: the one it reads, and the ones
 		// beside it that small files and the metadata share.
-		r, err := aea.NewReader(f, img.size, key, (workers*8+32)<<20)
+		r, err := aea.NewReader(src, size, key, (workers*8+32)<<20)
 		if err != nil {
-			f.Close()
-			return nil, fmt.Errorf("%s: %w", path, err)
+			if closer != nil {
+				closer.Close()
+			}
+			return nil, fmt.Errorf("%s: %w", name, err)
 		}
 		img.source, img.size = r, r.Size()
 	}
@@ -70,7 +78,12 @@ func (img *image) reader() (*apfs.Reader, error) {
 	return r, nil
 }
 
-func (img *image) Close() error { return img.file.Close() }
+func (img *image) Close() error {
+	if img.closer == nil {
+		return nil
+	}
+	return img.closer.Close()
+}
 
 // archiveKey is the symmetric key of an AEA archive: unwrapped with the private key that
 // Apple's key server publishes at the URL in the archive's metadata. The private key (a
@@ -81,9 +94,11 @@ func archiveKey(f io.ReaderAt, size int64, keyFile string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if pem, err := os.ReadFile(keyFile); err == nil && len(pem) > 0 {
-		if key, err := md.SymmetricKey(pem); err == nil {
-			return key, nil
+	if keyFile != "" {
+		if pem, err := os.ReadFile(keyFile); err == nil && len(pem) > 0 {
+			if key, err := md.SymmetricKey(pem); err == nil {
+				return key, nil
+			}
 		}
 	}
 	keys, err := md.GetPrivateKey(nil)
@@ -95,7 +110,10 @@ func archiveKey(f io.ReaderAt, size int64, keyFile string) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
-		os.WriteFile(keyFile, pem, 0o600) // a cache: without it, the next try fetches again
+		if keyFile != "" {
+			_ = os.MkdirAll(filepath.Dir(keyFile), 0o755)
+			_ = os.WriteFile(keyFile, pem, 0o600) // a cache: without it, the next try fetches again
+		}
 		return key, nil
 	}
 	return nil, fmt.Errorf("no private key for the archive")

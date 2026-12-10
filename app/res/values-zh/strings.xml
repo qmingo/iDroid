@@ -29,6 +29,7 @@
     <string name="device_storage">可用存储</string>
     <string name="device_storage_ok">可用 %1$s</string>
     <string name="device_storage_low">可用 %1$s，需要 %2$s。请清理空间后重新检测。</string>
+    <string name="device_storage_local">可用 %1$s：在线下载需要 %2$s，但仍可直接选择本地 IPSW 文件安装。</string>
     <string name="device_storage_installed">可用 %1$s（固件已安装）</string>
     <string name="device_unsupported">这台设备无法运行 iOS。</string>
 
@@ -68,6 +69,8 @@
     <string name="firmware_installed">固件已安装。</string>
     <string name="firmware_metered">当前是计费网络（移动数据？），下载量为 %1$s。</string>
     <string name="firmware_download">下载</string>
+    <string name="firmware_pick_local">选择本地 IPSW</string>
+    <string name="firmware_pick_local_hint">也可以直接选择已下载好的 %3$s iOS %1$s（%2$s）IPSW 文件，原地解包无需重复下载。</string>
     <string name="firmware_pause">暂停</string>
     <string name="firmware_resume">继续</string>
     <string name="firmware_progress">%1$s / %2$s</string>

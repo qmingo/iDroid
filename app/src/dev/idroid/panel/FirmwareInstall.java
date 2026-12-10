@@ -3,12 +3,20 @@
 package dev.idroid.panel;
 
 import android.content.Context;
+import android.net.LocalServerSocket;
+import android.net.LocalSocket;
+import android.net.Uri;
+import android.os.ParcelFileDescriptor;
 import android.util.Log;
 
 import java.io.BufferedReader;
 import java.io.File;
+import java.io.FileDescriptor;
 import java.io.IOException;
 import java.io.InputStreamReader;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * The downloaded firmware made into the root iOS boots: libfwprep.so (tools/fwprep, a
@@ -70,8 +78,17 @@ final class FirmwareInstall {
         if (p != null) p.destroy();
     }
 
-    /** Runs the install to its end; returns whether the root is in place. */
+    /** Runs the install from downloaded members; returns whether the root is in place. */
     boolean run() {
+        return run(null);
+    }
+
+    /**
+     * Runs the install to its end; when `ipswUri` is non-null, reads the firmware members
+     * directly out of that local IPSW archive via a Unix socket fd transfer (no copy).
+     * Returns whether the root is in place.
+     */
+    boolean run(Uri ipswUri) {
         status.phase = Phase.RUNNING;
         status.step = -1;
         status.done = 0;
@@ -80,11 +97,45 @@ final class FirmwareInstall {
         File home = Kernel.home(context), root = new File(home, "root"), staging = staging(context);
         String libs = context.getApplicationInfo().nativeLibraryDir;
         String lastError = null;
+        ParcelFileDescriptor pfd = null;
+        LocalServerSocket server = null;
+        Thread fdSender = null;
+        String sockName = null;
+        AtomicBoolean fdSent = new AtomicBoolean();
         try {
-            ProcessBuilder b = new ProcessBuilder(libs + "/libfwprep.so", "install",
-                    "-firmware", FirmwareDownload.dir(context).getPath(),
-                    "-root", staging.getPath(),
-                    "-ikernel", libs + "/libikernel.so")
+            if (ipswUri != null) {
+                pfd = context.getContentResolver().openFileDescriptor(ipswUri, "r");
+                if (pfd == null) throw new IOException("cannot open selected file");
+                sockName = "dev.idroid.panel.ipsw." + android.os.Process.myPid() + "." + System.nanoTime();
+                server = new LocalServerSocket(sockName);
+                final LocalServerSocket srv = server;
+                final ParcelFileDescriptor fdHolder = pfd;
+                fdSender = new Thread(() -> {
+                    try (LocalSocket client = srv.accept()) {
+                        fdSent.set(true);
+                        client.setFileDescriptorsForSend(new FileDescriptor[] {fdHolder.getFileDescriptor()});
+                        client.getOutputStream().write(1);
+                        client.getOutputStream().flush();
+                    } catch (IOException e) {
+                        if (!stopped) Log.w(TAG, "ipsw fd transfer: " + e.getMessage());
+                    }
+                }, "ipsw-fd-sender");
+                fdSender.start();
+            }
+            List<String> cmd = new ArrayList<>();
+            cmd.add(libs + "/libfwprep.so");
+            cmd.add("install");
+            cmd.add("-firmware");
+            cmd.add(FirmwareDownload.dir(context).getPath());
+            if (sockName != null) {
+                cmd.add("-ipsw-sock");
+                cmd.add(sockName);
+            }
+            cmd.add("-root");
+            cmd.add(staging.getPath());
+            cmd.add("-ikernel");
+            cmd.add(libs + "/libikernel.so");
+            ProcessBuilder b = new ProcessBuilder(cmd)
                     .directory(home)
                     .redirectError(new File(home, "fwprep.log"));
             process = b.start();
@@ -125,9 +176,10 @@ final class FirmwareInstall {
             if (exit != 0 || !finished) throw new IOException(lastError != null ? lastError : "fwprep exited with " + exit);
             if (root.exists() && !deleteTree(root)) throw new IOException("cannot remove the old " + root);
             if (!staging.renameTo(root)) throw new IOException("cannot rename " + staging);
+            if (ipswUri != null) FirmwareDownload.delete(context);  // drop any partial online download
             status.done = TOTAL;
             status.phase = Phase.DONE;
-            Log.i(TAG, "firmware installed");
+            Log.i(TAG, "firmware installed" + (ipswUri != null ? " (local IPSW)" : ""));
             return true;
         } catch (IOException | InterruptedException | RuntimeException e) {
             Log.e(TAG, "firmware install failed (files/fwprep.log)", e);
@@ -136,6 +188,31 @@ final class FirmwareInstall {
             return false;
         } finally {
             process = null;
+            if (server != null) {
+                try {
+                    server.close();
+                } catch (IOException ignored) {
+                }
+                if (!fdSent.get() && sockName != null) {
+                    try (LocalSocket wake = new LocalSocket()) {
+                        wake.connect(new android.net.LocalSocketAddress(sockName));
+                    } catch (IOException ignored) {
+                    }
+                }
+            }
+            if (fdSender != null) {
+                try {
+                    fdSender.join(1000);
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            if (pfd != null) {
+                try {
+                    pfd.close();
+                } catch (IOException ignored) {
+                }
+            }
         }
     }
 

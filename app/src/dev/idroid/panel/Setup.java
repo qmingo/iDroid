@@ -34,6 +34,8 @@ final class Setup {
      * download, the images it holds and the files unpacked from them, at the most at once.
      */
     static final long STORAGE_NEEDED = 50_000_000_000L;
+    /** Free storage needed when unpacking directly from an already-downloaded local IPSW. */
+    static final long STORAGE_NEEDED_LOCAL = 35_000_000_000L;
     /** Less memory than an 8 GB device reports (part of it is the kernel's and the GPU's). */
     static final long MEMORY_RECOMMENDED = 7L << 30;
     /** The processor's features ikernel needs (README): LSE atomics, RCpc, JSCVT, PAuth. */
@@ -119,6 +121,12 @@ final class Setup {
     /** For testing the guide on a device without the room: a file `setup-ignore-space` beside the root. */
     static boolean storageOk(Context c) {
         return Kernel.hasFirmware(c) || freeStorage(c) >= STORAGE_NEEDED
+                || new File(Kernel.home(c), "setup-ignore-space").exists();
+    }
+
+    /** Enough space to unpack directly from a local IPSW without downloading another copy. */
+    static boolean localStorageOk(Context c) {
+        return Kernel.hasFirmware(c) || freeStorage(c) >= STORAGE_NEEDED_LOCAL
                 || new File(Kernel.home(c), "setup-ignore-space").exists();
     }
 

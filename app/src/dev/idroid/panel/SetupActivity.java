@@ -41,6 +41,7 @@ public final class SetupActivity extends Activity {
 
     private static final int WHITE = 0xFFF5F5F7, GREY = 0xFF8E8E93, GREEN = 0xFF3DDC84, AMBER = 0xFFFFB340,
             RED = 0xFFFF453A, CARD = 0xFF1C1C1E;
+    private static final int REQ_NOTIF = 1, REQ_IPSW = 2;
 
     private Step step = Step.WELCOME;
     private final Handler main = new Handler(Looper.getMainLooper());
@@ -197,12 +198,14 @@ public final class SetupActivity extends Activity {
                 memOk ? GREEN : AMBER);
 
         boolean storage = Setup.storageOk(this);
-        ok &= storage;
+        boolean localStorage = Setup.localStorageOk(this);
+        ok &= localStorage;
         String free = Setup.bytes(Setup.freeStorage(this));
         item(R.string.device_storage, Kernel.hasFirmware(this) ? getString(R.string.device_storage_installed, free)
                 : storage ? getString(R.string.device_storage_ok, free)
+                : localStorage ? getString(R.string.device_storage_local, free, Setup.bytes(Setup.STORAGE_NEEDED))
                 : getString(R.string.device_storage_low, free, Setup.bytes(Setup.STORAGE_NEEDED)),
-                storage ? GREEN : RED);
+                storage ? GREEN : localStorage ? AMBER : RED);
 
         if (!ok) {
             boolean onlySpace = missing == null && kernel;
@@ -336,9 +339,10 @@ public final class SetupActivity extends Activity {
         String total = Setup.bytes(FirmwareDownload.TOTAL);
         text(body, getString(R.string.firmware_body, FirmwareDownload.VERSION, FirmwareDownload.BUILD,
                 FirmwareDownload.DEVICE_NAME, total), 16, WHITE);
-        if (FirmwareDownload.downloaded(this)) {
-            // Downloaded: made into the root on this device (FirmwareInstall), which takes minutes.
-            item(R.string.firmware_title, getString(R.string.firmware_downloaded), GREEN);
+        if (DownloadService.installing() || FirmwareDownload.downloaded(this)) {
+            // Downloaded or installing from a local IPSW: made into the root on this device.
+            if (FirmwareDownload.downloaded(this))
+                item(R.string.firmware_title, getString(R.string.firmware_downloaded), GREEN);
             text(body, getString(R.string.install_body), 15, WHITE);
             if (DownloadService.installing() || DownloadService.running()) {
                 progress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
@@ -366,6 +370,8 @@ public final class SetupActivity extends Activity {
         boolean running = DownloadService.running();
         if (!running && getSystemService(ConnectivityManager.class).isActiveNetworkMetered())
             text(body, getString(R.string.firmware_metered, total), 15, AMBER);
+        if (!running && FirmwareInstall.status.phase == FirmwareInstall.Phase.FAILED && FirmwareInstall.status.error != null)
+            text(body, getString(R.string.install_failed, FirmwareInstall.status.error), 15, RED);
 
         progress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
         progress.setMax(1000);
@@ -377,26 +383,63 @@ public final class SetupActivity extends Activity {
 
         if (running) {
             button(body, getString(R.string.firmware_pause), v -> DownloadService.pause(this));
-        } else if (!Setup.storageOk(this)) {
+        } else if (!Setup.localStorageOk(this)) {
             text(body, getString(R.string.device_storage_low, Setup.bytes(Setup.freeStorage(this)),
                     Setup.bytes(Setup.STORAGE_NEEDED)), 15, RED);
             button(body, getString(R.string.retry), v -> render());
         } else {
-            boolean started = FirmwareDownload.have(this) > 0;
-            button(body, getString(started ? R.string.firmware_resume : R.string.firmware_download), v -> {
-                if (Build.VERSION.SDK_INT >= 33
-                        && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
-                    requestPermissions(new String[] {Manifest.permission.POST_NOTIFICATIONS}, 1);
-                DownloadService.start(this);
-                FirmwareDownload.status.phase = FirmwareDownload.Phase.CONNECTING;
-                main.postDelayed(this::render, 100);
-            });
+            LinearLayout row = new LinearLayout(this);
+            if (Setup.storageOk(this)) {
+                boolean started = FirmwareDownload.have(this) > 0;
+                button(row, getString(started ? R.string.firmware_resume : R.string.firmware_download), v -> {
+                    requestNotifications();
+                    DownloadService.start(this);
+                    FirmwareDownload.status.phase = FirmwareDownload.Phase.CONNECTING;
+                    main.postDelayed(this::render, 100);
+                });
+            }
+            button(row, getString(R.string.firmware_pick_local), v -> pickLocalIpsw());
+            body.addView(row);
+            if (!Setup.storageOk(this))
+                text(body, getString(R.string.device_storage_local, Setup.bytes(Setup.freeStorage(this)),
+                        Setup.bytes(Setup.STORAGE_NEEDED)), 13, AMBER);
+            text(body, getString(R.string.firmware_pick_local_hint, FirmwareDownload.VERSION,
+                    FirmwareDownload.BUILD, FirmwareDownload.DEVICE), 13, GREY);
         }
+    }
+
+    private void requestNotifications() {
+        if (Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
+            requestPermissions(new String[] {Manifest.permission.POST_NOTIFICATIONS}, REQ_NOTIF);
+    }
+
+    private void pickLocalIpsw() {
+        Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT)
+                .addCategory(Intent.CATEGORY_OPENABLE)
+                .setType("*/*");
+        try {
+            startActivityForResult(pick, REQ_IPSW);
+        } catch (RuntimeException e) {
+            FirmwareInstall.status.error = e.getMessage();
+            FirmwareInstall.status.phase = FirmwareInstall.Phase.FAILED;
+            render();
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode != REQ_IPSW || resultCode != RESULT_OK || data == null || data.getData() == null) return;
+        requestNotifications();
+        FirmwareInstall.status.phase = FirmwareInstall.Phase.RUNNING;
+        DownloadService.startLocal(this, data.getData());
+        main.postDelayed(this::render, 100);
     }
 
     private void updateProgress() {
         if (progress == null) return;
-        if (FirmwareDownload.downloaded(this)) {
+        if (DownloadService.installing() || FirmwareDownload.downloaded(this)) {
             FirmwareInstall.Status i = FirmwareInstall.status;
             boolean on = DownloadService.installing();
             int permille = on ? (int) (i.done * 1000 / FirmwareInstall.TOTAL) : 0;
