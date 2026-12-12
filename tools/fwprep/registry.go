@@ -498,6 +498,15 @@ func buildRegistry(dt *dtNode, camera bool) *regNode {
 	// job and the telephony stack answers as on a Wi-Fi-only device, instead of waiting
 	// for a baseband that never boots.
 	drop(tree, "baseband")
+	// No Apple Exclaves hardware on Android: announcing exclaves-enabled / has-exclaves
+	// causes SpringBoard to create CASecureIndicatorLayer("Camera"), which aborts with
+	// CASecureIndicatorLayerInvalidName when no Exclave display indicator pipe exists.
+	if prod := find(tree, "product"); prod != nil {
+		prod.props.del("exclaves-enabled")
+		prod.props.del("has-exclaves")
+	}
+	drop(tree, "exdisplaypipe")
+	drop(tree, "exdisplaypipe1")
 	// Display: the framebuffer service sits on the DeviceTree's display pipe (disp0), where
 	// IOMobileFramebuffer.framework looks for device_type and the panel properties.
 	if disp0 := find(tree, "disp0"); disp0 != nil {
@@ -691,7 +700,7 @@ func makeRegistry(devicetree, out string, camera bool) error {
 
 // Bump whenever what buildRegistry makes changes: a root made before is made again at its
 // next boot (refreshRegistry).
-const registryVersion = "6\n"
+const registryVersion = "7\n"
 
 // The same for what buildRegistry makes of a watch's tree alone, so that a change there makes
 // the watches' registries again and leaves the phones' (which keep no tree to make one from

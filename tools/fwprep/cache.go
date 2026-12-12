@@ -43,9 +43,10 @@ const (
 )
 
 type codePatch struct {
-	addr   uint64
-	expect []uint32
-	words  []uint32
+	addr        uint64
+	expect      []uint32
+	words       []uint32
+	keepWithGPU bool // stay patched even when GPU is active (not written to idroid-restore)
 }
 
 func branch(from, to uint64) uint32 { return 0x14000000 | uint32(((to-from)>>2)&0x3FFFFFF) }
@@ -59,9 +60,9 @@ var codePatches = []codePatch{
 	// (the CPU renderer every server carries); render_update/render_surface take whatever
 	// renderer() returns. (Where the GPU's host runs, ikernel undoes this at load:
 	// kernel/loader.cpp.)
-	{0x184301BB4, []uint32{0xD503237F}, []uint32{branch(0x184301BB4, 0x1846713D8)}},
+	{addr: 0x184301BB4, expect: []uint32{0xD503237F}, words: []uint32{branch(0x184301BB4, 0x1846713D8)}},
 	// CAMetalContextCreate() waits 30 s for an IOAcceleratorES service: return NULL at once.
-	{0x1846BA540, nil, []uint32{0xD2800000, 0xD65F03C0}},
+	{addr: 0x1846BA540, words: []uint32{0xD2800000, 0xD65F03C0}},
 }
 
 var le = binary.LittleEndian
@@ -418,8 +419,8 @@ func installName(b []byte, cmds [][3]uint64) string {
 // where the GPU's host runs (kernel/loader.cpp).
 var watchCodePatches = []codePatch{
 	// The window server's two (windowServerPatches below counts them).
-	{0x183ACA964, []uint32{0xD503237F}, []uint32{branch(0x183ACA964, 0x183DB7730)}},
-	{0x183E08B14, nil, []uint32{0xD2800000, 0xD65F03C0}},
+	{addr: 0x183ACA964, expect: []uint32{0xD503237F}, words: []uint32{branch(0x183ACA964, 0x183DB7730)}},
+	{addr: 0x183E08B14, words: []uint32{0xD2800000, 0xD65F03C0}},
 	// NanoTimeKit: without a Metal device every face is unavailable (NTKFaceStyleIsAvailable
 	// asks NTKGPUIsEnabled first), and the face gallery's loading is not written for that: a
 	// bundle's default face is nil, an array is made of its options, and ClockFace ends on
@@ -427,15 +428,20 @@ var watchCodePatches = []codePatch{
 	// that loads one bundle's gallery faces (-[NTKFacesBundleArrayGalleryCollection
 	// loadFaces]'s) returns at once: the gallery is empty where no face could be added
 	// anyway.
-	{0x1C3C03CFC, []uint32{0xD503237F}, []uint32{0xD65F03C0}},
+	{addr: 0x1C3C03CFC, expect: []uint32{0xD503237F}, words: []uint32{0xD65F03C0}},
 }
 
-// QuartzCore window-server software fallback patches for iOS 27.2.1 (24B91034, iPhone19,4).
+// QuartzCore patches for iOS 27.2.1 (24B91034, iPhone19,4).
 // rewriteCode lowers PACIBSPPC at 0x18428D57C to NOP before applyCodePatches runs, so the
 // saved restore word for GPU boots is also NOP (safe on Armv9.2 hosts without FEAT_PAuth_LR).
 var duoCodePatches = []codePatch{
-	{0x18428D57C, []uint32{insnNop}, []uint32{branch(0x18428D57C, 0x1845F3BCC)}},
-	{0x18463BC0C, nil, []uint32{0xD2800000, 0xD65F03C0}},
+	{addr: 0x18428D57C, expect: []uint32{insnNop}, words: []uint32{branch(0x18428D57C, 0x1845F3BCC)}},
+	{addr: 0x18463BC0C, words: []uint32{0xD2800000, 0xD65F03C0}},
+	// -[CASecureIndicatorLayer _copyRenderLayer:layerFlags:commitFlags:]: Android has no
+	// Exclaves secure indicator table, so indicator_id_from_name(@"Camera") raises
+	// CASecureIndicatorLayerInvalidName and crash-loops SpringBoard. Return NULL (skip layer)
+	// in both CPU and GPU modes.
+	{addr: 0x1843E42B4, expect: []uint32{insnNop}, words: []uint32{0xD2800000, 0xD65F03C0}, keepWithGPU: true},
 }
 
 // The patches of the caches that have their own, by the UUID in the main file's header;
@@ -632,7 +638,7 @@ func applyCodePatches(b []byte) (int, error) {
 	replaced.Lock()
 	for _, l := range todo {
 		for i, w := range l.p.words {
-			if replaced.uuid != "" {
+			if replaced.uuid != "" && !l.p.keepWithGPU {
 				replaced.words[l.p.addr+uint64(i)*4] = le.Uint32(b[l.off+uint64(i)*4:])
 			}
 			le.PutUint32(b[l.off+uint64(i)*4:], w)

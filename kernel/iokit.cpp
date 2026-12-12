@@ -1053,6 +1053,12 @@ std::atomic<bool> g_front_on_host{false};
 // reads the surface no more.
 void present(uint32_t swap_id, uint32_t surface_id, bool by_host = false, bool* copied = nullptr) {
   if (copied) *copied = false;
+  if (by_host && gpu::present_surface(surface_id, copied)) {
+    // The GPU's host presents the IOSurface directly (including multi-plane formats such as
+    // RGB10A8_2P_XR10 on iPhone19,4); ikernel never reads the surface's CPU pages here.
+    g_front_on_host.store(true);
+    return;
+  }
   if (surface_id != g_front.id) {
     iosurface::Props lay;
     void* base = nullptr;

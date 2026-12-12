@@ -108,6 +108,7 @@ final class Gpu {
                     remember(c, home, turnip);
                     List<String> o = options(c, home);
                     if (small) Collections.addAll(o, "--gpu-not", "backboardd");
+                    if (Device.current(c) == Device.DUO) Collections.addAll(o, "--gpu-not", "MercuryPosterExtension");
                     return o;
                 }
                 boolean ended = end(p);
