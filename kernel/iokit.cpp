@@ -1318,6 +1318,9 @@ constexpr uint32_t kUsageDeviceMotion = 0x05, kUsageDeviceOrientation = 0x8A;
 // when the switch is at ring. backboardd reads its position at start with copyEvent and
 // takes a phone that gives none for one at silent.
 constexpr uint32_t kUsagePageTelephony = 0x0B, kUsageTelephonyPhone = 0x01, kUsageRinger = 0x2E;
+// The hinge angle, on the sensor page, of the foldables: CoreMotion's CLAngleNotifier asks
+// the sensor for it with copyEvent.
+constexpr uint32_t kUsageHingeAngle = 0xE4;
 
 struct HidService {
   int node = -1;
@@ -2655,14 +2658,27 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           const auto& n = g_nodes[cn.node].props;
           const Value* page = n.get("PrimaryUsagePage");
           const Value* usage = n.get("PrimaryUsage");
-          if (page && page->num == kUsagePageSensor && usage && usage->num == 0xE4) {
-            static int hinge_logs = 0;
-            if (hinge_logs < 5) {
-              ++hinge_logs;
-              logf("hinge copyEvent: type=%llu opts=%llu inband=%zu out=%u/%llu",
+          if (page && page->num == kUsagePageSensor && usage && usage->num == kUsageHingeAngle) {
+            // CLAngleNotifier (in backboardd) asks for the hinge angle with copyEvent of a
+            // sensor event (type 44), whose input struct is the event it wants: a header and
+            // a 48-byte sensor data. The answer, its event with the angle in it, goes out
+            // the struct output. Until it gets one it logs "copyEvent returned invalid event
+            // ref", and SpringBoard holds its cover presentation, which takes every touch.
+            // Log the first few asks in full: the template's fields are the answer's shape.
+            static int hinge_asks = 0;
+            if (hinge_asks < 3) {
+              ++hinge_asks;
+              logf("hinge copyEvent: type=%llu opts=%llu inband=%zu inband_out=%u ool_out=%llu",
                    scalars.size() > 0 ? (unsigned long long)scalars[0] : 0ull,
                    scalars.size() > 1 ? (unsigned long long)scalars[1] : 0ull,
                    inband.size(), inband_out, (unsigned long long)ool_out);
+              for (size_t i = 0; i < inband.size(); i += 19) {
+                char line[96];
+                int at = 0;
+                for (size_t j = i; j < i + 19 && j < inband.size(); ++j)
+                  at += snprintf(line + at, sizeof line - at, " %02x", inband[j]);
+                logf("hinge template %04zx:%s", i, line);
+              }
             }
             out.ret = kIOReturnUnsupported;
             return true;
