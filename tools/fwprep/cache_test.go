@@ -22,6 +22,8 @@ var pauthCases = []struct {
 	{"retaasppc #imm", 0x5500041F, 0xD65F03C0},
 	{"retabsppc x16", 0xD65F0FF0, 0xD65F03C0},
 	{"pacibsppc", 0xDAC1A7FE, insnNop},
+	{"autibsppc #imm", 0xF3A000FF, insnNop},
+	{"autiasppc #imm", 0xF38000FF, insnNop},
 	{"addpt x0, x1, x2, lsl #3 -> add uxtx #3", 0x9A022C20, 0x8B226C20},
 	{"subpt sp, sp, x8 -> sub uxtx #0", 0xDA0823FF, 0xCB2863FF},
 	{"addpt x0, x1, x2, lsl #5 -> add lsl #5", 0x9A023420, 0x8B021420},

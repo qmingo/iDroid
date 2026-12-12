@@ -203,10 +203,8 @@ bool ldapr(mcontext_t& m, uint32_t insn) {
 // dyld, standalone executables, and edge cases like ADDPT/SUBPT with SP and imm3 > 4.
 bool armv9_5(mcontext_t& m, uint32_t insn) {
   // FEAT_PAuth_LR PAC*SPPC / AUT*SPPC (no-op with unsigned pointers).
-  if ((insn & 0xfffff000u) == 0xdac1a000u ||
-      (insn & 0xffffe000u) == 0xdac18000u ||
-      (insn & 0xffffe000u) == 0xdac1c000u ||
-      (insn & 0xffe0001fu) == 0xfa00001fu) {
+  if ((insn & 0xffff8000u) == 0xdac18000u ||
+      (insn & 0xffc0001fu) == 0xf380001fu) {
     m.pc += 4;
     return true;
   }

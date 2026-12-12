@@ -68,7 +68,16 @@ public final class SetupActivity extends Activity {
         int pad = dp(24);
         root.setPadding(pad, dp(32), pad, dp(16));
 
-        stepLabel = text(root, "", 13, GREY);
+        LinearLayout top = new LinearLayout(this);
+        top.setGravity(Gravity.CENTER_VERTICAL);
+        stepLabel = text(top, "", 13, GREY);
+        stepLabel.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
+        Button settings = new Button(this);
+        settings.setText(R.string.settings_title);
+        settings.setOnClickListener(v -> startActivity(new Intent(this, SettingsActivity.class)));
+        flat(settings);
+        top.addView(settings);
+        root.addView(top);
         title = text(root, "", 28, WHITE);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         title.setPadding(0, dp(4), 0, dp(16));

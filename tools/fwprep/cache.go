@@ -217,8 +217,10 @@ const (
 	retAuthReg     = 0xD65F0BE0 // RETAA/RETAB and FEAT_PAuth_LR RETAASPPC/RETABSPPC Xn
 	retSppcImmMask = 0xFFC0001F
 	retSppcImm     = 0x5500001F // FEAT_PAuth_LR RETAASPPC/RETABSPPC #imm
-	pacSppcMask    = 0xFFFFF000
-	pacSppc        = 0xDAC1A000 // FEAT_PAuth_LR PACIASPPC/PACIBSPPC/PACNBIASPPC/PACNBIBSPPC
+	autSppcImmMask = 0xFFC0001F
+	autSppcImm     = 0xF380001F // FEAT_PAuth_LR AUTIASPPC/AUTIBSPPC #imm
+	pacSppcMask    = 0xFFFF8000
+	pacSppc        = 0xDAC18000 // FEAT_PAuth_LR PAC*SPPC/AUT*SPPC (dp1)
 	addptMask      = 0xBFE0E000
 	addpt          = 0x9A002000 // FEAT_CPA ADDPT/SUBPT Xd|SP, Xn|SP, Xm{, LSL #imm3}
 	maddptMask     = 0xFFE00000
@@ -266,6 +268,7 @@ func plainPauth(w uint32) uint32 {
 	case w&pacAutMask == pacAut,
 		w&pacAutMask == pacAutZero && (w>>5)&0x1F == 0x1F,
 		w&pacSppcMask == pacSppc,
+		w&autSppcImmMask == autSppcImm,
 		w&xpacdMask == xpacd:
 		return insnNop
 	case w&addptMask == addpt:
