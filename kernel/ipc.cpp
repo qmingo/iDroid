@@ -1248,6 +1248,7 @@ void finish_copyout_msg(Msg* m, const CopyoutMeta& meta, uint8_t* out, uint64_t 
         }
         uint32_t sz = static_cast<uint32_t>(d.size);
         memcpy(raw, &addr, 8);
+        raw[8] = d.copy == 1;  // deallocate: a virtual copy belongs to the receiver
         raw[9] = d.copy;
         raw[11] = d.type;
         memcpy(raw + 12, &sz, 4);
@@ -1888,8 +1889,12 @@ uint64_t semaphore_wait(uint32_t name, int64_t timeout_ns) {
       seq = p->seq.load(std::memory_order_relaxed);
       p->waiters.fetch_add(1, std::memory_order_relaxed);
     }
-    shm::wait(&p->seq, seq, left);
+    bool interrupted = false;
+    shm::wait(&p->seq, seq, left, &interrupted);
     p->waiters.fetch_sub(1, std::memory_order_relaxed);
+    // A signal ends the wait, as it does XNU's abortable one: the caller gets
+    // KERN_ABORTED (EINTR) rather than sleeping out the timeout.
+    if (interrupted) return 14;  // KERN_ABORTED
   }
 }
 

@@ -21,9 +21,11 @@ const phoneModel = "iPhone14,7"
 // The built-in panels, in pixels and pixels an inch, by model (Apple's published sizes).
 var panels = map[string][3]int{
 	"iPhone19,4": {1854, 2160, 430}, // iPhone Duo inner display tuned for Fold6 inner screen (3x = 618x720 pt)
-	"Watch7,1":   {352, 430, 326}, "Watch7,3": {352, 430, 326}, // Series 9, 41 mm
-	"Watch7,2":   {396, 484, 326}, "Watch7,4": {396, 484, 326}, // Series 9, 45 mm
-	"Watch7,5":   {410, 502, 338}, // Ultra 2
+	"Watch7,1": {352, 430, 326}, "Watch7,3": {352, 430, 326}, // Series 9, 41 mm
+	"Watch7,2": {396, 484, 326}, "Watch7,4": {396, 484, 326}, // Series 9, 45 mm
+	"Watch7,5": {410, 502, 338}, // Ultra 2
+	// iPad mini (6th generation)
+	"iPad14,1": {1488, 2266, 326}, "iPad14,2": {1488, 2266, 326},
 }
 
 // writeIdentity writes or removes the identity beside the registry in dir, which is
@@ -43,6 +45,9 @@ func writeIdentity(dir string, dt *dtNode) error {
 	lines := []string{"machine=" + model, "board=" + cstr(c), "target_type=" + cstr(t)}
 	if strings.HasPrefix(model, "Watch") {
 		lines = append(lines, "hostname=Apple-Watch")
+	}
+	if strings.HasPrefix(model, "iPad") {
+		lines = append(lines, "hostname=iPad")
 	}
 	var sv struct {
 		ProductVersion      string

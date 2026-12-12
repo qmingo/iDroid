@@ -88,6 +88,7 @@
 #include "gpu_link.h"
 
 #include "display_out.hpp"
+#include "frame_hint.hpp"
 
 // SIGUSR2: every thread's frames (module + offset), for a call that never comes back from the
 // library or the driver. Each thread writes its own, one at a time.
@@ -206,6 +207,7 @@ bool g_verbose = false;
 bool g_trace = false;  // --trace: a line for each command buffer the GPU completed, with what it holds
 bool g_trace_draws = false;  // --trace-draws: --trace, with each render pass's fragment functions
 bool g_batch = true;  // --no-batch: the bundle's messages one a call, as before SubmitBatch
+bool g_frame_hint = true;  // --no-frame-hint: no performance hint session (frame_hint.hpp)
 
 void say(const char* fmt, ...) {
   va_list ap;
@@ -315,6 +317,7 @@ struct Client {
   uint64_t gpu_buffers = 0, gpu_ns = 0, gpu_longest_ns = 0, gpu_first_ns = 0, gpu_last_ns = 0;
   std::map<uint64_t, std::pair<uint64_t, uint64_t>> calls_noted;  // op << 32 | selector -> count, microseconds
   std::map<uint32_t, uint64_t> submits_noted;  // -v: a Submit's message type -> count
+  uint64_t refusal_cache_hits = 0;             // -v: cached pipeline refusals answered without posting
   std::chrono::steady_clock::time_point calls_since;
   // And what was in the command buffers it posted meanwhile: encoders by kind, draws, bytes.
   uint64_t posted_buffers = 0, posted_bytes = 0, passes = 0, computes = 0, blits = 0, draws = 0, dispatches = 0;
@@ -499,7 +502,8 @@ class Host {
           break;
         case gpulink::kPresent:
           rp.scalars_out = 1;
-          rp.result = present(static_cast<uint32_t>(rq.in[0]), &rp.out[0]);
+          rp.result = present(static_cast<uint32_t>(rq.in[0]), &rp.out[0], rq.scalars_in > 1 ? rq.in[1] : 0,
+                              rq.scalars_in > 2 ? rq.in[2] : 0);
           break;
         case gpulink::kSurfaceRam:
           if (!surfaces_in_place_) {
@@ -986,6 +990,43 @@ class Host {
     if (load32(ring0_submit() + kConsumerIdle) == 1) write_reg(RGFX_REG_DOORBELL, RGFX_CONTROL_RING_ID);
   }
 
+  // A pipeline create's identity, for refused_pipelines_: its type, the libraries its
+  // functions come from (the client's own obj_ids for them, stable across its retries), and
+  // everything from the first name offset on - the descriptor proper and the message tail
+  // (names, constants, layouts). Excluded: the header and the new pipeline's obj_id, which
+  // the client picks afresh for every attempt. False for layouts this does not know (mesh).
+  bool pipeline_refusal_key(uint32_t type, const uint8_t* message, uint64_t size, uint64_t* key) {
+    size_t skip;
+    if (type == RGFX_CMD_RENDER_PIPELINE_CREATE && size >= sizeof(RgfxRenderPipelineCreate))
+      skip = offsetof(RgfxRenderPipelineCreate, vertex_name_offset);
+    else if (type == RGFX_CMD_COMPUTE_PIPELINE_CREATE && size >= sizeof(RgfxComputePipelineCreate))
+      skip = offsetof(RgfxComputePipelineCreate, name_offset);
+    else
+      return false;
+    if (size <= skip) return false;
+    uint64_t h = 1469598103934665603ull;
+    auto mix = [&h](const uint8_t* p, size_t n) {
+      for (size_t i = 0; i < n; ++i) {
+        h ^= p[i];
+        h *= 1099511628211ull;
+      }
+    };
+    mix(reinterpret_cast<const uint8_t*>(&type), sizeof type);
+    if (type == RGFX_CMD_RENDER_PIPELINE_CREATE) {
+      RgfxRenderPipelineCreate m;
+      memcpy(&m, message, sizeof m);
+      mix(reinterpret_cast<const uint8_t*>(&m.vertex_library_obj_id), sizeof m.vertex_library_obj_id);
+      mix(reinterpret_cast<const uint8_t*>(&m.fragment_library_obj_id), sizeof m.fragment_library_obj_id);
+    } else {
+      RgfxComputePipelineCreate m;
+      memcpy(&m, message, sizeof m);
+      mix(reinterpret_cast<const uint8_t*>(&m.function_library_obj_id), sizeof m.function_library_obj_id);
+    }
+    mix(message + skip, static_cast<size_t>(size - skip));
+    *key = h ? h : 1;
+    return true;
+  }
+
   // A pipeline the device would not make: what draws with it stays blank or garbled (a
   // wallpaper, a widget), or its process aborts. Said without --verbose, with the client and
   // the function, at most 64 times a run.
@@ -1205,7 +1246,9 @@ class Host {
   }
 
   // -v: once a second while a client calls, its calls by operation and selector: how many, and
-  // how long they took here in all (lock_ held).
+  // how long they took here in all (lock_ held). The wait for completions is listed apart and is
+  // in neither sum: it is the process's completion thread asleep until its next completion, which
+  // fills every second, with the screen still or at its full rate.
   void note_call(Client& c, uint32_t op, uint32_t selector, uint64_t micros) {
     const auto now = std::chrono::steady_clock::now();
     if (c.calls_noted.empty()) c.calls_since = now;
@@ -1213,18 +1256,29 @@ class Host {
     one.first++;
     one.second += micros;
     if (now - c.calls_since < std::chrono::seconds(1)) return;
-    std::string all;
+    constexpr uint64_t kAsleep = (uint64_t{gpulink::kMethod} << 32) | kRgfxAccelMethodWaitCompletions;
+    std::string all, asleep;
     uint64_t count = 0, sum = 0;
     for (const auto& [key, v] : c.calls_noted) {
       char text[80];
       snprintf(text, sizeof text, " %u/%#x:%llux%.1fms", static_cast<unsigned>(key >> 32),
                static_cast<unsigned>(key & 0xffffffff), (unsigned long long)v.first, v.second / 1e3);
+      if (key == kAsleep) {
+        asleep = std::string(" asleep for completions:") + text;
+        continue;
+      }
       all += text;
       count += v.first, sum += v.second;
     }
     if (!c.submits_noted.empty()) all += "; submits by type";
     for (const auto& [type, n] : c.submits_noted) all += " " + std::to_string(type) + ":" + std::to_string(n);
     c.submits_noted.clear();
+    if (c.refusal_cache_hits) {
+      all += "; refusal cache hits " + std::to_string(c.refusal_cache_hits);
+      c.refusal_cache_hits = 0;
+    }
+    if (!all.empty() && !asleep.empty()) all += ";";
+    all += asleep;
     say("calls: %s: %llu in %.2f s, %.1f ms here;%s", c.name.c_str(), (unsigned long long)count,
         std::chrono::duration<double>(now - c.calls_since).count(), sum / 1e3, all.c_str());
     c.calls_noted.clear();
@@ -1483,6 +1537,43 @@ class Host {
             return kIOReturnSuccess;
           }
         }
+        // A pipeline create the device has recently refused: answer from the cache with a
+        // fresh seqno and the current pipeline's obj_id, without posting it for translation
+        // again. Entries expire after kRefusalCacheTtl so a transient refusal (e.g. sampler
+        // index exhaustion) can recover once capacity returns.
+        uint64_t refusal_key = 0;
+        if (rgfxSubmitIsPipelineCreate(type) &&
+            pipeline_refusal_key(type, struct_in, size, &refusal_key)) {
+          std::vector<uint8_t> cached;
+          {
+            std::lock_guard<std::mutex> hold(lock_);
+            auto it = refused_pipelines_.find(refusal_key);
+            if (it != refused_pipelines_.end()) {
+              if (std::chrono::steady_clock::now() - it->second.at < kRefusalCacheTtl) {
+                cached = it->second.reply;
+                if (g_verbose) c.refusal_cache_hits++;
+              } else {
+                refused_pipelines_.erase(it);
+              }
+            }
+          }
+          if (cached.size() >= sizeof(RgfxPipelineReflection)) {
+            uint64_t seqno;
+            {
+              std::lock_guard<std::mutex> posting(post_lock_);
+              seqno = ++seqno_;
+            }
+            RgfxPipelineReflection refl;
+            memcpy(&refl, cached.data(), sizeof refl);
+            refl.header.seqno = seqno;
+            refl.obj_id = obj_id;
+            memcpy(cached.data(), &refl, sizeof refl);
+            out[0] = seqno;
+            const size_t n = std::min<size_t>({cached.size(), rq.struct_out_max, kLifecycleReplyMax});
+            struct_out.assign(cached.begin(), cached.begin() + static_cast<ptrdiff_t>(n));
+            return kIOReturnSuccess;
+          }
+        }
         // The answers the client waits for (the kext's submitMethod).
         uint32_t reply_type = 0;
         if (rgfxSubmitIsPipelineCreate(type))
@@ -1539,8 +1630,19 @@ class Host {
           RgfxPipelineReflection reflection = {};
           if (reply.size() >= sizeof reflection) {
             memcpy(&reflection, reply.data(), sizeof reflection);
-            if (reflection.status != RGFX_PIPELINE_OK)
+            if (reflection.status != RGFX_PIPELINE_OK) {
               pipeline_refused(c.name, type, struct_in, size, reflection.status);
+              if (refusal_key) {
+                std::lock_guard<std::mutex> hold(lock_);
+                const auto now = std::chrono::steady_clock::now();
+                if (refused_pipelines_.size() >= 512) {
+                  for (auto it = refused_pipelines_.begin(); it != refused_pipelines_.end();)
+                    it = (now - it->second.at >= kRefusalCacheTtl) ? refused_pipelines_.erase(it) : ++it;
+                  if (refused_pipelines_.size() >= 512) refused_pipelines_.clear();
+                }
+                refused_pipelines_[refusal_key] = {reply, now};
+              }
+            }
           }
         }
         if (r != kIOReturnSuccess) return r;
@@ -2699,7 +2801,11 @@ class Host {
   //
   // The library reports a window draw against the control-ring sequence number of the
   // source it read. A late notice belongs to that present even if the surface ID is reused.
-  int32_t present(uint32_t surface, uint64_t* copied) {
+  //
+  // `since_ns`, where nonzero, is when the compositor gave the swap (CLOCK_MONOTONIC) and
+  // `period_ns` the panel's refresh period: a present the window drew reports how long its frame
+  // took from there to the window's picture to the frame hint (frame_hint.hpp).
+  int32_t present(uint32_t surface, uint64_t* copied, uint64_t since_ns, uint64_t period_ns) {
     *copied = 0;
     if (!display_out_) return kIOReturnUnsupported;
     if (surface == 0 || !display_out_->showing()) {
@@ -2711,12 +2817,21 @@ class Host {
     const uint64_t seqno = post_present(surface);
     auto pending = copies_.emplace(seqno, false).first;
     display_out_->note_presented();
-    if (copy_changed_.wait_for(hold, std::chrono::milliseconds(kPresentDrawnMs), [&] { return pending->second; }))
+    const bool drawn =
+        copy_changed_.wait_for(hold, std::chrono::milliseconds(kPresentDrawnMs), [&] { return pending->second; });
+    if (drawn)
       *copied = 1;
     else if (++presents_not_drawn_ <= 10 || presents_not_drawn_ % 256 == 0)
       say("the display: no copy of surface %u's present after %d ms (%llu so far)", surface, kPresentDrawnMs,
           (unsigned long long)presents_not_drawn_.load());
     copies_.erase(pending);
+    hold.unlock();
+    if (drawn && since_ns && period_ns && g_frame_hint) {
+      struct timespec ts;
+      clock_gettime(CLOCK_MONOTONIC, &ts);
+      const uint64_t now = static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
+      if (now > since_ns) frame_hint_.report(static_cast<int64_t>(now - since_ns), static_cast<int64_t>(period_ns));
+    }
     return kIOReturnSuccess;
   }
 
@@ -2849,6 +2964,15 @@ class Host {
   std::condition_variable queues_changed_;   // Queue completion / teardown (surface_lock)
   std::condition_variable events_changed_;   // events_ (display_wait)
   std::map<uint64_t, Waiter> waiters_;
+  // Pipeline creates the device refused, by pipeline_refusal_key below: the reflection reply
+  // bytes plus insertion time, replayed with a fresh seqno and current obj_id until
+  // kRefusalCacheTtl elapses (so transient refusals such as sampler-index exhaustion recover).
+  struct RefusedPipeline {
+    std::vector<uint8_t> reply;
+    std::chrono::steady_clock::time_point at;
+  };
+  static constexpr auto kRefusalCacheTtl = std::chrono::seconds(30);
+  std::unordered_map<uint64_t, RefusedPipeline> refused_pipelines_;
   std::map<uint64_t, std::unique_ptr<Client>> clients_;
   uint64_t client_ids_ = 0;
   RgfxContextSlots slots_ = kRgfxContextSlotsEmpty;
@@ -2881,6 +3005,7 @@ class Host {
   static constexpr uint32_t kPresentCopied = 0x49444350;  // IDCP, CompleteAnswer::android_copy_notice
   static constexpr int kPresentDrawnMs = 50;  // how long a present waits for its picture
   std::atomic<uint64_t> presents_not_drawn_{0};
+  FrameHint frame_hint_{say};  // the host's part of each frame, for Android's performance hints
   std::mutex present_lock_;  // all below; held over a present's post, and under no other lock
   std::condition_variable copy_changed_;
   std::map<uint64_t, bool> copies_;  // one entry per caller waiting for its own draw
@@ -3003,13 +3128,16 @@ int main(int argc, char** argv) {
       driver = argv[++arg];
     } else if (!strcmp(argv[arg], "--no-batch")) {
       g_batch = false;
+    } else if (!strcmp(argv[arg], "--no-frame-hint")) {
+      g_frame_hint = false;
     } else {
       break;
     }
   }
   if (argc - arg != 1) {
     fprintf(stderr,
-            "usage: gpu-host [-v] [--trace|--trace-draws] [--display RELAY [--mode WxH]] [--surface-ram MiB] [--no-batch] [--driver DIR] SOCKET\n"
+            "usage: gpu-host [-v] [--trace|--trace-draws] [--display RELAY [--mode WxH]] [--surface-ram MiB] [--no-batch]\n"
+            "                [--no-frame-hint] [--driver DIR] SOCKET\n"
             "  SOCKET           \"@name\" is a socket in the abstract namespace\n"
             "  --surface-ram N  the IOSurfaces' memory, which the GPU uses in place: N MiB (1024; 0: none,\n"
             "                   every surface is copied)\n"
@@ -3020,6 +3148,8 @@ int main(int argc, char** argv) {
             "                   textures; every texture with the low bits of its object\n"
             "  --env NAME=VALUE the environment variable, set before the library is loaded\n"
             "  --no-batch       the bundle's creates and destroys one a call, not held and sent together\n"
+            "  --no-frame-hint  no performance hint session of this process's threads, which each frame's\n"
+            "                   time from its swap to the window's picture is reported to (frame_hint.hpp)\n"
             "  --driver DIR     Vulkan through the driver in DIR (libvulkan_freedreno.so) in place of the\n"
             "                   device's own, by libidroid_vulkan.so beside this program\n"
             "  --display RELAY  the panel's pictures go to the app as the GPU's buffers; RELAY is the\n"

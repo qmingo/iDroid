@@ -39,12 +39,14 @@ type firmwareSet struct {
 
 const phoneDevice = "iPhone14,7"
 
-// The firmwares install knows, by device. The watch's is watchOS 27.2 (24S118); the app's
-// FirmwareDownload.java has the same members.
+// The firmwares install knows, by device. The watch's is watchOS 27.2 (24S118), the iPad's
+// iPadOS 27.2.1 (24B156); the app's Device.java has the same members.
 var firmwares = map[string]firmwareSet{
-	phoneDevice:  {ipswSize, systemImage, systemSize, cryptexImage, cryptexSize, deviceTree, deviceTreeSize},
+	phoneDevice: {ipswSize, systemImage, systemSize, cryptexImage, cryptexSize, deviceTree, deviceTreeSize},
 	"iPhone19,4": {13445557143, "141-28898-100.dmg.aea", 9529458688, "141-28400-104.dmg.aea", 2415919104, "DeviceTree.v68ap.im4p", 74522},
-	"Watch7,1":   {5578255034, "141-08453-168.dmg.aea", 5033164800, "", 0, "DeviceTree.n207sap.im4p", 39613},
+	"Watch7,1":  {5578255034, "141-08453-168.dmg.aea", 5033164800, "", 0, "DeviceTree.n207sap.im4p", 39613},
+	// iPad mini (6th generation), Wi-Fi: iPadOS 27.2.1 (24B156), laid out as the phone's.
+	"iPad14,1": {11076975641, "141-10472-224.dmg.aea", 8053063680, "141-09336-234.dmg.aea", 2415919104, "DeviceTree.j310ap.im4p", 40079},
 }
 
 // members are what install reads of the firmware's IPSW, the device tree first; the
