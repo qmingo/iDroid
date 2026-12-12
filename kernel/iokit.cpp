@@ -1321,10 +1321,10 @@ constexpr uint32_t kUsagePageTelephony = 0x0B, kUsageTelephonyPhone = 0x01, kUsa
 // The hinge angle, on the sensor page, of the foldables: CoreMotion's CLAngleNotifier asks
 // the sensor for it with copyEvent.
 constexpr uint32_t kUsageHingeAngle = 0xE4;
-// The fold state, on Apple's vendor page 0xFFCC, of the foldables: CoreMotion's
-// CLDeviceStateNotifier looks up the device by this usage pair and asks it for its
-// DeviceState report with copyEvent.
-constexpr uint32_t kUsagePageDeviceState = 0xFFCC, kUsageDeviceState = 0x1D;
+// The fold state, on Apple's motion vendor page 0xFF0C, of the foldables: CoreMotion's
+// CLDeviceStateNotifier looks up the device by this usage pair (logged {65292, 29}) and
+// asks it for its DeviceState report with copyEvent.
+constexpr uint32_t kUsagePageDeviceState = kUsagePageAppleVendorMotion, kUsageDeviceState = 0x1D;
 
 struct HidService {
   int node = -1;
