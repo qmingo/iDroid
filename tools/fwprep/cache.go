@@ -450,7 +450,7 @@ var duoCodePatches = []codePatch{
 // strict-abort flag lets libmalloc take its built-in fallback cleanly. Unlike
 // watchCodePatches, this patch is required with and without a GPU and is never restored.
 var macCodePatches = []codePatch{
-	{0x181E8C00C, []uint32{0x39556108}, []uint32{0x52800008}},
+	{addr: 0x181E8C00C, expect: []uint32{0x39556108}, words: []uint32{0x52800008}},
 }
 
 // The patches of the caches that have their own, by the UUID in the main file's header;
