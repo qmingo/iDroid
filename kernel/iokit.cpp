@@ -1466,6 +1466,23 @@ struct HidKeyboardEventData {  // IOHIDKeyboardEventData, 32 bytes
 };
 static_assert(sizeof(HidKeyboardEventData) == 32);
 
+// IOHIDSensorEventData, 48 bytes: the sensor event of iOS 27 (the public IOHIDFamily sources
+// end before it; its layout here is what CoreMotion's CLAngleNotifier reads back, from its
+// parse of the answer and from the IOHIDEvent accessors it calls: three doubles, which
+// IOHIDEventGetDoubleValue answers for the packed fields 0x2C0001..3 at +0x10/+0x18/+0x20,
+// and the sensor profile at +0x28, IOHIDEventGetIntegerValue's field 0x2C0004, which names
+// the device the angle is of: 0 Unknown, 1 A, 2 B). The top byte of options is the event's
+// phase, 1 began, 2 changed, 4 ended, 0x80 may begin: a phase of 0 (undefined) makes
+// CLAngleNotifier drop the event as an invalid ref.
+struct HidSensorEventData {
+  uint32_t size, type, options;
+  uint8_t depth, reserved[3];
+  double value1, value2, value3;
+  uint8_t profile;
+  uint8_t pad[7];
+} __attribute__((packed));
+static_assert(sizeof(HidSensorEventData) == 48);
+
 constexpr uint32_t kHidOptAbsolute = 1;
 
 // A touch becomes what a digitizer driver reports: a hand event (the collection) with one
@@ -2661,27 +2678,41 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           if (page && page->num == kUsagePageSensor && usage && usage->num == kUsageHingeAngle) {
             // CLAngleNotifier (in backboardd) asks for the hinge angle with copyEvent of a
             // sensor event (type 44), whose input struct is the event it wants: a header and
-            // a 48-byte sensor data. The answer, its event with the angle in it, goes out
-            // the struct output. Until it gets one it logs "copyEvent returned invalid event
-            // ref", and SpringBoard holds its cover presentation, which takes every touch.
-            // Log the first few asks in full: the template's fields are the answer's shape.
+            // a zeroed 48-byte sensor data. The answer, its event with the angle in it, goes
+            // out the struct output. Until it gets one it logs "copyEvent returned invalid
+            // event ref", and SpringBoard holds its cover presentation, which takes every
+            // touch. Of the three doubles it reads, the second one is the angle it reports
+            // (its onIoHidEvent takes the sample from there); the panel is an inner display
+            // used open, so the hinge is always at 180 degrees. The profile byte rides with
+            // the angle only as a label: the doubles it gets are real, so the per-profile
+            // fallback angle never applies.
+            struct {
+              HidEventHeader h;
+              HidSensorEventData e;
+            } __attribute__((packed)) q{};
+            q.h.timestamp = commpage::absolute_time();
+            q.h.sender = g_nodes[cn.node].id;
+            q.h.options = kHidOptAbsolute;
+            q.h.event_count = 1;
+            q.e.size = sizeof q.e;
+            q.e.type = 44;  // sensor
+            q.e.options = 2u << 24;  // changed
+            q.e.value1 = q.e.value2 = q.e.value3 = 180.0;
+            q.e.profile = 1;
             static int hinge_asks = 0;
-            if (hinge_asks < 3) {
-              ++hinge_asks;
-              logf("hinge copyEvent: type=%llu opts=%llu inband=%zu inband_out=%u ool_out=%llu",
-                   scalars.size() > 0 ? (unsigned long long)scalars[0] : 0ull,
-                   scalars.size() > 1 ? (unsigned long long)scalars[1] : 0ull,
-                   inband.size(), inband_out, (unsigned long long)ool_out);
-              for (size_t i = 0; i < inband.size(); i += 19) {
-                char line[96];
-                int at = 0;
-                for (size_t j = i; j < i + 19 && j < inband.size(); ++j)
-                  at += snprintf(line + at, sizeof line - at, " %02x", inband[j]);
-                logf("hinge template %04zx:%s", i, line);
-              }
+            if (hinge_asks < 3)
+              logf("hinge copyEvent: answered 180 degrees (in %zu bytes, out %u)", inband.size(), inband_out);
+            ++hinge_asks;
+            if (ool_addr && ool_out) {
+              if (ool_out < sizeof q || !vm::range_in_guest(ool_addr, sizeof q)) { out.ret = kIOReturnBadArgument; return true; }
+              memcpy(reinterpret_cast<void*>(ool_addr), &q, sizeof q);
+              ool_written = sizeof q;
+              inband_out = 0;
+            } else {
+              if (inband_out < sizeof q) { out.ret = kIOReturnBadArgument; return true; }
+              inband_out = sizeof q;
+              memcpy(obytes.data(), &q, sizeof q);
             }
-            out.ret = kIOReturnUnsupported;
-            return true;
           }
           struct {
             HidEventHeader h;
