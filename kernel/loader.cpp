@@ -20,7 +20,6 @@
 #include "commpage.h"
 #include "darwin.h"
 #include "gpu.h"
-#include "isa_compat.h"
 #include "log.h"
 #include "path.h"
 #include "signals.h"
@@ -468,34 +467,6 @@ void patch_shared_cache_fast_svc() {
     struct { uint64_t address, mod_time, inode; uint32_t path_offset, pad; } info;
     memcpy(&info, reinterpret_cast<const void*>(base + images[0] + idx * sizeof info), sizeof info);
     const char* name = reinterpret_cast<const char*>(base + info.path_offset);
-    if (strcmp(name, "/usr/lib/system/libcorecrypto.dylib") == 0) {
-      uint32_t mh[8];
-      memcpy(mh, reinterpret_cast<const void*>(info.address), sizeof mh);
-      if (mh[0] == 0xFEEDFACF && mh[5] <= (1u << 20)) {
-        const uint8_t* cmds = reinterpret_cast<const uint8_t*>(info.address + 32);
-        uint64_t lo = UINT64_MAX, hi = 0;
-        for (uint32_t at = 0, k = 0; k < mh[4] && at + 8 <= mh[5]; ++k) {
-          uint32_t cmd = rd<uint32_t>(cmds + at), len = rd<uint32_t>(cmds + at + 4);
-          if (len < 8 || len > mh[5] - at) break;
-          if (cmd == 0x19 && len >= 72) {  // LC_SEGMENT_64
-            uint32_t initprot = rd<uint32_t>(cmds + at + 60);
-            if (initprot & 4) {
-              uint64_t vmaddr = rd<uint64_t>(cmds + at + 24);
-              uint64_t vmsize = rd<uint64_t>(cmds + at + 32);
-              if (vmsize && vmaddr < lo) lo = vmaddr;
-              if (vmsize && vmaddr + vmsize > hi) hi = vmaddr + vmsize;
-            }
-          }
-          at += len;
-        }
-        if (lo < hi) {
-          isa_compat::set_no_patch_range(lo, hi);
-          ILOG(kLoad, "isa_compat: no-patch range %#llx..%#llx (libcorecrypto)",
-               (unsigned long long)lo, (unsigned long long)hi);
-        }
-      }
-      continue;
-    }
     bool do_svc = (strcmp(name, "/usr/lib/system/libsystem_kernel.dylib") == 0 ||
                    strcmp(name, "/usr/lib/dyld") == 0);
     bool do_tpidr = do_svc ||
@@ -608,7 +579,6 @@ const char* shared_cache_dir() {
 }
 
 void map_shared_cache(const char* guest_dir) {
-  isa_compat::set_no_patch_range(0, 0);
   g_nknown = 0;
   g_cache = SharedCache{};
   g_nwr_files = 0;
@@ -692,7 +662,6 @@ void map_shared_cache(const char* guest_dir) {
 }
 
 void reset_and_map_shared_cache(const char* guest_dir) {
-  isa_compat::reset_pools();
   if (g_cache_ready && !vm::ro_cache_dirty() && strcmp(guest_dir, g_cache_dir) == 0) {
     vm::reset_keeping(g_ro_ranges, g_nro_ranges);
     g_nknown = 0;

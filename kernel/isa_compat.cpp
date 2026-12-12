@@ -4,7 +4,6 @@
 
 #include <asm/sigcontext.h>
 #include <sys/auxv.h>
-#include <sys/mman.h>
 #include <sys/random.h>
 #include <sys/uio.h>
 #include <unistd.h>
@@ -14,7 +13,6 @@
 #include <cerrno>
 #include <cstdint>
 #include <cstring>
-#include <mutex>
 
 #include "log.h"
 #include "vm.h"
@@ -199,243 +197,11 @@ bool ldapr(mcontext_t& m, uint32_t insn) {
   return true;
 }
 
-// Lazy in-place hot-patching for Armv9.5 / FEAT_CSSC / FEAT_HBC instructions that trap
-// via SIGILL (e.g. CSSC in the shared cache, or PAuth_LR/CPA in dynamically loaded dylibs
-// and appexes). On first SIGILL, 1:1 lowerable instructions are rewritten in place, and
-// CSSC instructions are redirected via a 32-byte native ARMv8 trampoline within +-128 MiB,
-// eliminating subsequent SIGILL overhead completely.
-std::mutex g_patch_lock;
-
-struct TrampPool {
-  uint64_t base = 0;
-  uint32_t used = 0;
-};
-constexpr uint32_t kPoolSize = 64u << 10;
-constexpr uint32_t kSlotSize = 32u;
-constexpr int kMaxPools = 16;
-TrampPool g_pools[kMaxPools];
-int g_npools = 0;
-uint64_t g_no_patch_lo = 0, g_no_patch_hi = 0;
-
-// Open-addressed hash set of PCs hot-patched in this process. When two threads hit
-// SIGILL on the same instruction simultaneously, the first thread rewrites *pc to a
-// legal ARMv8 instruction while the second thread is entering the signal handler; the
-// second thread then reads the already-patched instruction and must retry instead of
-// dying with SIGILL.
-constexpr size_t kPatchedCap = 8192;
-uint64_t g_patched_pcs[kPatchedCap];
-
-void record_patched_pc_locked(uint64_t pc) {
-  size_t idx = (pc >> 2) & (kPatchedCap - 1);
-  for (size_t i = 0; i < kPatchedCap; ++i) {
-    uint64_t& slot = g_patched_pcs[(idx + i) & (kPatchedCap - 1)];
-    if (slot == 0 || slot == pc) {
-      slot = pc;
-      return;
-    }
-  }
-}
-
-bool was_patched_pc(uint64_t pc) {
-  std::lock_guard<std::mutex> hold(g_patch_lock);
-  size_t idx = (pc >> 2) & (kPatchedCap - 1);
-  for (size_t i = 0; i < kPatchedCap; ++i) {
-    uint64_t slot = g_patched_pcs[(idx + i) & (kPatchedCap - 1)];
-    if (slot == 0) return false;
-    if (slot == pc) return true;
-  }
-  return false;
-}
-
-bool can_hotpatch(uint64_t pc) {
-  if (pc >= g_no_patch_lo && pc < g_no_patch_hi) return false;
-  return true;
-}
-
-bool encode_b(uint64_t from, uint64_t to, uint32_t* out) {
-  int64_t diff = static_cast<int64_t>(to) - static_cast<int64_t>(from);
-  if ((diff & 3) != 0) return false;
-  diff >>= 2;
-  if (diff < -(1ll << 25) || diff >= (1ll << 25)) return false;
-  *out = 0x14000000u | (static_cast<uint32_t>(diff) & 0x03ffffffu);
-  return true;
-}
-
-uint64_t alloc_tramp_slot(uint64_t near_pc) {
-  auto in_range = [](uint64_t a, uint64_t b) {
-    int64_t d = static_cast<int64_t>(a) - static_cast<int64_t>(b);
-    return d > -(120ll << 20) && d < (120ll << 20);
-  };
-  for (int i = 0; i < g_npools; ++i) {
-    if (vm::is_free(g_pools[i].base, kPoolSize)) {
-      g_npools = 0;
-      break;
-    }
-    if (g_pools[i].used + kSlotSize <= kPoolSize && in_range(g_pools[i].base + g_pools[i].used, near_pc)) {
-      uint64_t slot = g_pools[i].base + g_pools[i].used;
-      g_pools[i].used += kSlotSize;
-      return slot;
-    }
-  }
-  if (g_npools >= kMaxPools) return 0;
-  uint64_t hints[2] = {
-      near_pc > (vm::kGuestLo + (64ull << 20)) ? (near_pc - (64ull << 20)) : vm::kGuestLo,
-      near_pc + (1ull << 20),
-  };
-  uint64_t base = 0;
-  for (uint64_t h : hints) {
-    uint64_t cand = vm::allocate(kPoolSize, h);
-    if (cand) {
-      if (in_range(cand, near_pc)) {
-        base = cand;
-        break;
-      }
-      vm::release(cand, kPoolSize);
-    }
-  }
-  if (!base) return 0;
-  void* mem = mmap(reinterpret_cast<void*>(base), kPoolSize, PROT_READ | PROT_EXEC,
-                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
-  if (mem == MAP_FAILED) {
-    vm::release(base, kPoolSize);
-    return 0;
-  }
-  g_pools[g_npools++] = {base, kSlotSize};
-  return base;
-}
-
-uint32_t plain_v95_single(uint32_t w) {
-  if ((w & 0xffff8000u) == 0xdac18000u || (w & 0xffc0001fu) == 0xf380001fu) return 0xd503201fu;  // NOP
-  if ((w & 0xffc0001fu) == 0x5500001fu || (w & 0xfffffbe0u) == 0xd65f0be0u) return 0xd65f03c0u;  // RET
-  if ((w & 0xbfe0e000u) == 0x9a002000u) {
-    uint32_t imm3 = (w >> 10) & 7u, rn = (w >> 5) & 31u, rd = w & 31u, op = w & 0x40000000u;
-    if (imm3 <= 4u) return 0x8b206000u | op | (w & 0x001f1fffu);
-    if (rn != 31u && rd != 31u) return 0x8b000000u | op | (w & 0x001f1fffu);
-    return 0;
-  }
-  if ((w & 0xffe00000u) == 0x9b600000u) return w & ~0x00600000u;  // MADD/MSUB
-  if ((w & 0xff000010u) == 0x54000010u) return w & ~0x10u;        // BC.cond -> B.cond
-  return 0;
-}
-
-bool try_hotpatch_v95(uint64_t pc, uint32_t insn) {
-  if (!can_hotpatch(pc) || (pc & 3) || !vm::range_in_guest(pc, 4)) return false;
-  std::lock_guard<std::mutex> hold(g_patch_lock);
-  uint32_t cur = 0;
-  memcpy(&cur, reinterpret_cast<const void*>(pc), 4);
-  if (cur != insn) {
-    __builtin___clear_cache(reinterpret_cast<char*>(pc), reinterpret_cast<char*>(pc + 4));
-    return true;  // Another thread already patched it; retry execution.
-  }
-
-  if (uint32_t plain = plain_v95_single(insn)) {
-    if (vm::write_code(pc, &plain, 4)) {
-      __builtin___clear_cache(reinterpret_cast<char*>(pc), reinterpret_cast<char*>(pc + 4));
-      record_patched_pc_locked(pc);
-      return true;
-    }
-    return false;
-  }
-
-  // Build native ARMv8 trampoline for FEAT_CSSC (CTZ, ABS, SMAX/UMAX/SMIN/UMIN).
-  uint32_t code[8];
-  int n = 0;
-  const uint32_t sf = (insn >> 31) & 1u;
-  const uint32_t rd = insn & 31u;
-  const uint32_t rn = (insn >> 5) & 31u;
-  const uint32_t cssc1 = insn & 0x7ffffc00u;
-
-  auto pick_temps = [](uint32_t a, uint32_t b, uint32_t c, uint32_t& t1, uint32_t& t2) {
-    static constexpr uint32_t kCands[] = {16, 17, 15, 14, 13};
-    t1 = t2 = 31;
-    for (uint32_t r : kCands) {
-      if (r == a || r == b || r == c) continue;
-      if (t1 == 31) t1 = r;
-      else { t2 = r; return; }
-    }
-  };
-
-  if (rd == 31u) {
-    // Writing to WZR/XZR has no observable effect.
-    uint32_t nop = 0xd503201fu;
-    if (cssc1 == 0x5ac01800u || cssc1 == 0x5ac01c00u || cssc1 == 0x5ac02000u ||
-        (insn & 0x7fe0f000u) == 0x1ac06000u || (insn & 0x7ff00000u) == 0x11c00000u) {
-      if (vm::write_code(pc, &nop, 4)) {
-        __builtin___clear_cache(reinterpret_cast<char*>(pc), reinterpret_cast<char*>(pc + 4));
-        record_patched_pc_locked(pc);
-        return true;
-      }
-    }
-    return false;
-  }
-
-  if (cssc1 == 0x5ac01800u) {  // CTZ Rd, Rn -> rbit Rd, Rn; clz Rd, Rd; b pc+4
-    code[n++] = (sf << 31) | 0x5ac00000u | (rn << 5) | rd;
-    code[n++] = (sf << 31) | 0x5ac01000u | (rd << 5) | rd;
-  } else if (cssc1 == 0x5ac02000u) {  // ABS Rd, Rn
-    uint32_t t1, t2;
-    pick_temps(rd, rn, 31, t1, t2);
-    code[n++] = 0xa9b703e0u | (t2 << 10) | t1;               // stp xt1, xt2, [sp, #-144]!
-    code[n++] = 0xd53b4200u | t1;                            // mrs xt1, nzcv
-    code[n++] = (sf << 31) | 0x6b1f001fu | (rn << 5);        // cmp Rn, wzr/xzr (Rn=31 is ZR, not SP)
-    code[n++] = (sf << 31) | 0x5a805400u | (rn << 16) | (rn << 5) | rd;  // cneg Rd, Rn, mi
-    code[n++] = 0xd51b4200u | t1;                            // msr nzcv, xt1
-    code[n++] = 0xa8c903e0u | (t2 << 10) | t1;               // ldp xt1, xt2, [sp], #144
-  } else if ((insn & 0x7fe0f000u) == 0x1ac06000u) {  // SMAX/UMAX/SMIN/UMIN (reg)
-    static constexpr uint32_t kCond[4] = {10u, 2u, 13u, 9u};  // ge, hs, le, ls
-    const uint32_t rm = (insn >> 16) & 31u;
-    const uint32_t cond = kCond[(insn >> 10) & 3u];
-    uint32_t t1, t2;
-    pick_temps(rd, rn, rm, t1, t2);
-    code[n++] = 0xa9b703e0u | (t2 << 10) | t1;
-    code[n++] = 0xd53b4200u | t1;
-    code[n++] = (sf << 31) | 0x6b00001fu | (rm << 16) | (rn << 5);  // cmp Rn, Rm
-    code[n++] = (sf << 31) | 0x1a800000u | (rm << 16) | (cond << 12) | (rn << 5) | rd;  // csel
-    code[n++] = 0xd51b4200u | t1;
-    code[n++] = 0xa8c903e0u | (t2 << 10) | t1;
-  } else if ((insn & 0x7ff00000u) == 0x11c00000u) {  // SMAX/UMAX/SMIN/UMIN (imm)
-    static constexpr uint32_t kCond[4] = {10u, 2u, 13u, 9u};
-    const uint32_t opc = (insn >> 18) & 3u;
-    const uint32_t cond = kCond[opc];
-    const uint8_t raw8 = static_cast<uint8_t>((insn >> 10) & 0xffu);
-    const int32_t imm = (opc == 0 || opc == 2) ? static_cast<int8_t>(raw8) : static_cast<int32_t>(raw8);
-    uint32_t t1, t2;
-    pick_temps(rd, rn, 31, t1, t2);
-    code[n++] = 0xa9b703e0u | (t2 << 10) | t1;
-    code[n++] = 0xd53b4200u | t1;
-    if (imm >= 0) {
-      code[n++] = (sf << 31) | 0x52800000u | (static_cast<uint32_t>(imm) << 5) | t2;  // movz
-    } else {
-      code[n++] = (sf << 31) | 0x12800000u | (static_cast<uint32_t>(~imm & 0xffff) << 5) | t2;  // movn
-    }
-    code[n++] = (sf << 31) | 0x6b00001fu | (t2 << 16) | (rn << 5);
-    code[n++] = (sf << 31) | 0x1a800000u | (t2 << 16) | (cond << 12) | (rn << 5) | rd;
-    code[n++] = 0xd51b4200u | t1;
-    code[n++] = 0xa8c903e0u | (t2 << 10) | t1;
-  } else {
-    return false;
-  }
-
-  uint64_t slot = alloc_tramp_slot(pc);
-  if (!slot) return false;
-  uint32_t b_back = 0, b_to = 0;
-  if (!encode_b(slot + static_cast<uint64_t>(n) * 4, pc + 4, &b_back) || !encode_b(pc, slot, &b_to))
-    return false;
-  code[n++] = b_back;
-  if (!vm::write_code(slot, code, static_cast<size_t>(n) * 4)) return false;
-  __builtin___clear_cache(reinterpret_cast<char*>(slot), reinterpret_cast<char*>(slot + static_cast<size_t>(n) * 4));
-  if (!vm::write_code(pc, &b_to, 4)) return false;
-  __builtin___clear_cache(reinterpret_cast<char*>(pc), reinterpret_cast<char*>(pc + 4));
-  record_patched_pc_locked(pc);
-  return true;
-}
-
 // Armv9.5 FEAT_PAuth_LR and FEAT_CPA instructions (used by arm64e_x1 slices such as iPhone19,4)
 // trap on Armv9.2 and older hosts even when classic FEAT_PAuth is present in hardware.
 // The shared cache's occurrences are lowered statically by fwprep; this handles corecrypto,
 // dyld, standalone executables, and edge cases like ADDPT/SUBPT with SP and imm3 > 4.
 bool armv9_5(mcontext_t& m, uint32_t insn) {
-  if (try_hotpatch_v95(m.pc, insn)) return true;
   // FEAT_PAuth_LR PAC*SPPC / AUT*SPPC (no-op with unsigned pointers).
   if ((insn & 0xffff8000u) == 0xdac18000u ||
       (insn & 0xffc0001fu) == 0xf380001fu) {
@@ -597,17 +363,6 @@ bool armv9_5(mcontext_t& m, uint32_t insn) {
 
 }  // namespace
 
-void set_no_patch_range(uint64_t lo, uint64_t hi) {
-  g_no_patch_lo = lo;
-  g_no_patch_hi = hi;
-}
-
-void reset_pools() {
-  std::lock_guard<std::mutex> hold(g_patch_lock);
-  g_npools = 0;
-  memset(g_patched_pcs, 0, sizeof g_patched_pcs);
-}
-
 void init() {
   const unsigned long hwcap = getauxval(AT_HWCAP);
   g_jscvt = !(hwcap & HWCAP_JSCVT);
@@ -665,12 +420,7 @@ bool emulate(ucontext_t* uc) {
   }
   if (g_rcpc && (insn & 0x3ffffc00u) == 0x38bfc000u)
     return ldapr(m, insn);
-  if (g_address_pac && address_pac(m, insn)) return true;
-  if (was_patched_pc(m.pc)) {
-    __builtin___clear_cache(reinterpret_cast<char*>(m.pc), reinterpret_cast<char*>(m.pc + 4));
-    return true;
-  }
-  return false;
+  return g_address_pac && address_pac(m, insn);
 }
 
 }  // namespace idroid::isa_compat

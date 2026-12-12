@@ -1756,6 +1756,15 @@ void input_from_host(const hostlink::Input& in) {
   std::lock_guard<std::mutex> hold(g_hid_lock);
   if (in.kind == hostlink::Input::kTouch || in.kind == hostlink::Input::kDisconnected) {
     HidService* d = hid_service_for(kUsagePageDigitizer, kUsageTouchScreen);
+    if (in.kind == hostlink::Input::kTouch && in.b == 0) {
+      static int touch_logs = 0;
+      if (touch_logs < 10) {
+        ++touch_logs;
+        logf("touch down: hid=%p queue=%p notify=%#x xy=(%.3f,%.3f)",
+             static_cast<void*>(d), d ? static_cast<void*>(d->queue) : nullptr,
+             d ? d->notify_port : 0u, in.x, in.y);
+      }
+    }
     if (!d) return;
     if (in.kind == hostlink::Input::kDisconnected) {
       for (uint32_t i = 0; i < 5; ++i) {
