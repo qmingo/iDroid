@@ -2628,13 +2628,25 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         // the matching event) -> the event. Only the telephony device answers copyEvent,
         // with the ring/silent switch's position; nothing takes element values.
         if (selector == 2) {
+          const auto& n = g_nodes[cn.node].props;
+          const Value* page = n.get("PrimaryUsagePage");
+          const Value* usage = n.get("PrimaryUsage");
+          if (page && page->num == kUsagePageSensor && usage && usage->num == 0xE4) {
+            static int hinge_logs = 0;
+            if (hinge_logs < 5) {
+              ++hinge_logs;
+              logf("hinge copyEvent: type=%llu opts=%llu inband=%zu out=%u/%llu",
+                   scalars.size() > 0 ? (unsigned long long)scalars[0] : 0ull,
+                   scalars.size() > 1 ? (unsigned long long)scalars[1] : 0ull,
+                   inband.size(), inband_out, (unsigned long long)ool_out);
+            }
+            out.ret = kIOReturnUnsupported;
+            return true;
+          }
           struct {
             HidEventHeader h;
             HidKeyboardEventData e;
           } __attribute__((packed)) q{};
-          const auto& n = g_nodes[cn.node].props;
-          const Value* page = n.get("PrimaryUsagePage");
-          const Value* usage = n.get("PrimaryUsage");
           HidKeyboardEventData match{};
           if (inband.size() >= sizeof q) memcpy(&match, inband.data() + sizeof q.h, sizeof match);
           if (!page || page->num != kUsagePageTelephony || !usage || usage->num != kUsageTelephonyPhone ||
