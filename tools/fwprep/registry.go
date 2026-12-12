@@ -487,12 +487,13 @@ func buildRegistry(dt *dtNode, camera bool) *regNode {
 	// The foldables' panel is the display the system draws on, and their digitizer must say
 	// so: a digitizer event with no displayUUID is a detached touch (as from a trackpad or
 	// an external screen), which the window server routes to itself and no app acts on. The
-	// touchscreen names disp0's UUID (IOMFBUUID below), and the two agree on the same one.
+	// framebuffer answers the display manager's UUID query with zeros (iokit.cpp, the shim's
+	// "everything else"), so that is the panel's UUID and the touchscreen names it.
 	hasDualDisplay := find(tree, "dispsec") != nil
-	const mainDisplayUUID = "00000000-0000-0000-0000-000000000001"
+	const panelDisplayUUID = "00000000-0000-0000-0000-000000000000"
 	touchExtra := vDict{{"DisplayIntegrated", vBool(true)}}
 	if hasDualDisplay {
-		touchExtra.set("displayUUID", vStr(mainDisplayUUID))
+		touchExtra.set("displayUUID", vStr(panelDisplayUUID))
 	}
 	services = append(services, hidService(id, "touchscreen", "Touchscreen", 0x0D, 0x04, touchExtra))
 	services = append(services, hidService(id, "buttons", "Buttons", 0x0C, 0x01, nil))
@@ -558,16 +559,10 @@ func buildRegistry(dt *dtNode, camera bool) *regNode {
 	// Display: the framebuffer service sits on the DeviceTree's display pipe (disp0), where
 	// IOMobileFramebuffer.framework looks for device_type and the panel properties.
 	if disp0 := find(tree, "disp0"); disp0 != nil {
-		dispProps := vDict{{"IOClass", vStr("IOMobileFramebufferShim")}, {"IOProviderClass", vStr("AppleARMIODevice")},
-			{"IOUserClientClass", vStr("IOMobileFramebufferUserClient")}, {"IOMFBDisplayExternal", vBool(false)}}
-		if hasDualDisplay {
-			disp0.props.set("primary", vData{1, 0, 0, 0})
-			dispProps.set("primary", vNum(1))
-			dispProps.set("IOMFBUUID", vStr(mainDisplayUUID))
-		}
 		disp0.children = append(disp0.children, &regNode{name: "disp0", class: "IOMobileFramebufferShim",
 			chain: append([]string{"IOMobileFramebufferShim", "IOMobileFramebuffer"}, base...), planes: 1, id: id.take(),
-			props: dispProps})
+			props: vDict{{"IOClass", vStr("IOMobileFramebufferShim")}, {"IOProviderClass", vStr("AppleARMIODevice")},
+				{"IOUserClientClass", vStr("IOMobileFramebufferUserClient")}, {"IOMFBDisplayExternal", vBool(false)}}})
 	}
 	if node := find(tree, "backlight"); node != nil && lcd(dt) {
 		node.children = append(node.children, backlightService(node, id))
@@ -808,7 +803,7 @@ func makeRegistry(devicetree, out string, camera bool) error {
 
 // Bump whenever what buildRegistry makes changes: a root made before is made again at its
 // next boot (refreshRegistry).
-const registryVersion = "12\n"
+const registryVersion = "13\n"
 
 // The same for what buildRegistry makes of a watch's tree alone, so that a change there makes
 // the watches' registries again and leaves the phones' (which keep no tree to make one from
