@@ -1309,6 +1309,7 @@ struct HidService {
   uint32_t* queue = nullptr;     // mapped in the guest (this process is its only client)
   uint32_t notify_port = 0;      // the client's receive right, by name
   uint64_t input_time = 0;       // the mach time of its latest event: its queue's times do not go back
+  pid_t client = 0;              // the host pid of the guest process that opened the service
 };
 std::mutex g_hid_lock;
 std::vector<HidService> g_hid;   // the services with a client
@@ -1321,6 +1322,7 @@ HidService* hid_service(int node) {
     if (h.node == node) return &h;
   HidService h;
   h.node = node;
+  h.client = getpid();
   if (const Value* v = g_nodes[node].props.get("PrimaryUsagePage")) h.usage_page = static_cast<uint32_t>(v->num);
   if (const Value* v = g_nodes[node].props.get("PrimaryUsage")) h.usage = static_cast<uint32_t>(v->num);
   g_hid.push_back(h);
@@ -1415,7 +1417,8 @@ void hid_enqueue(HidService& d, const void* data, uint32_t size) {
   if (tail == __atomic_load_n(&d.queue[1], __ATOMIC_ACQUIRE)) {
     // Data available: an empty message to the notification port.
     uint32_t msg[6] = {20 /*MAKE_SEND*/, 24, d.notify_port, 0, 0, 0};
-    ipc::kernel_send(d.notify_port, 20, reinterpret_cast<const uint8_t*>(msg), sizeof msg);
+    uint64_t sent = ipc::kernel_send(d.notify_port, 20, reinterpret_cast<const uint8_t*>(msg), sizeof msg);
+    if (sent) logf("hid notify to %#x failed: %#llx", d.notify_port, (unsigned long long)sent);
   }
 }
 
@@ -1760,9 +1763,11 @@ void input_from_host(const hostlink::Input& in) {
       static int touch_logs = 0;
       if (touch_logs < 10) {
         ++touch_logs;
-        logf("touch down: hid=%p queue=%p notify=%#x xy=(%.3f,%.3f)",
-             static_cast<void*>(d), d ? static_cast<void*>(d->queue) : nullptr,
-             d ? d->notify_port : 0u, in.x, in.y);
+        logf("touch down: hid=%p client=%d queue=%p notify=%#x head=%u tail=%u xy=(%.3f,%.3f)",
+             static_cast<void*>(d), d ? d->client : 0, d ? static_cast<void*>(d->queue) : nullptr,
+             d ? d->notify_port : 0u,
+             d && d->queue ? __atomic_load_n(&d->queue[1], __ATOMIC_ACQUIRE) : 0u,
+             d && d->queue ? __atomic_load_n(&d->queue[2], __ATOMIC_ACQUIRE) : 0u, in.x, in.y);
       }
     }
     if (!d) return;
