@@ -2669,13 +2669,24 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         oscal[0] = 1;
       } else if (conforms(g_nodes[cn.node], "IOHIDEventService")) {
         // IOHIDEventServiceUserClient: 0 open(options), 1 close, 2 copyEvent(type, options;
-        // the matching event) -> the event. Only the telephony device answers copyEvent,
-        // with the ring/silent switch's position; nothing takes element values.
+        // the matching event) -> the event. The hinge sensor answers with the hinge angle,
+        // the telephony device with the ring/silent switch's position; nothing else does.
         if (selector == 2) {
           const auto& n = g_nodes[cn.node].props;
           const Value* page = n.get("PrimaryUsagePage");
           const Value* usage = n.get("PrimaryUsage");
           if (page && page->num == kUsagePageSensor && usage && usage->num == kUsageHingeAngle) {
+            if (scalars.empty() || scalars[0] != 44) {
+              // Not a sensor event ask (type 44): say no, but note what it wanted, since
+              // the other hinge askers may want a different event.
+              static int hinge_other = 0;
+              if (hinge_other < 3)
+                logf("hinge copyEvent: ask type %llu, not answering (in %zu bytes)",
+                     scalars.empty() ? 0xffffffffull : scalars[0], inband.size());
+              ++hinge_other;
+              out.ret = kIOReturnUnsupported;
+              return true;
+            }
             // CLAngleNotifier (in backboardd) asks for the hinge angle with copyEvent of a
             // sensor event (type 44), whose input struct is the event it wants: a header and
             // a zeroed 48-byte sensor data. The answer, its event with the angle in it, goes
@@ -2713,6 +2724,13 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
               inband_out = sizeof q;
               memcpy(obytes.data(), &q, sizeof q);
             }
+            // The reply goes out here: falling through would reach the telephony match
+            // below, which rejects every non-ringer ask, discarding the answer.
+            out.inband(obytes.data(), inband_out);
+            out.u32(scalar_out);
+            for (uint32_t k = 0; k < scalar_out; ++k) out.u64(oscal[k]);
+            out.u64(ool_written);  // ool_output_size
+            return true;
           }
           struct {
             HidEventHeader h;
