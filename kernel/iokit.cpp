@@ -1321,6 +1321,10 @@ constexpr uint32_t kUsagePageTelephony = 0x0B, kUsageTelephonyPhone = 0x01, kUsa
 // The hinge angle, on the sensor page, of the foldables: CoreMotion's CLAngleNotifier asks
 // the sensor for it with copyEvent.
 constexpr uint32_t kUsageHingeAngle = 0xE4;
+// The fold state, on Apple's vendor page 0xFFCC, of the foldables: CoreMotion's
+// CLDeviceStateNotifier looks up the device by this usage pair and asks it for its
+// DeviceState report with copyEvent.
+constexpr uint32_t kUsagePageDeviceState = 0xFFCC, kUsageDeviceState = 0x1D;
 
 struct HidService {
   int node = -1;
@@ -1484,6 +1488,18 @@ struct HidSensorEventData {
 static_assert(sizeof(HidSensorEventData) == 48);
 
 constexpr uint32_t kHidOptAbsolute = 1;
+
+// IOHIDVendorDefinedEventData, 28 bytes plus the report: the vendor-defined event the
+// foldables' device-state device answers copyEvent with. The report is 8 bytes here, whose
+// first byte is the fold state (2 = open).
+struct HidVendorDefinedEventData {
+  uint32_t size, type, options;
+  uint8_t depth, reserved[3];
+  uint16_t usage_page, usage;
+  uint32_t version, length;
+  uint8_t data[8];
+} __attribute__((packed));
+static_assert(sizeof(HidVendorDefinedEventData) == 36);
 
 // A touch becomes what a digitizer driver reports: a hand event (the collection) with one
 // finger event per contact.
@@ -2670,7 +2686,8 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       } else if (conforms(g_nodes[cn.node], "IOHIDEventService")) {
         // IOHIDEventServiceUserClient: 0 open(options), 1 close, 2 copyEvent(type, options;
         // the matching event) -> the event. The hinge sensor answers with the hinge angle,
-        // the telephony device with the ring/silent switch's position; nothing else does.
+        // the device-state device with the fold-state report, the telephony device with
+        // the ring/silent switch's position; nothing else does.
         if (selector == 2) {
           const auto& n = g_nodes[cn.node].props;
           const Value* page = n.get("PrimaryUsagePage");
@@ -2726,6 +2743,52 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
             }
             // The reply goes out here: falling through would reach the telephony match
             // below, which rejects every non-ringer ask, discarding the answer.
+            out.inband(obytes.data(), inband_out);
+            out.u32(scalar_out);
+            for (uint32_t k = 0; k < scalar_out; ++k) out.u64(oscal[k]);
+            out.u64(ool_written);  // ool_output_size
+            return true;
+          }
+          if (page && page->num == kUsagePageDeviceState && usage && usage->num == kUsageDeviceState) {
+            // CLDeviceStateNotifier (in SpringBoard) looks the device up by the usage pair
+            // and asks for its DeviceState report with copyEvent, whose answer is a
+            // vendor-defined event (type 1) carrying the report: 8 bytes whose first byte
+            // is the fold state. It accepts only state 2, open, and reads the report length
+            // back to know the answer is a DeviceState report at all; until it gets one it
+            // logs "copyEvent returned invalid event ref" (after "null service ref for
+            // usage pair {65292, 29}" when there is no such device), and SpringBoard holds
+            // its cover presentation, which takes every touch. The panel is the inner
+            // display, used open, so the state is always 2. Its parse reads the event's
+            // timestamps besides the report, so they go out filled.
+            struct {
+              HidEventHeader h;
+              HidVendorDefinedEventData e;
+            } __attribute__((packed)) q{};
+            q.h.timestamp = commpage::absolute_time();
+            q.h.sender = g_nodes[cn.node].id;
+            q.h.options = kHidOptAbsolute;
+            q.h.event_count = 1;
+            q.e.size = sizeof q.e;
+            q.e.type = 1;  // vendor defined
+            q.e.usage_page = kUsagePageDeviceState;
+            q.e.usage = kUsageDeviceState;
+            q.e.length = 8;
+            q.e.data[0] = 2;  // open
+            static int state_asks = 0;
+            if (state_asks < 3)
+              logf("device-state copyEvent: answered open (ask type %llu, in %zu bytes, out %u)",
+                   scalars.empty() ? 0xffffffffull : scalars[0], inband.size(), inband_out);
+            ++state_asks;
+            if (ool_addr && ool_out) {
+              if (ool_out < sizeof q || !vm::range_in_guest(ool_addr, sizeof q)) { out.ret = kIOReturnBadArgument; return true; }
+              memcpy(reinterpret_cast<void*>(ool_addr), &q, sizeof q);
+              ool_written = sizeof q;
+              inband_out = 0;
+            } else {
+              if (inband_out < sizeof q) { out.ret = kIOReturnBadArgument; return true; }
+              inband_out = sizeof q;
+              memcpy(obytes.data(), &q, sizeof q);
+            }
             out.inband(obytes.data(), inband_out);
             out.u32(scalar_out);
             for (uint32_t k = 0; k < scalar_out; ++k) out.u64(oscal[k]);

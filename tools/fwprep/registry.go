@@ -492,8 +492,11 @@ func buildRegistry(dt *dtNode, camera bool) *regNode {
 	}
 	hasDualDisplay := find(tree, "dispsec") != nil
 	if hasDualDisplay {
-		// Hinge angle sensor (HID Sensor Page 0x20, Usage 0xE4) queried by CLAngleNotifier.
+		// Hinge angle sensor (HID Sensor Page 0x20, Usage 0xE4) queried by CLAngleNotifier,
+		// and the device-state device (Apple vendor page 0xFFCC, Usage 0x1D) whose
+		// DeviceState report CLDeviceStateNotifier reads, both in the foldables.
 		services = append(services, hidService(id, "hingeangle", "Hinge Angle", 0x20, 0xE4, nil))
+		services = append(services, hidService(id, "devicestate", "Device State", 0xFFCC, 0x1D, nil))
 	}
 
 	services = append(services, batteryService(id))
@@ -783,7 +786,7 @@ func makeRegistry(devicetree, out string, camera bool) error {
 
 // Bump whenever what buildRegistry makes changes: a root made before is made again at its
 // next boot (refreshRegistry).
-const registryVersion = "9\n"
+const registryVersion = "10\n"
 
 // The same for what buildRegistry makes of a watch's tree alone, so that a change there makes
 // the watches' registries again and leaves the phones' (which keep no tree to make one from
