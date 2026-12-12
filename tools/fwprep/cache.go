@@ -225,6 +225,8 @@ const (
 	addpt          = 0x9A002000 // FEAT_CPA ADDPT/SUBPT Xd|SP, Xn|SP, Xm{, LSL #imm3}
 	maddptMask     = 0xFFE00000
 	maddpt         = 0x9B600000 // FEAT_CPA MADDPT/MSUBPT Xd, Xn, Xm, Xa
+	hbcMask        = 0xFF000010
+	hbcBranch      = 0x54000010 // FEAT_HBC BC.cond label
 	insnBr         = 0xD61F0000 // BLR: | 1<<21
 	authBranchMask = 0xFFDFF800
 	authBranchReg  = 0xD71F0800 // BRAA/BRAB/BLRAA/BLRAB Xn, Xm
@@ -287,6 +289,9 @@ func plainPauth(w uint32) uint32 {
 	case w&maddptMask == maddpt:
 		// Lower FEAT_CPA MADDPT/MSUBPT (bits 23:21 = 011) to plain MADD/MSUB (000).
 		return w &^ 0x00600000
+	case w&hbcMask == hbcBranch:
+		// Lower FEAT_HBC BC.cond to plain B.cond (clear bit 4).
+		return w &^ 0x10
 	case w&ldraaMask == ldraa:
 		rn, rt := (w>>5)&0x1F, w&0x1F
 		off := (int32((w>>12)&0x1FF) - int32((w>>13)&0x200)) * 8 // S:imm9, signed, in bytes

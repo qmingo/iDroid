@@ -64,6 +64,8 @@ var launchdDisabledLabels = []string{
 	"com.apple.driverkitd",
 	"com.apple.appleh13camerad",
 	"com.apple.dietappleh13camerad",
+	"com.apple.appleh16camerad",
+	"com.apple.dietappleh16camerad",
 	"com.apple.uarpassetmanagerd",
 	"com.apple.uarpd",
 	"com.apple.uarphidd",

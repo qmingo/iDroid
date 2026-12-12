@@ -767,6 +767,40 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
           if (mapped > filesize) memset(reinterpret_cast<void*>(vmaddr + filesize), 0, mapped - filesize);
           if (initprot & 4) {
             rewrite_tpidrro(vmaddr, filesize);
+            // Lower Armv9.5 FEAT_PAuth_LR, FEAT_CPA, and FEAT_HBC in instruction sections of
+            // standalone executables (e.g. dyld, launchd, backboardd on arm64e_x1) so they run
+            // natively without SIGILL trap overhead on Armv9.2 and older hosts.
+            uint32_t nsects = rd<uint32_t>(c + 64);
+            bool patched_v95 = false;
+            for (uint32_t s = 0; s < nsects && 72 + (s + 1) * 80ull <= size; ++s) {
+              const uint8_t* sect = c + 72 + s * 80;
+              uint64_t saddr = rd<uint64_t>(sect + 32) + slide;
+              uint64_t ssize = rd<uint64_t>(sect + 40);
+              uint32_t sflags = rd<uint32_t>(sect + 64);
+              if (!(sflags & 0x80000400u) || saddr < vmaddr || saddr + ssize > vmaddr + filesize) continue;
+              auto* sw = reinterpret_cast<uint32_t*>(saddr);
+              for (uint64_t k = 0; k < ssize / 4; ++k) {
+                uint32_t w = sw[k], r_w = 0;
+                if ((w & 0xffff8000u) == 0xdac18000u || (w & 0xffc0001fu) == 0xf380001fu) {
+                  r_w = 0xd503201fu;  // NOP
+                } else if ((w & 0xffc0001fu) == 0x5500001fu || (w & 0xfffffbe0u) == 0xd65f0be0u) {
+                  r_w = 0xd65f03c0u;  // RET
+                } else if ((w & 0xbfe0e000u) == 0x9a002000u) {
+                  uint32_t imm3 = (w >> 10) & 7u, rn = (w >> 5) & 31u, rd_ = w & 31u, op = w & 0x40000000u;
+                  if (imm3 <= 4u) r_w = 0x8b206000u | op | (w & 0x001f1fffu);
+                  else if (rn != 31u && rd_ != 31u) r_w = 0x8b000000u | op | (w & 0x001f1fffu);
+                } else if ((w & 0xffe00000u) == 0x9b600000u) {
+                  r_w = w & ~0x00600000u;  // MADD/MSUB
+                } else if ((w & 0xff000010u) == 0x54000010u) {
+                  r_w = w & ~0x10u;  // BC.cond -> B.cond
+                }
+                if (r_w) { sw[k] = r_w; patched_v95 = true; }
+              }
+            }
+            if (patched_v95) {
+              __builtin___clear_cache(reinterpret_cast<char*>(vmaddr),
+                                      reinterpret_cast<char*>(vmaddr + filesize));
+            }
             if (filetype == 7 && dyld_tramp) {
               // Rewrite standalone /usr/lib/dyld's svc #0x80 sites to the adjacent trampoline page.
               auto* w = reinterpret_cast<uint32_t*>(vmaddr);

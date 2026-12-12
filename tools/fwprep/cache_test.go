@@ -30,6 +30,7 @@ var pauthCases = []struct {
 	{"addpt sp, sp, x2, lsl #5: left for SIGILL", 0x9A0237FF, 0},
 	{"maddpt x0, x1, x2, x3 -> madd", 0x9B620C20, 0x9B020C20},
 	{"msubpt x0, x1, x2, x3 -> msub", 0x9B628C20, 0x9B028C20},
+	{"bc.eq . -> b.eq .", 0x54000010, 0x54000000},
 	{"braa x9, x13 -> br x9", 0xD71F092D, 0xD61F0120},
 	{"blrab x1, x2 -> blr x1", 0xD73F0C22, 0xD63F0020},
 	{"braaz x3 -> br x3", 0xD61F087F, 0xD61F0060},

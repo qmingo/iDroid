@@ -243,6 +243,121 @@ bool armv9_5(mcontext_t& m, uint32_t insn) {
     m.pc += 4;
     return true;
   }
+  // FEAT_HBC BC.cond label (0x54000010, mask 0xFF000010).
+  if ((insn & 0xff000010u) == 0x54000010u) {
+    const unsigned cond = insn & 15;
+    const bool N = (m.pstate >> 31) & 1;
+    const bool Z = (m.pstate >> 30) & 1;
+    const bool C = (m.pstate >> 29) & 1;
+    const bool V = (m.pstate >> 28) & 1;
+    bool take = false;
+    switch (cond >> 1) {
+      case 0: take = Z; break;                  // EQ / NE
+      case 1: take = C; break;                  // CS / CC
+      case 2: take = N; break;                  // MI / PL
+      case 3: take = V; break;                  // VS / VC
+      case 4: take = C && !Z; break;            // HI / LS
+      case 5: take = N == V; break;             // GE / LT
+      case 6: take = !Z && (N == V); break;     // GT / LE
+      case 7: take = true; break;               // AL / NV
+    }
+    if ((cond & 1) && cond < 14) take = !take;
+    int32_t imm19 = static_cast<int32_t>((insn >> 5) & 0x7ffffu);
+    if (imm19 & 0x40000) imm19 -= 0x80000;
+    m.pc = take ? (m.pc + static_cast<int64_t>(imm19) * 4) : (m.pc + 4);
+    return true;
+  }
+  // FEAT_CSSC unary: CTZ (0x5AC01800), CNT (0x5AC01C00), ABS (0x5AC02000).
+  const uint32_t cssc1 = insn & 0x7ffffc00u;
+  if (cssc1 == 0x5ac01800u || cssc1 == 0x5ac01c00u || cssc1 == 0x5ac02000u) {
+    const bool sf = (insn >> 31) & 1;
+    const unsigned rd = insn & 31;
+    const unsigned rn = (insn >> 5) & 31;
+    const uint64_t v = rn == 31 ? 0ull : m.regs[rn];
+    uint64_t res = 0;
+    if (cssc1 == 0x5ac01800u) {  // CTZ
+      res = sf ? static_cast<uint64_t>(std::countr_zero(v))
+               : static_cast<uint64_t>(std::countr_zero(static_cast<uint32_t>(v)));
+    } else if (cssc1 == 0x5ac01c00u) {  // CNT
+      res = sf ? static_cast<uint64_t>(std::popcount(v))
+               : static_cast<uint64_t>(std::popcount(static_cast<uint32_t>(v)));
+    } else {  // ABS
+      if (sf) {
+        int64_t sv = static_cast<int64_t>(v);
+        res = sv < 0 ? static_cast<uint64_t>(0ull - v) : v;
+      } else {
+        uint32_t uv = static_cast<uint32_t>(v);
+        int32_t sv = static_cast<int32_t>(uv);
+        res = sv < 0 ? static_cast<uint32_t>(0u - uv) : uv;
+      }
+    }
+    if (rd != 31) m.regs[rd] = sf ? res : static_cast<uint32_t>(res);
+    m.pc += 4;
+    return true;
+  }
+  // FEAT_CSSC binary register: SMAX/UMAX/SMIN/UMIN (0x1AC06000, mask 0x7FE0F000).
+  if ((insn & 0x7fe0f000u) == 0x1ac06000u) {
+    const bool sf = (insn >> 31) & 1;
+    const unsigned opc = (insn >> 10) & 3;  // 0=SMAX, 1=UMAX, 2=SMIN, 3=UMIN
+    const unsigned rd = insn & 31;
+    const unsigned rn = (insn >> 5) & 31;
+    const unsigned rm = (insn >> 16) & 31;
+    const uint64_t vn = rn == 31 ? 0ull : m.regs[rn];
+    const uint64_t vm_ = rm == 31 ? 0ull : m.regs[rm];
+    uint64_t res = 0;
+    if (sf) {
+      switch (opc) {
+        case 0: res = static_cast<int64_t>(vn) >= static_cast<int64_t>(vm_) ? vn : vm_; break;
+        case 1: res = vn >= vm_ ? vn : vm_; break;
+        case 2: res = static_cast<int64_t>(vn) <= static_cast<int64_t>(vm_) ? vn : vm_; break;
+        case 3: res = vn <= vm_ ? vn : vm_; break;
+      }
+    } else {
+      const uint32_t a = static_cast<uint32_t>(vn), b = static_cast<uint32_t>(vm_);
+      switch (opc) {
+        case 0: res = static_cast<int32_t>(a) >= static_cast<int32_t>(b) ? a : b; break;
+        case 1: res = a >= b ? a : b; break;
+        case 2: res = static_cast<int32_t>(a) <= static_cast<int32_t>(b) ? a : b; break;
+        case 3: res = a <= b ? a : b; break;
+      }
+    }
+    if (rd != 31) m.regs[rd] = sf ? res : static_cast<uint32_t>(res);
+    m.pc += 4;
+    return true;
+  }
+  // FEAT_CSSC immediate: SMAX/UMAX/SMIN/UMIN (0x11C00000, mask 0x7FF00000).
+  if ((insn & 0x7ff00000u) == 0x11c00000u) {
+    const bool sf = (insn >> 31) & 1;
+    const unsigned opc = (insn >> 18) & 3;  // 0=SMAX, 1=UMAX, 2=SMIN, 3=UMIN
+    const uint8_t raw8 = static_cast<uint8_t>((insn >> 10) & 0xffu);
+    const unsigned rd = insn & 31;
+    const unsigned rn = (insn >> 5) & 31;
+    const uint64_t vn = rn == 31 ? 0ull : m.regs[rn];
+    uint64_t res = 0;
+    if (sf) {
+      const int64_t si = static_cast<int8_t>(raw8);
+      const uint64_t ui = raw8;
+      switch (opc) {
+        case 0: res = static_cast<int64_t>(vn) >= si ? vn : static_cast<uint64_t>(si); break;
+        case 1: res = vn >= ui ? vn : ui; break;
+        case 2: res = static_cast<int64_t>(vn) <= si ? vn : static_cast<uint64_t>(si); break;
+        case 3: res = vn <= ui ? vn : ui; break;
+      }
+    } else {
+      const uint32_t a = static_cast<uint32_t>(vn);
+      const int32_t si = static_cast<int8_t>(raw8);
+      const uint32_t ui = raw8;
+      switch (opc) {
+        case 0: res = static_cast<int32_t>(a) >= si ? a : static_cast<uint32_t>(si); break;
+        case 1: res = a >= ui ? a : ui; break;
+        case 2: res = static_cast<int32_t>(a) <= si ? a : static_cast<uint32_t>(si); break;
+        case 3: res = a <= ui ? a : ui; break;
+      }
+    }
+    if (rd != 31) m.regs[rd] = sf ? res : static_cast<uint32_t>(res);
+    m.pc += 4;
+    return true;
+  }
   return false;
 }
 
