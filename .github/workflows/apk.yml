@@ -10,7 +10,7 @@ name: APK
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'feat/fold6-duo']
     tags: ['v*']
     paths-ignore: ['site/**', '**/*.md', '.github/workflows/site.yml', '.github/workflows/issues.yml', '.github/workflows/pr-review.yml', '.github/workflows/docker.yml', '.github/ISSUE_TEMPLATE/**', '.github/scripts/**', '.github/prompts/**']
   pull_request:
@@ -22,7 +22,7 @@ on:
 # none, so each pull request would build Turnip and the Metal bundle for itself.
 concurrency:
   group: apk-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.ref == 'refs/heads/feat/fold6-duo' }}
 
 permissions:
   contents: read
