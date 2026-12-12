@@ -217,6 +217,36 @@ TrampPool g_pools[kMaxPools];
 int g_npools = 0;
 uint64_t g_no_patch_lo = 0, g_no_patch_hi = 0;
 
+// Open-addressed hash set of PCs hot-patched in this process. When two threads hit
+// SIGILL on the same instruction simultaneously, the first thread rewrites *pc to a
+// legal ARMv8 instruction while the second thread is entering the signal handler; the
+// second thread then reads the already-patched instruction and must retry instead of
+// dying with SIGILL.
+constexpr size_t kPatchedCap = 8192;
+uint64_t g_patched_pcs[kPatchedCap];
+
+void record_patched_pc_locked(uint64_t pc) {
+  size_t idx = (pc >> 2) & (kPatchedCap - 1);
+  for (size_t i = 0; i < kPatchedCap; ++i) {
+    uint64_t& slot = g_patched_pcs[(idx + i) & (kPatchedCap - 1)];
+    if (slot == 0 || slot == pc) {
+      slot = pc;
+      return;
+    }
+  }
+}
+
+bool was_patched_pc(uint64_t pc) {
+  std::lock_guard<std::mutex> hold(g_patch_lock);
+  size_t idx = (pc >> 2) & (kPatchedCap - 1);
+  for (size_t i = 0; i < kPatchedCap; ++i) {
+    uint64_t slot = g_patched_pcs[(idx + i) & (kPatchedCap - 1)];
+    if (slot == 0) return false;
+    if (slot == pc) return true;
+  }
+  return false;
+}
+
 bool can_hotpatch(uint64_t pc) {
   if (pc >= g_no_patch_lo && pc < g_no_patch_hi) return false;
   return true;
@@ -293,11 +323,15 @@ bool try_hotpatch_v95(uint64_t pc, uint32_t insn) {
   std::lock_guard<std::mutex> hold(g_patch_lock);
   uint32_t cur = 0;
   memcpy(&cur, reinterpret_cast<const void*>(pc), 4);
-  if (cur != insn) return true;  // Another thread already patched it; retry execution.
+  if (cur != insn) {
+    __builtin___clear_cache(reinterpret_cast<char*>(pc), reinterpret_cast<char*>(pc + 4));
+    return true;  // Another thread already patched it; retry execution.
+  }
 
   if (uint32_t plain = plain_v95_single(insn)) {
     if (vm::write_code(pc, &plain, 4)) {
       __builtin___clear_cache(reinterpret_cast<char*>(pc), reinterpret_cast<char*>(pc + 4));
+      record_patched_pc_locked(pc);
       return true;
     }
     return false;
@@ -328,6 +362,7 @@ bool try_hotpatch_v95(uint64_t pc, uint32_t insn) {
         (insn & 0x7fe0f000u) == 0x1ac06000u || (insn & 0x7ff00000u) == 0x11c00000u) {
       if (vm::write_code(pc, &nop, 4)) {
         __builtin___clear_cache(reinterpret_cast<char*>(pc), reinterpret_cast<char*>(pc + 4));
+        record_patched_pc_locked(pc);
         return true;
       }
     }
@@ -391,6 +426,7 @@ bool try_hotpatch_v95(uint64_t pc, uint32_t insn) {
   __builtin___clear_cache(reinterpret_cast<char*>(slot), reinterpret_cast<char*>(slot + static_cast<size_t>(n) * 4));
   if (!vm::write_code(pc, &b_to, 4)) return false;
   __builtin___clear_cache(reinterpret_cast<char*>(pc), reinterpret_cast<char*>(pc + 4));
+  record_patched_pc_locked(pc);
   return true;
 }
 
@@ -569,6 +605,7 @@ void set_no_patch_range(uint64_t lo, uint64_t hi) {
 void reset_pools() {
   std::lock_guard<std::mutex> hold(g_patch_lock);
   g_npools = 0;
+  memset(g_patched_pcs, 0, sizeof g_patched_pcs);
 }
 
 void init() {
@@ -628,7 +665,12 @@ bool emulate(ucontext_t* uc) {
   }
   if (g_rcpc && (insn & 0x3ffffc00u) == 0x38bfc000u)
     return ldapr(m, insn);
-  return g_address_pac && address_pac(m, insn);
+  if (g_address_pac && address_pac(m, insn)) return true;
+  if (was_patched_pc(m.pc)) {
+    __builtin___clear_cache(reinterpret_cast<char*>(m.pc), reinterpret_cast<char*>(m.pc + 4));
+    return true;
+  }
+  return false;
 }
 
 }  // namespace idroid::isa_compat
