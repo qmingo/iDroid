@@ -775,13 +775,19 @@ func readDeviceTree(path string) (*dtNode, []byte, error) {
 	return dt, raw, err
 }
 
-// makeRegistry turns the phone's DeviceTree (an IM4P, or its payload) into registry.bin.
+// makeRegistry turns the device's DeviceTree (an IM4P, or its payload) into registry.bin.
 func makeRegistry(devicetree, out string, camera bool) error {
 	dt, _, err := readDeviceTree(devicetree)
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(out, serializeRegistry(nodeValue(buildRegistry(dt, camera))), 0o644)
+	var reg *regNode
+	if isMacTree(dt) {
+		reg = buildMacRegistry(dt)
+	} else {
+		reg = buildRegistry(dt, camera)
+	}
+	return os.WriteFile(out, serializeRegistry(nodeValue(reg)), 0o644)
 }
 
 // Bump whenever what buildRegistry makes changes: a root made before is made again at its
@@ -793,6 +799,9 @@ const registryVersion = "11\n"
 // where an older fwprep installed them).
 const watchRegistryVersion = "3.1\n"
 
+// The same for macOS roots.
+const macRegistryVersion = "mac-1\n"
+
 // And of an iPad's tree.
 const padRegistryVersion = "1\n"
 
@@ -800,6 +809,8 @@ const padRegistryVersion = "1\n"
 func stampFor(dt *dtNode) string {
 	if m, _ := dt.prop("model"); strings.HasPrefix(cstr(m), "Watch") {
 		return watchRegistryVersion
+	} else if strings.HasPrefix(cstr(m), "Mac") {
+		return macRegistryVersion
 	} else if strings.HasPrefix(cstr(m), "iPad") {
 		return padRegistryVersion
 	}
@@ -870,7 +881,13 @@ func writeRegistry(dir string, dt *dtNode, keepTree []byte) error {
 	if err := writeIdentity(dir, dt); err != nil {
 		return err
 	}
-	return writeRegistryAndStamp(dir, nodeValue(buildRegistry(dt, false)), stampFor(dt))
+	var reg *regNode
+	if isMacTree(dt) {
+		reg = buildMacRegistry(dt)
+	} else {
+		reg = buildRegistry(dt, false)
+	}
+	return writeRegistryAndStamp(dir, nodeValue(reg), stampFor(dt))
 }
 
 func writeRegistryAndStamp(dir string, v value, stamp string) error {

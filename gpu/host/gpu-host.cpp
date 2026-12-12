@@ -42,6 +42,8 @@
 #include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
+#include <sched.h>
+#include <sys/resource.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
@@ -265,6 +267,112 @@ bool peer_gone(int fd) {
   return n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR);
 }
 
+// The big.LITTLE placement of this process's render/display threads: a thread that wakes per
+// frame gets the render priority, and on a heterogeneous CPU the performance cores. The ADPF
+// session those threads report their frames to is FrameHint's (frame_hint.hpp), which keeps the
+// process's one session and times each frame from the compositor's swap to the window's picture.
+struct GpuPerf {
+  bool has_p_cores = false;
+  int p_cpus = 0;
+  cpu_set_t p_mask{};
+  std::mutex lock;  // one look at /proc at a time
+
+  void init() {
+    // Detect P-cores (all clusters faster than the lowest-frequency efficiency cluster).
+    struct Pol { long max_khz; cpu_set_t mask; int count; };
+    Pol pols[16]{};
+    int npol = 0;
+    long min_khz = 0, max_khz = 0;
+    if (DIR* d = opendir("/sys/devices/system/cpu/cpufreq")) {
+      while (dirent* e = readdir(d)) {
+        if (strncmp(e->d_name, "policy", 6) != 0 || npol >= 16) continue;
+        char path[256], buf[256];
+        snprintf(path, sizeof path, "/sys/devices/system/cpu/cpufreq/%s/cpuinfo_max_freq", e->d_name);
+        FILE* f = fopen(path, "r");
+        if (!f) continue;
+        long khz = 0;
+        if (fscanf(f, "%ld", &khz) != 1) khz = 0;
+        fclose(f);
+        if (khz <= 0) continue;
+        snprintf(path, sizeof path, "/sys/devices/system/cpu/cpufreq/%s/related_cpus", e->d_name);
+        f = fopen(path, "r");
+        if (!f) continue;
+        size_t n = fread(buf, 1, sizeof buf - 1, f);
+        fclose(f);
+        buf[n] = '\0';
+        CPU_ZERO(&pols[npol].mask);
+        pols[npol].max_khz = khz;
+        const char* p = buf;
+        while (*p) {
+          while (*p == ' ' || *p == ',' || *p == '\t' || *p == '\n' || *p == '\r') ++p;
+          if (!*p) break;
+          char* end = nullptr;
+          long a = strtol(p, &end, 10);
+          if (end == p) break;
+          p = end;
+          long b = (*p == '-') ? strtol(p + 1, &end, 10) : a;
+          if (*p == '-' && end > p + 1) p = end;
+          for (long c = a; c <= b && c >= 0 && c < CPU_SETSIZE; ++c) {
+            if (!CPU_ISSET(static_cast<int>(c), &pols[npol].mask)) {
+              CPU_SET(static_cast<int>(c), &pols[npol].mask);
+              ++pols[npol].count;
+            }
+          }
+        }
+        if (pols[npol].count > 0) {
+          if (min_khz == 0 || khz < min_khz) min_khz = khz;
+          if (khz > max_khz) max_khz = khz;
+          ++npol;
+        }
+      }
+      closedir(d);
+    }
+    if (npol >= 2 && max_khz > min_khz + min_khz / 10) {
+      CPU_ZERO(&p_mask);
+      for (int i = 0; i < npol; ++i) {
+        if (pols[i].max_khz <= min_khz + min_khz / 20) continue;
+        for (int c = 0; c < CPU_SETSIZE; ++c) {
+          if (CPU_ISSET(c, &pols[i].mask) && !CPU_ISSET(c, &p_mask)) {
+            CPU_SET(c, &p_mask);
+            ++p_cpus;
+          }
+        }
+      }
+      has_p_cores = (p_cpus >= 4);
+    }
+  }
+
+  void boost_tid(int32_t tid, int nice_val, bool pin_p) {
+    setpriority(PRIO_PROCESS, static_cast<id_t>(tid), nice_val);
+    if (pin_p && has_p_cores) sched_setaffinity(tid, sizeof p_mask, &p_mask);
+  }
+
+  // Each thread of this process whose work is a frame's: its window draw, its submissions and
+  // their completions. Never "reims-vgpu.grap": Linux truncates a thread's comm to 15 bytes, so
+  // the background shader compile pool ("reims-vgpu.graphics-compile-0..3") shares that prefix
+  // and is no part of a frame.
+  void apply_placement() {
+    std::lock_guard<std::mutex> hold(lock);
+    if (DIR* d = opendir("/proc/self/task")) {
+      while (dirent* e = readdir(d)) {
+        if (e->d_name[0] < '0' || e->d_name[0] > '9') continue;
+        int32_t tid = static_cast<int32_t>(atoi(e->d_name));
+        char path[96], comm[64] = {};
+        snprintf(path, sizeof path, "/proc/self/task/%d/comm", tid);
+        int fd = open(path, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) continue;
+        ssize_t n = read(fd, comm, sizeof comm - 1);
+        close(fd);
+        if (n <= 0) continue;
+        if (strncmp(comm, "reims-vgpu.wind", 15) == 0 || strncmp(comm, "m2v-submit", 10) == 0 ||
+            strncmp(comm, "m2v-complete", 12) == 0)
+          boost_tid(tid, -8, true);
+      }
+      closedir(d);
+    }
+  }
+};
+
 struct Queue {
   RgfxQueueCreate create;
   uint64_t last_producer = 0;  // the completion ring's producer at the last look
@@ -280,6 +388,7 @@ struct SurfaceBlock {
   uint64_t serial = 0;
   uint64_t ram_offset = 0, length = 0;  // its pages in the surface RAM
   std::map<uint64_t, int> holds;        // client -> its asks not yet let go
+  bool poster = false;                  // a full-screen render target of the wallpaper extension
   bool making = true;                   // its SURFACE_PAGES is not answered yet
   bool releasing = false;               // its BLOCK_RELEASE is not answered yet
   uint64_t cpu_gen = 0;                 // its count of read-write CPU locks
@@ -301,7 +410,9 @@ struct EventPort {
 struct Client {
   uint64_t id = 0;
   uint64_t key = 0;
-  std::string name;  // its process, for the log
+  std::string name = "?";  // its process, for the log
+  bool draws_poster = false;
+  bool compositor = false;
   int connections = 0;
   int calls = 0;  // in flight
   std::atomic<bool> closed{false};  // its close has begun: no call starts
@@ -410,6 +521,7 @@ class Host {
     }
     const uint64_t end = (size_ - RGFX_CURSOR_SPAN) & ~(kPage - 1);
     free_[RGFX_CONTEXT_ALLOCATIONS_OFFSET] = end - RGFX_CONTEXT_ALLOCATIONS_OFFSET;
+    perf_.init();
     service_ = std::thread([this] { service_loop(); });
     RgfxDeviceInfo info;
     memcpy(&info, const_cast<uint8_t*>(region_) + RGFX_DEVICE_INFO_OFFSET, sizeof info);
@@ -426,6 +538,7 @@ class Host {
     say("surfaces: %s (surface RAM %llu MiB, linear textures' rows aligned to %u bytes)",
         surfaces_in_place_ ? "in place, cached" : "copied", (unsigned long long)(ram_size_ >> 20),
         info.version == RGFX_DEVICE_INFO_VERSION ? info.min_linear_alignment_bgra8 : 0);
+    perf_.apply_placement();
     return true;
   }
 
@@ -783,6 +896,11 @@ class Host {
   // queues' rings (RgfxAccelerator::queueInterrupt), which wakes a process's completion thread
   // for a ring whose producer moved and that holds records the process has not taken.
   void service_loop() {
+    {
+      int32_t tid = static_cast<int32_t>(syscall(SYS_gettid));
+      perf_.boost_tid(tid, -8, true);
+      perf_.apply_placement();
+    }
     const uint64_t data = RGFX_CONTROL_RING_DATA_SIZE;
     uint64_t serviced = 0;
     for (;;) {
@@ -829,25 +947,27 @@ class Host {
         if (load64(ring0_complete() + kProducer) == consumed_) break;
       }
       take_display_ring();
-      std::lock_guard<std::mutex> hold(lock_);
-      bool completed = false;
-      for (auto& [id, c] : clients_) {
-        bool client_woke = false;
-        for (Queue& q : c->queues) {
-          volatile uint8_t* complete = region_ + q.create.complete_offset;
-          uint64_t producer = load64(complete + kProducer);
-          if (g_verbose) note_posted(*c, q);
-          if (producer == q.last_producer) continue;
-          completed |= note_completed(*c, q, complete, producer);
-          q.last_producer = producer;
-          if (producer != load64(complete + kConsumer)) {
-            c->wakes++;
-            client_woke = true;
+      {
+        std::lock_guard<std::mutex> hold(lock_);
+        bool completed = false;
+        for (auto& [id, c] : clients_) {
+          bool client_woke = false;
+          for (Queue& q : c->queues) {
+            volatile uint8_t* complete = region_ + q.create.complete_offset;
+            uint64_t producer = load64(complete + kProducer);
+            if (g_verbose) note_posted(*c, q);
+            if (producer == q.last_producer) continue;
+            completed |= note_completed(*c, q, complete, producer);
+            q.last_producer = producer;
+            if (producer != load64(complete + kConsumer)) {
+              c->wakes++;
+              client_woke = true;
+            }
           }
+          if (client_woke) c->wakes_changed.notify_all();
         }
-        if (client_woke) c->wakes_changed.notify_all();
+        if (completed) queues_changed_.notify_all();
       }
-      if (completed) queues_changed_.notify_all();
     }
   }
 
@@ -1061,23 +1181,26 @@ class Host {
 
   // ---- clients -----------------------------------------------------------------------------
 
-  // Who is at the other end of `fd`, for the log: its pid and its program's name.
-  static std::string peer_name(int fd) {
+  static void identify_peer(int fd, Client& c) {
     ucred cred = {};
     socklen_t len = sizeof cred;
-    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &len) != 0) return "?";
+    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &len) != 0) return;
     char path[64], name[64] = "?";
     snprintf(path, sizeof path, "/proc/%d/comm", cred.pid);
     if (FILE* f = fopen(path, "r")) {
       if (fgets(name, sizeof name, f)) name[strcspn(name, "\n")] = 0;
       fclose(f);
     }
-    return std::to_string(cred.pid) + " " + name;
+    c.name = std::to_string(cred.pid) + " " + name;
+    // Linux comm keeps only the first 15 bytes of MercuryPosterExtension.
+    c.draws_poster = !strcmp(name, "MercuryPosterEx");
+    // backboardd can import the poster before its first present or while the panel is blank.
+    c.compositor = !strcmp(name, "backboardd");
   }
 
   Client* new_client(int peer) {
     auto c = std::make_unique<Client>();
-    c->name = peer_name(peer);
+    identify_peer(peer, *c);
     uint64_t key = 0;
     int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
     if (fd >= 0) {
@@ -1488,6 +1611,8 @@ class Host {
             c.queues.erase(it);
             queues_changed_.notify_all();
           }
+        } else {
+          perf_.apply_placement();
         }
         out[0] = status;
         if (flagged) out[1] = granted;
@@ -1603,14 +1728,10 @@ class Host {
         }
         std::vector<uint8_t> reply;
         uint64_t seqno = 0;
-        if (type == RGFX_CMD_TEXTURE_FROM_IOSURFACE && size >= sizeof(RgfxTextureFromIOSurface)) {
-          RgfxTextureFromIOSurface texture;
-          memcpy(&texture, struct_in, sizeof texture);
-          constexpr uint32_t kShaderRead = 1;
-          if (texture.desc.usage == kShaderRead)
-            wait_for_surface_writers(c.context, texture.iosurface_id);
-        }
-        int32_t r = post(std::vector<uint8_t>(struct_in, struct_in + size), reply_type, &reply, &seqno, gone);
+        std::vector<uint8_t> message(struct_in, struct_in + size);
+        if (type == RGFX_CMD_TEXTURE_FROM_IOSURFACE && size >= sizeof(RgfxTextureFromIOSurface))
+          prepare_surface_texture(c, message);
+        int32_t r = post(std::move(message), reply_type, &reply, &seqno, gone);
         bool closed_since;
         {
           std::lock_guard<std::mutex> hold(lock_);
@@ -2356,6 +2477,35 @@ class Host {
     return false;
   }
 
+  void prepare_surface_texture(const Client& c, std::vector<uint8_t>& message) {
+    RgfxTextureFromIOSurface texture;
+    memcpy(&texture, message.data(), sizeof texture);
+    auto& d = texture.desc;
+    constexpr uint32_t kShaderRead = 1, kRenderTarget = 4;
+    if (d.usage == kShaderRead) wait_for_surface_writers(c.context, texture.iosurface_id);
+
+    if (!display_out_ || d.width != display_out_->width() || d.height != display_out_->height()) return;
+    constexpr uint32_t kBgra8 = 80, kBgra8Srgb = 81;
+    constexpr uint32_t kRgba = 0x05040302, kRgbOne = 0x01040302;  // Metal swizzles, red byte first
+    if (d.swizzle != kRgba) return;
+    if (c.draws_poster && d.usage == kRenderTarget && d.pixel_format == kBgra8Srgb) {
+      std::lock_guard<std::mutex> hold(surface_lock_);
+      auto it = surfaces_.find(texture.iosurface_id);
+      if (it != surfaces_.end()) it->second.poster = true;
+      return;
+    }
+    if (!c.compositor || d.usage != kShaderRead || d.pixel_format != kBgra8) return;
+
+    // Core Animation draws the poster opaque and then source-over. Nonzero RGB
+    // at zero alpha gets added twice. Make only the compositor's view opaque.
+    std::lock_guard<std::mutex> hold(surface_lock_);
+    auto it = surfaces_.find(texture.iosurface_id);
+    if (it == surfaces_.end() || !it->second.poster) return;
+    d.swizzle = kRgbOne;
+    memcpy(message.data(), &texture, sizeof texture);
+    VERBOSE("opaque poster view of surface %u", texture.iosurface_id);
+  }
+
   // A read-only IOSurface view can reach the compositor before another context's
   // render pass finishes. The two queues do not order the first sample after that write.
   void wait_for_surface_writers(uint32_t context, uint32_t surface) {
@@ -3019,6 +3169,7 @@ class Host {
 
   std::mutex size_cache_lock_;
   std::unordered_map<SizeDescKey, RgfxSizeAndAlign, SizeDescHash> size_cache_cur_, size_cache_prev_;
+  GpuPerf perf_;
 };
 
 }  // namespace
