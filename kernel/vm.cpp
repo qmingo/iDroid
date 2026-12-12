@@ -363,11 +363,20 @@ bool write_code(uint64_t addr, const void* bytes, size_t n) {
     if (copy == MAP_FAILED) return false;
     memcpy(copy, at, len);
     memcpy(static_cast<char*>(copy) + (addr - page), bytes, n);
-    if (mprotect(copy, len, PROT_READ | PROT_EXEC) != 0 ||
-        mremap(copy, len, len, MREMAP_MAYMOVE | MREMAP_FIXED, at) == MAP_FAILED) {
+    if (mprotect(copy, len, PROT_READ | PROT_EXEC) != 0) {
       munmap(copy, len);
       return false;
     }
+    // Flush the entire copied page from D-cache to PoU before mremap exposes it to other
+    // threads; otherwise concurrent instruction fetches on the same page can read stale
+    // zeros from memory and fault with SIGILL.
+    __builtin___clear_cache(static_cast<char*>(copy), static_cast<char*>(copy) + len);
+    if (mremap(copy, len, len, MREMAP_MAYMOVE | MREMAP_FIXED, at) == MAP_FAILED) {
+      munmap(copy, len);
+      return false;
+    }
+    __builtin___clear_cache(static_cast<char*>(at), static_cast<char*>(at) + len);
+    return true;
   }
   __builtin___clear_cache(reinterpret_cast<char*>(addr), reinterpret_cast<char*>(addr + n));
   return true;
