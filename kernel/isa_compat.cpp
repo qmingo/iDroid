@@ -197,6 +197,57 @@ bool ldapr(mcontext_t& m, uint32_t insn) {
   return true;
 }
 
+// Armv9.5 FEAT_PAuth_LR and FEAT_CPA instructions (used by arm64e_x1 slices such as iPhone19,4)
+// trap on Armv9.2 and older hosts even when classic FEAT_PAuth is present in hardware.
+// The shared cache's occurrences are lowered statically by fwprep; this handles corecrypto,
+// dyld, standalone executables, and edge cases like ADDPT/SUBPT with SP and imm3 > 4.
+bool armv9_5(mcontext_t& m, uint32_t insn) {
+  // FEAT_PAuth_LR PAC*SPPC / AUT*SPPC (no-op with unsigned pointers).
+  if ((insn & 0xfffff000u) == 0xdac1a000u ||
+      (insn & 0xffffe000u) == 0xdac18000u ||
+      (insn & 0xffffe000u) == 0xdac1c000u ||
+      (insn & 0xffe0001fu) == 0xfa00001fu) {
+    m.pc += 4;
+    return true;
+  }
+  // FEAT_PAuth_LR RETAASPPC / RETABSPPC (immediate and register variants).
+  if ((insn & 0xffc0001fu) == 0x5500001fu || (insn & 0xfffffbe0u) == 0xd65f0be0u) {
+    const uint64_t target = m.regs[30];
+    if ((target & 3) || !vm::range_in_guest(target, 4)) return false;
+    m.pc = target;
+    return true;
+  }
+  // FEAT_CPA ADDPT / SUBPT Xd|SP, Xn|SP, Xm{, LSL #imm3}.
+  if ((insn & 0xbfe0e000u) == 0x9a002000u) {
+    const unsigned rd = insn & 31;
+    const unsigned rn = (insn >> 5) & 31;
+    const unsigned rm = (insn >> 16) & 31;
+    const unsigned shift = (insn >> 10) & 7;
+    const uint64_t base = rn == 31 ? m.sp : m.regs[rn];
+    const uint64_t off = (rm == 31 ? 0ull : m.regs[rm]) << shift;
+    const uint64_t res = (insn & 0x40000000u) ? (base - off) : (base + off);
+    if (rd == 31) m.sp = res;
+    else m.regs[rd] = res;
+    m.pc += 4;
+    return true;
+  }
+  // FEAT_CPA MADDPT / MSUBPT Xd, Xn, Xm, Xa.
+  if ((insn & 0xffe00000u) == 0x9b600000u) {
+    const unsigned rd = insn & 31;
+    const unsigned rn = (insn >> 5) & 31;
+    const unsigned ra = (insn >> 10) & 31;
+    const unsigned rm = (insn >> 16) & 31;
+    const uint64_t va = ra == 31 ? 0ull : m.regs[ra];
+    const uint64_t vn = rn == 31 ? 0ull : m.regs[rn];
+    const uint64_t vm_ = rm == 31 ? 0ull : m.regs[rm];
+    const uint64_t prod = vn * vm_;
+    if (rd != 31) m.regs[rd] = (insn & (1u << 15)) ? (va - prod) : (va + prod);
+    m.pc += 4;
+    return true;
+  }
+  return false;
+}
+
 }  // namespace
 
 void init() {
@@ -242,6 +293,7 @@ bool emulate(ucontext_t* uc) {
     m.pc += 4;
     return true;
   }
+  if (armv9_5(m, insn)) return true;
   if (!g_jscvt && !g_address_pac && !g_generic_pac && !g_rcpc) return false;
   if (g_jscvt && (insn & 0xfffffc00u) == 0x1e7e0000u)
     return jscvt(m, insn);

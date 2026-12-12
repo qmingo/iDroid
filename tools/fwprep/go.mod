@@ -26,3 +26,5 @@ require (
 	github.com/vbauerster/mpb/v7 v7.5.3 // indirect
 	golang.org/x/sys v0.50.0 // indirect
 )
+
+replace github.com/blacktop/go-apfs => ./third_party/go-apfs

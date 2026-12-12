@@ -42,8 +42,9 @@ const phoneDevice = "iPhone14,7"
 // The firmwares install knows, by device. The watch's is watchOS 27.2 (24S118); the app's
 // FirmwareDownload.java has the same members.
 var firmwares = map[string]firmwareSet{
-	phoneDevice: {ipswSize, systemImage, systemSize, cryptexImage, cryptexSize, deviceTree, deviceTreeSize},
-	"Watch7,1":  {5578255034, "141-08453-168.dmg.aea", 5033164800, "", 0, "DeviceTree.n207sap.im4p", 39613},
+	phoneDevice:  {ipswSize, systemImage, systemSize, cryptexImage, cryptexSize, deviceTree, deviceTreeSize},
+	"iPhone19,4": {13445557143, "141-28898-100.dmg.aea", 9529458688, "141-28400-104.dmg.aea", 2415919104, "DeviceTree.v68ap.im4p", 74522},
+	"Watch7,1":   {5578255034, "141-08453-168.dmg.aea", 5033164800, "", 0, "DeviceTree.n207sap.im4p", 39613},
 }
 
 // members are what install reads of the firmware's IPSW, the device tree first; the

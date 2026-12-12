@@ -49,11 +49,12 @@ struct WrMap {
 };
 
 char g_cache_dir[256];
+char g_cache_name[64] = "dyld_shared_cache_arm64e";
 
 // The cache's main file as the guest names it: in g_cache_dir, wherever that is.
 const char* cache_guest_path() {
   static char p[320];
-  snprintf(p, sizeof p, "%s/dyld_shared_cache_arm64e", g_cache_dir);
+  snprintf(p, sizeof p, "%s/%s", g_cache_dir, g_cache_name);
   return p;
 }
 char g_wr_files[kMaxWrFiles][path::kMax];
@@ -561,12 +562,18 @@ const char* shared_cache_dir() {
   // iOS keeps the cache in the OS cryptex; watchOS has none and keeps it on the System volume.
   static const char* const kDirs[] = {"/System/Cryptexes/OS/System/Library/Caches/com.apple.dyld",
                                       "/System/Library/Caches/com.apple.dyld"};
+  static const char* const kNames[] = {"dyld_shared_cache_arm64e", "dyld_shared_cache_arm64e_x1"};
   static const char* found = nullptr;
   if (found) return found;
   for (const char* d : kDirs) {
-    char guest[path::kMax], host[path::kMax];
-    snprintf(guest, sizeof guest, "%s/dyld_shared_cache_arm64e", d);
-    if (path::resolve(guest, true, host) == 0 && access(host, R_OK) == 0) return found = d;
+    for (const char* name : kNames) {
+      char guest[path::kMax], host[path::kMax];
+      snprintf(guest, sizeof guest, "%s/%s", d, name);
+      if (path::resolve(guest, true, host) == 0 && access(host, R_OK) == 0) {
+        snprintf(g_cache_name, sizeof g_cache_name, "%s", name);
+        return found = d;
+      }
+    }
   }
   return found = kDirs[0];
 }
@@ -585,18 +592,31 @@ void map_shared_cache(const char* guest_dir) {
   DIR* d = opendir(host);
   if (!d) fatal("cache dir %s: %s", host, strerror(errno));
   char main_path[path::kMax];
-  snprintf(main_path, sizeof main_path, "%s/dyld_shared_cache_arm64e", host);
+  snprintf(main_path, sizeof main_path, "%s/%s", host, g_cache_name);
+  if (access(main_path, R_OK) != 0) {
+    static const char* const kNames[] = {"dyld_shared_cache_arm64e", "dyld_shared_cache_arm64e_x1"};
+    for (const char* name : kNames) {
+      snprintf(main_path, sizeof main_path, "%s/%s", host, name);
+      if (access(main_path, R_OK) == 0) {
+        snprintf(g_cache_name, sizeof g_cache_name, "%s", name);
+        break;
+      }
+    }
+  }
   map_cache_file(main_path, true);
   if (!g_cache.base) fatal("no shared cache at %s", main_path);
   while (dirent* e = readdir(d)) {
-    if (!is_cache_file(e->d_name) || strcmp(e->d_name, "dyld_shared_cache_arm64e") == 0) continue;
+    if (!is_cache_file(e->d_name) || strcmp(e->d_name, g_cache_name) == 0) continue;
     char p[path::kMax];
     snprintf(p, sizeof p, "%s/%s", host, e->d_name);
     map_cache_file(p, false);
   }
   closedir(d);
   if (gpu::present()) {
-    if (identity::phone()) restore_metal_compositor(); else restore_replaced_words(host);
+    if (strcmp(identity::get().machine, "iPhone14,7") == 0)
+      restore_metal_compositor();
+    else
+      restore_replaced_words(host);
   }
   if (identity::phone()) set_counter_rate();
   patch_shared_cache_fast_svc();

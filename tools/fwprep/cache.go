@@ -213,6 +213,16 @@ const (
 	insnRet        = 0xD65F03C0
 	insnRetaa      = 0xD65F0BFF
 	insnRetab      = 0xD65F0FFF
+	retAuthRegMask = 0xFFFFFBE0
+	retAuthReg     = 0xD65F0BE0 // RETAA/RETAB and FEAT_PAuth_LR RETAASPPC/RETABSPPC Xn
+	retSppcImmMask = 0xFFC0001F
+	retSppcImm     = 0x5500001F // FEAT_PAuth_LR RETAASPPC/RETABSPPC #imm
+	pacSppcMask    = 0xFFFFF000
+	pacSppc        = 0xDAC1A000 // FEAT_PAuth_LR PACIASPPC/PACIBSPPC/PACNBIASPPC/PACNBIBSPPC
+	addptMask      = 0xBFE0E000
+	addpt          = 0x9A002000 // FEAT_CPA ADDPT/SUBPT Xd|SP, Xn|SP, Xm{, LSL #imm3}
+	maddptMask     = 0xFFE00000
+	maddpt         = 0x9B600000 // FEAT_CPA MADDPT/MSUBPT Xd, Xn, Xm, Xa
 	insnBr         = 0xD61F0000 // BLR: | 1<<21
 	authBranchMask = 0xFFDFF800
 	authBranchReg  = 0xD71F0800 // BRAA/BRAB/BLRAA/BLRAB Xn, Xm
@@ -246,15 +256,34 @@ func plainLdapr(w uint32) uint32 {
 // plainPauth is w's plain form, or 0 where w is none of the rewritten ones.
 func plainPauth(w uint32) uint32 {
 	switch {
-	case w == insnRetaa || w == insnRetab:
+	case w == insnRetaa || w == insnRetab,
+		w&retAuthRegMask == retAuthReg,
+		w&retSppcImmMask == retSppcImm:
 		return insnRet
 	case w&authBranchMask == authBranchReg,
 		w&authBranchMask == authBranchZero && w&0x1F == 0x1F:
 		return insnBr | w&(1<<21) | w&(0x1F<<5)
 	case w&pacAutMask == pacAut,
 		w&pacAutMask == pacAutZero && (w>>5)&0x1F == 0x1F,
+		w&pacSppcMask == pacSppc,
 		w&xpacdMask == xpacd:
 		return insnNop
+	case w&addptMask == addpt:
+		// Lower FEAT_CPA ADDPT/SUBPT to plain 64-bit ADD/SUB.
+		// Extended-register UXTX preserves SP semantics for Rn/Rd=31 when imm3 <= 4;
+		// shifted-register LSL covers imm3 in 5..7 when neither Rn nor Rd is SP.
+		imm3 := (w >> 10) & 7
+		rn, rd := (w>>5)&31, w&31
+		op := w & 0x40000000 // 0=ADD, 1<<30=SUB
+		if imm3 <= 4 {
+			return 0x8B206000 | op | (w & 0x001F1FFF)
+		}
+		if rn != 31 && rd != 31 {
+			return 0x8B000000 | op | (w & 0x001F1FFF)
+		}
+	case w&maddptMask == maddpt:
+		// Lower FEAT_CPA MADDPT/MSUBPT (bits 23:21 = 011) to plain MADD/MSUB (000).
+		return w &^ 0x00600000
 	case w&ldraaMask == ldraa:
 		rn, rt := (w>>5)&0x1F, w&0x1F
 		off := (int32((w>>12)&0x1FF) - int32((w>>13)&0x200)) * 8 // S:imm9, signed, in bytes
@@ -393,10 +422,29 @@ var watchCodePatches = []codePatch{
 	{0x1C3C03CFC, []uint32{0xD503237F}, []uint32{0xD65F03C0}},
 }
 
+// QuartzCore window-server software fallback patches for iOS 27.2.1 (24B91034, iPhone19,4).
+// rewriteCode lowers PACIBSPPC at 0x18428D57C to NOP before applyCodePatches runs, so the
+// saved restore word for GPU boots is also NOP (safe on Armv9.2 hosts without FEAT_PAuth_LR).
+var duoCodePatches = []codePatch{
+	{0x18428D57C, []uint32{insnNop}, []uint32{branch(0x18428D57C, 0x1845F3BCC)}},
+	{0x18463BC0C, nil, []uint32{0xD2800000, 0xD65F03C0}},
+}
+
 // The patches of the caches that have their own, by the UUID in the main file's header;
 // every other cache gets codePatches, which fail on a cache they were not made for.
 var patchesByCache = map[string][]codePatch{
 	"5d2c3c24243038ad87c8de1e45cab89c": watchCodePatches,
+	"fc6d6d5139133c879f9daff2afe3e936": duoCodePatches,
+}
+
+func mainCacheFile(dir string) string {
+	for _, name := range []string{"dyld_shared_cache_arm64e", "dyld_shared_cache_arm64e_x1"} {
+		p := filepath.Join(dir, name)
+		if _, err := os.Stat(p); err == nil {
+			return p
+		}
+	}
+	return filepath.Join(dir, "dyld_shared_cache_arm64e")
 }
 
 // selectCodePatches chooses the patches for the cache in dir, for the calls that follow.
@@ -405,7 +453,7 @@ func selectCodePatches(dir string) {
 	replaced.Lock()
 	replaced.uuid, replaced.words = "", map[uint64]uint32{}
 	replaced.Unlock()
-	f, err := os.Open(filepath.Join(dir, "dyld_shared_cache_arm64e"))
+	f, err := os.Open(mainCacheFile(dir))
 	if err != nil {
 		return
 	}
@@ -787,7 +835,7 @@ func refreshWatchCachePatches(root string) error {
 // system has them (APFS: only the blocks the preparation changes take space), for
 // prepareCache to prepare: the main file and its subcaches, not the symbols, the atlas or
 // what other tools leave beside them (ipsw's .a2s).
-var cacheFileName = regexp.MustCompile(`^dyld_shared_cache_arm64e(\.[0-9]+(\.dyld[a-z]+)?)?$`)
+var cacheFileName = regexp.MustCompile(`^dyld_shared_cache_arm64e(_x[0-9]+)?(\.[0-9]+(\.dyld[a-z]+)?)?$`)
 
 func cloneCache(src, dir string) error {
 	all, err := filepath.Glob(filepath.Join(src, "dyld_shared_cache_arm64e*"))

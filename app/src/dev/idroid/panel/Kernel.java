@@ -68,7 +68,7 @@ final class Kernel {
         cmd.add(BatteryLink.socketPath(c).getPath());
         GuestFiles.install(c, new File(home, "root"));  // the speaker's driver, the app installer, an 8-bit framebuffer
         // Hardware rendering, where the GPU's host starts.
-        boolean phone = Device.current(c) == Device.PHONE;
+        boolean phone = !Device.current(c).isWatch();
         java.util.List<String> gpu = Gpu.start(c, home);
         cmd.addAll(gpu);
         if (phone && gpu.isEmpty()) {

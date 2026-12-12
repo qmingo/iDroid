@@ -389,6 +389,14 @@ public final class SetupActivity extends Activity {
             });
             text(body, getString(R.string.local_hint), 14, GREY);
         }
+        if (device.ipswUrl == null) {
+            if (!Setup.storageOkLocal(this)) {
+                text(body, getString(R.string.device_storage_low, Setup.bytes(Setup.freeStorage(this)),
+                        Setup.bytes(Setup.storageNeededLocal(this))), 15, RED);
+                button(body, getString(R.string.retry), v -> render());
+            }
+            return;
+        }
         if (FirmwareDownload.downloaded(this)) {
             // Downloaded: made into the root on this device (FirmwareInstall), which takes minutes.
             item(R.string.firmware_title, getString(R.string.firmware_downloaded), GREEN);

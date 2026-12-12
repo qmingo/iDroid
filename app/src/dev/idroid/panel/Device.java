@@ -25,6 +25,14 @@ enum Device {
             new long[] {51588L, 2415919104L, 8388608000L},
             new long[] {14_487_942_246L, 7_641_786_443L, 1_500_000_000L, 10_000_000L, 300_000_000L},
             50_000_000_000L, 1170f / 2532f, 1170),
+    /** iPhone Duo (V68AP), foldable inner main display (1878 x 2670 @ 430 ppi); installed from a local IPSW. */
+    DUO("iPhone19,4", "iPhone Duo", "iOS", "27.2.1", "24B91034", "duo",
+            null,
+            13445557143L,
+            new String[] {"Firmware/all_flash/DeviceTree.v68ap.im4p", "141-28400-104.dmg.aea", "141-28898-100.dmg.aea"},
+            new long[] {74466L, 2415919104L, 9529458688L},
+            new long[] {16_000_000_000L, 7_641_786_443L, 1_800_000_000L, 10_000_000L, 300_000_000L},
+            55_000_000_000L, 1878f / 2670f, 1878),
     /** Apple Watch Series 9, 41 mm. Its firmware has no OS cryptex: the shared cache is on the System volume. */
     WATCH("Watch7,1", "Apple Watch Series 9", "watchOS", "27.2", "24S118", "watch",
             "https://updates.cdn-apple.com/2026FallFCS/fullrestores/142-48899/8300757E-0764-4393-ACB8-F3B486BF7D19/"
@@ -90,6 +98,10 @@ enum Device {
         return d;
     }
 
+    boolean isWatch() {
+        return this == WATCH;
+    }
+
     /**
      * The guide's words are about iOS on an iPhone; for another device they name its system
      * and it instead (styles kept).
@@ -97,7 +109,9 @@ enum Device {
     CharSequence words(CharSequence text) {
         if (this == PHONE || text == null) return text;
         android.text.SpannableStringBuilder b = new android.text.SpannableStringBuilder(text);
-        String[][] swaps = {{PHONE.name, name}, {"iPhone", "Apple Watch"}, {PHONE.system, system}};
+        String[][] swaps = isWatch()
+                ? new String[][] {{PHONE.name, name}, {"iPhone", "Apple Watch"}, {PHONE.system, system}}
+                : new String[][] {{PHONE.name, name}};
         for (String[] swap : swaps)
             for (int at = 0; (at = b.toString().indexOf(swap[0], at)) >= 0; at += swap[1].length())
                 b.replace(at, at + swap[0].length(), swap[1]);

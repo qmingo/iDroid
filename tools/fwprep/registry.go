@@ -244,6 +244,10 @@ var phoneAdded = map[string][]kv{
 // the phone's stands in for an activation a phone needs before SpringBoard shows its Home Screen,
 // and nothing of a watch's boot here was found to need one (its setup is pairing, which the
 // firmware's own ForceNoBuddy leaves out: data.go).
+var duoFills = map[string][]byte{
+	"chip-id":  u32(0x8160),
+	"board-id": u32(0x0E),
+}
 var watchFills = map[string][]byte{
 	"chip-id":                 u32(0x8310),
 	"board-id":                u32(0x08),
@@ -360,9 +364,12 @@ func buildRegistry(dt *dtNode, camera bool) *regNode {
 	id := &ids{0x100000100}
 	deviceFills, deviceAdded = nil, phoneAdded
 	m, _ := dt.prop("model")
-	watch := strings.HasPrefix(cstr(m), "Watch")
+	modelStr := cstr(m)
+	watch := strings.HasPrefix(modelStr, "Watch")
 	if watch {
 		deviceFills, deviceAdded = watchFills, watchAdded
+	} else if modelStr == "iPhone19,4" {
+		deviceFills = duoFills
 	}
 	tree := dtToNodes(dt, id)
 	// Only services the kernel implements (or that are harmless when present) are published:

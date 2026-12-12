@@ -20,9 +20,10 @@ const phoneModel = "iPhone14,7"
 
 // The built-in panels, in pixels and pixels an inch, by model (Apple's published sizes).
 var panels = map[string][3]int{
-	"Watch7,1": {352, 430, 326}, "Watch7,3": {352, 430, 326}, // Series 9, 41 mm
-	"Watch7,2": {396, 484, 326}, "Watch7,4": {396, 484, 326}, // Series 9, 45 mm
-	"Watch7,5": {410, 502, 338}, // Ultra 2
+	"iPhone19,4": {1878, 2670, 430}, // iPhone Duo inner main display (V68AP)
+	"Watch7,1":   {352, 430, 326}, "Watch7,3": {352, 430, 326}, // Series 9, 41 mm
+	"Watch7,2":   {396, 484, 326}, "Watch7,4": {396, 484, 326}, // Series 9, 45 mm
+	"Watch7,5":   {410, 502, 338}, // Ultra 2
 }
 
 // writeIdentity writes or removes the identity beside the registry in dir, which is
