@@ -62,6 +62,9 @@ final class Gpu {
      * `small`: ARM's Mali-G78 is over that one), and then draws for the apps alone, the window
      * server compositing on the CPU (`--gpu-not backboardd`; the translator refuses the
      * two-plane blends it composites with).
+     * The Duo firmware's window server composites with the same two-plane blends, and a
+     * Fold6 carries no driver whose device has the ordered attachment reads they need
+     * (the refusal aborts backboardd, and touch with it): it draws on the CPU too.
      */
     static List<String> start(Context c, File home) {
         String libs = c.getApplicationInfo().nativeLibraryDir;
@@ -319,6 +322,8 @@ final class Gpu {
         File cameraProvider = new File(home, "root/System/Library/MediaCapture/ISP.mediacapture");
         if (!cameraProvider.isFile())
             Collections.addAll(o, "--gpu-not", "cameracaptured");
+        if (Device.current(c) == Device.DUO)
+            Collections.addAll(o, "--gpu-not", "backboardd");
         Collections.addAll(o, "--guest-env", "CA_DISABLE_PRECOMPILED_PIPELINES=1",
                 "--guest-env", "CA_DISABLE_COMPRESSED_CG_IMAGES=1",
                 "--guest-env", "RB_DISABLE_GPU=1",
