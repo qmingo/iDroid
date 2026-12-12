@@ -5,7 +5,6 @@
 #include <asm/sigcontext.h>
 #include <sys/auxv.h>
 #include <sys/mman.h>
-#include <sys/prctl.h>
 #include <sys/random.h>
 #include <sys/uio.h>
 #include <unistd.h>
@@ -216,15 +215,11 @@ constexpr uint32_t kSlotSize = 32u;
 constexpr int kMaxPools = 16;
 TrampPool g_pools[kMaxPools];
 int g_npools = 0;
+uint64_t g_no_patch_lo = 0, g_no_patch_hi = 0;
 
-bool can_hotpatch() {
-  static int allow = -1;
-  if (allow < 0) {
-    char comm[16] = {};
-    prctl(PR_GET_NAME, comm, 0, 0, 0);
-    allow = (strstr(comm, "fips") == nullptr && strstr(comm, "FIPS") == nullptr) ? 1 : 0;
-  }
-  return allow == 1;
+bool can_hotpatch(uint64_t pc) {
+  if (pc >= g_no_patch_lo && pc < g_no_patch_hi) return false;
+  return true;
 }
 
 bool encode_b(uint64_t from, uint64_t to, uint32_t* out) {
@@ -294,7 +289,7 @@ uint32_t plain_v95_single(uint32_t w) {
 }
 
 bool try_hotpatch_v95(uint64_t pc, uint32_t insn) {
-  if (!can_hotpatch() || (pc & 3) || !vm::range_in_guest(pc, 4)) return false;
+  if (!can_hotpatch(pc) || (pc & 3) || !vm::range_in_guest(pc, 4)) return false;
   std::lock_guard<std::mutex> hold(g_patch_lock);
   uint32_t cur = 0;
   memcpy(&cur, reinterpret_cast<const void*>(pc), 4);
@@ -565,6 +560,16 @@ bool armv9_5(mcontext_t& m, uint32_t insn) {
 }
 
 }  // namespace
+
+void set_no_patch_range(uint64_t lo, uint64_t hi) {
+  g_no_patch_lo = lo;
+  g_no_patch_hi = hi;
+}
+
+void reset_pools() {
+  std::lock_guard<std::mutex> hold(g_patch_lock);
+  g_npools = 0;
+}
 
 void init() {
   const unsigned long hwcap = getauxval(AT_HWCAP);
