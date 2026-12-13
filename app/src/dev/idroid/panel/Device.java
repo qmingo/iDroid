@@ -172,6 +172,22 @@ enum Device {
         return new int[] {w, h, ppi};
     }
 
+    /** Physical pixel dimensions (w, h) of the current default display. */
+    static int[] screenPixels(Context c) {
+        android.hardware.display.DisplayManager dman = c.getSystemService(android.hardware.display.DisplayManager.class);
+        android.view.Display disp = dman != null ? dman.getDisplay(android.view.Display.DEFAULT_DISPLAY) : null;
+        if (disp != null) {
+            android.view.Display.Mode m = disp.getMode();
+            if (m != null && m.getPhysicalWidth() > 0 && m.getPhysicalHeight() > 0)
+                return new int[] {m.getPhysicalWidth(), m.getPhysicalHeight()};
+            android.util.DisplayMetrics dm = new android.util.DisplayMetrics();
+            disp.getRealMetrics(dm);
+            if (dm.widthPixels > 0 && dm.heightPixels > 0) return new int[] {dm.widthPixels, dm.heightPixels};
+        }
+        android.util.DisplayMetrics dm = c.getResources().getDisplayMetrics();
+        return new int[] {dm.widthPixels, dm.heightPixels};
+    }
+
     /**
      * The guide's words are about iOS on an iPhone; for another device they name its system
      * and it instead (styles kept).

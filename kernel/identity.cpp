@@ -69,7 +69,7 @@ unsigned display_scale() { return g_scale; }
 
 bool configure_display(const char* spec) {
   if (!phone()) return false;
-  // Accept only the phone layouts offered by the app. No changes to the stored identity.
+  // Standard phone layouts offered by the app.
   for (unsigned points : {320u, 346u, 390u, 460u, 520u}) {
     for (unsigned scale : {2u, 3u}) {
       unsigned w = points * scale, h = 2 * ((points * 422 + 195) / 390) * scale;
@@ -79,6 +79,22 @@ bool configure_display(const char* spec) {
       g_id.panel_width = w;
       g_id.panel_height = h;
       g_id.panel_ppi = (460 * w + 585) / 1170;
+      g_scale = scale;
+      return true;
+    }
+  }
+  // Custom screen-matched phone layouts: even WxH divisible by scale (2 or 3),
+  // within safe logical point bounds [320..800] x [480..1200].
+  unsigned w = 0, h = 0, scale = 0;
+  char tail = 0;
+  if (sscanf(spec, "%ux%u@%u%c", &w, &h, &scale, &tail) == 3 &&
+      (scale == 2 || scale == 3) && (w % 2 == 0) && (h % 2 == 0) &&
+      (w % scale == 0) && (h % scale == 0)) {
+    unsigned pw = w / scale, ph = h / scale;
+    if (pw >= 320 && pw <= 800 && ph >= 480 && ph <= 1200) {
+      g_id.panel_width = w;
+      g_id.panel_height = h;
+      g_id.panel_ppi = scale == 3 ? 460 : 307;
       g_scale = scale;
       return true;
     }

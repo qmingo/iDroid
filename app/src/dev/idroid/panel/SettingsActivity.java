@@ -196,10 +196,14 @@ public final class SettingsActivity extends Activity {
         }
         if (Device.current(this) == Device.PHONE) {
             android.content.SharedPreferences prefs = getSharedPreferences(PhoneDisplay.PREFS, MODE_PRIVATE);
-            PhoneDisplay display = new PhoneDisplay(prefs.getInt(PhoneDisplay.WIDTH, 390),
-                    prefs.getInt(PhoneDisplay.SCALE, 3));
+            int[] screenPx = Device.screenPixels(this);
+            PhoneDisplay display = PhoneDisplay.resolve(prefs.getInt(PhoneDisplay.WIDTH, 390),
+                    prefs.getInt(PhoneDisplay.SCALE, 3), screenPx[0], screenPx[1]);
             LinearLayout screen = group(getString(R.string.phone_display));
-            row(screen, getString(R.string.phone_zoom), getString(R.string.phone_points, display.points),
+            String zoomDetail = display.matched
+                    ? getString(R.string.phone_match_screen, display.points, display.mode())
+                    : getString(R.string.phone_points, display.points);
+            row(screen, getString(R.string.phone_zoom), zoomDetail,
                     v -> chooseDisplay(prefs, display, true));
             row(screen, getString(R.string.phone_quality), display.scale + "× · " + display.mode(),
                     v -> chooseDisplay(prefs, display, false));
@@ -286,14 +290,34 @@ public final class SettingsActivity extends Activity {
     }
 
     private void chooseDisplay(android.content.SharedPreferences prefs, PhoneDisplay current, boolean zoom) {
-        int[] choices = zoom ? PhoneDisplay.WIDTHS : new int[]{2, 3};
+        int[] choices;
+        if (zoom) {
+            choices = new int[PhoneDisplay.WIDTHS.length + 1];
+            choices[0] = PhoneDisplay.MATCH_SCREEN;
+            System.arraycopy(PhoneDisplay.WIDTHS, 0, choices, 1, PhoneDisplay.WIDTHS.length);
+        } else {
+            choices = new int[]{2, 3};
+        }
         String[] labels = new String[choices.length];
         int checked = 0;
+        int currentChoice = zoom ? (current.matched ? PhoneDisplay.MATCH_SCREEN : current.points) : current.scale;
+        int[] screenPx = Device.screenPixels(this);
         for (int i = 0; i < choices.length; i++) {
             int n = choices[i];
-            if (n == (zoom ? current.points : current.scale)) checked = i;
-            PhoneDisplay mode = zoom ? new PhoneDisplay(n, current.scale) : new PhoneDisplay(current.points, n);
-            labels[i] = zoom ? getString(R.string.phone_points, n) : n + "× · " + mode.mode();
+            if (n == currentChoice) checked = i;
+            if (zoom) {
+                if (n == PhoneDisplay.MATCH_SCREEN) {
+                    PhoneDisplay m = PhoneDisplay.forScreen(screenPx[0], screenPx[1], current.scale);
+                    labels[i] = getString(R.string.phone_match_screen, m.points, m.mode());
+                } else {
+                    labels[i] = getString(R.string.phone_points, n);
+                }
+            } else {
+                PhoneDisplay mode = current.matched
+                        ? PhoneDisplay.forScreen(screenPx[0], screenPx[1], n)
+                        : new PhoneDisplay(current.points, n);
+                labels[i] = n + "× · " + mode.mode();
+            }
         }
         ui.choose(getString(zoom ? R.string.phone_zoom : R.string.phone_quality), labels, checked, which -> {
             prefs.edit().putInt(zoom ? PhoneDisplay.WIDTH : PhoneDisplay.SCALE, choices[which]).apply();

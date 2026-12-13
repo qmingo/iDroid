@@ -14,6 +14,12 @@ public final class PhoneDisplayTest {
             stock.effective(java.util.Arrays.asList("--phone-display", "123x456@2"));
             throw new AssertionError();
         } catch (IllegalArgumentException expected) { }
+        PhoneDisplay foldOuter = PhoneDisplay.forScreen(968, 2376, 3);
+        if (!foldOuter.spec().equals("966x2370@3") || foldOuter.standard()) throw new AssertionError(foldOuter.spec());
+        if (!stock.effective(java.util.Arrays.asList("--phone-display", "966x2370@3")).spec().equals("966x2370@3"))
+            throw new AssertionError();
+        PhoneDisplay foldInner = PhoneDisplay.forScreen(1856, 2160, 3);
+        if (!foldInner.spec().equals("1854x2160@3")) throw new AssertionError(foldInner.spec());
         for (int w : PhoneDisplay.WIDTHS) {
             PhoneDisplay fast = new PhoneDisplay(w, 2), full = new PhoneDisplay(w, 3);
             if (fast.height * 3 != full.height * 2 || fast.width * 3 != full.width * 2
