@@ -1,35 +1,62 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Local changes to github.com/blacktop/go-apfs v1.0.34 (Apache-2.0).
+# Local changes to github.com/blacktop/go-apfs v1.0.34 (Apache-2.0) + Duo hash types.
 # Reuse parsed APFS nodes and inflate whole zlib chunks into the caller's buffer.
 
+diff --git a/reader.go b/reader.go
+index 3732b67..68a6471 100644
 --- a/reader.go
 +++ b/reader.go
-@@ -1,1 +1,7 @@
--package apfs
-+package apfs
-+
+@@ -1,5 +1,11 @@
+ package apfs
+ 
 +/*
 +#cgo LDFLAGS: -lz
 +#include <zlib.h>
 +*/
 +import "C"
-@@ -14,1 +20,3 @@
--	"strings"
-+	"strings"
++
+ import (
+ 	"bytes"
+ 	"cmp"
+@@ -13,6 +19,8 @@ import (
+ 	"slices"
+ 	"sort"
+ 	"strings"
 +	"sync"
 +	"unsafe"
-@@ -98,1 +106,2 @@
--	data        []byte
+ 
+ 	"github.com/blacktop/go-apfs/types"
+ 	"github.com/blacktop/lzfse-cgo"
+@@ -97,6 +105,7 @@ type Reader struct {
+ // handed to a caller that requires a checksum. sum is its SHA-256 once a
+ // sealed parent has asked for it.
+ type readerBlock struct {
 +	node        *readerNode
-+	data        []byte
-@@ -248,1 +257,1 @@
+ 	data        []byte
+ 	checksummed bool
+ 	sum         []byte
+@@ -259,7 +268,7 @@ func (r *Reader) block(address uint64) ([]byte, error) {
+ // treeBlock returns a file-system or file-extent tree node. On a sealed volume
+ // the node may be header-less instead of checksummed, and a non-empty hash
+ // must match its SHA-256.
 -func (r *Reader) treeBlock(address uint64, hash []byte) ([]byte, error) {
 +func (r *Reader) treeBlock(address uint64, hash []byte) (*readerBlock, error) {
-@@ -261,1 +270,1 @@
+ 	block, err := r.load(address, r.sealed)
+ 	if err != nil {
+ 		return nil, err
+@@ -301,7 +310,7 @@ func (r *Reader) treeBlock(address uint64, hash []byte) ([]byte, error) {
+ 			return nil, fmt.Errorf("APFS child hash mismatch")
+ 		}
+ 	}
 -	return block.data, nil
 +	return block, nil
-@@ -290,1 +299,13 @@
--func parseReaderNode(data []byte) (readerNode, error) {
+ }
+ 
+ // load returns the block at address from the cache or the source. It must pass
+@@ -330,6 +339,18 @@ func (r *Reader) load(address uint64, headerless bool) (*readerBlock, error) {
+ 	return block, nil
+ }
+ 
 +// Hold the parsed records for the lifetime of the validated block.
 +func (b *readerBlock) parseNode() (readerNode, error) {
 +	if b.node != nil {
@@ -42,21 +69,41 @@
 +	return n, err
 +}
 +
-+func parseReaderNode(data []byte) (readerNode, error) {
-@@ -350,1 +371,1 @@
+ func parseReaderNode(data []byte) (readerNode, error) {
+ 	var node readerNode
+ 	if len(data) != readerBlockSize {
+@@ -390,11 +411,11 @@ func parseReaderNode(data []byte) (readerNode, error) {
+ 
+ func (r *Reader) mapping(root, object, transaction uint64) (uint64, error) {
+ 	for range readerMaxDepth {
 -		data, err := r.block(root)
 +		block, err := r.load(root, false)
-@@ -354,1 +375,1 @@
+ 		if err != nil {
+ 			return 0, err
+ 		}
 -		node, err := parseReaderNode(data)
 +		node, err := block.parseNode()
-@@ -401,1 +422,1 @@
+ 		if err != nil {
+ 			return 0, err
+ 		}
+@@ -441,11 +462,11 @@ func (r *Reader) collect(result []record, address, object uint64, physical bool,
+ 		return nil, fmt.Errorf("APFS tree cycle or traversal limit")
+ 	}
+ 	visited[address] = true
 -	data, err := r.treeBlock(address, hash)
 +	block, err := r.treeBlock(address, hash)
-@@ -405,1 +426,1 @@
+ 	if err != nil {
+ 		return nil, err
+ 	}
 -	node, err := parseReaderNode(data)
 +	node, err := block.parseNode()
-@@ -1045,1 +1066,28 @@
--func (r *compressedReader) ReadAt(p []byte, off int64) (int, error) {
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -1086,6 +1107,33 @@ func zlibResourceChunks(source *File, count uint64) ([]resourceChunk, error) {
+ 	return chunks, nil
+ }
+ 
 +// zlibResourceChunks bounds each encoded length at readerChunkSize + 1.
 +var encodedPool = sync.Pool{New: func() any { return new([readerChunkSize + 1]byte) }}
 +
@@ -84,8 +131,13 @@
 +	return nil
 +}
 +
-+func (r *compressedReader) ReadAt(p []byte, off int64) (int, error) {
-@@ -1054,1 +1102,13 @@
+ func (r *compressedReader) ReadAt(p []byte, off int64) (int, error) {
+ 	if off < 0 {
+ 		return 0, fmt.Errorf("negative compressed offset")
+@@ -1095,7 +1143,19 @@ func (r *compressedReader) ReadAt(p []byte, off int64) (int, error) {
+ 	}
+ 	n := 0
+ 	for n < len(p) && off < r.size {
 -		data, err := r.chunk(int(off / readerChunkSize))
 +		// Sequential extraction consumes each whole chunk once. Inflate it
 +		// into the caller's buffer instead of allocating and caching a copy.
@@ -100,10 +152,17 @@
 +			continue
 +		}
 +		data, err := r.chunk(index)
+ 		if err != nil {
+ 			return n, err
+ 		}
+diff --git a/reader_test.go b/reader_test.go
+index c01f880..0470fb6 100644
 --- a/reader_test.go
 +++ b/reader_test.go
-@@ -673,1 +673,16 @@
--	var out [7]byte
+@@ -670,6 +670,21 @@ func TestReaderZlibResource(t *testing.T) {
+ 	if err != nil {
+ 		t.Fatal(err)
+ 	}
 +	// Read full chunks into a single destination, including the short final one.
 +	whole := make([]byte, file.Size)
 +	want := bytes.Join([][]byte{plain, stored[1:], []byte("END")}, nil)
@@ -119,4 +178,6 @@
 +	if n, err := corrupt.ReadAt(whole, 0); n != 0 || err == nil {
 +		t.Fatalf("invalid zlib checksum: %d, %v", n, err)
 +	}
-+	var out [7]byte
+ 	var out [7]byte
+ 	n, err := file.ReadAt(out[:], readerChunkSize-3)
+ 	if n != 7 || err != nil || string(out[:]) != "AAABBBB" {
