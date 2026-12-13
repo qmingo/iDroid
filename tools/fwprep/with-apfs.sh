@@ -6,6 +6,7 @@
 # host and Android builds to run at the same time.
 set -eu
 cd "$(dirname "$0")"
+patchfile="$(pwd)/go-apfs.patch"
 command=$1
 shift
 module=github.com/blacktop/go-apfs
@@ -16,7 +17,11 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 cp -R "$src" "$tmp/apfs"
 chmod -R u+w "$tmp/apfs"
-patch -s -f -F 0 -d "$tmp/apfs" -p1 < go-apfs.patch
+if command -v git >/dev/null 2>&1; then
+  (cd "$tmp/apfs" && git apply --unidiff-zero --whitespace=nowarn "$patchfile")
+else
+  patch -s -f -F 0 -d "$tmp/apfs" -p1 < "$patchfile"
+fi
 # Go records replacements in the executable even with -trimpath. Use a relative
 # path so the binary contains neither a local directory nor a random suffix.
 mkdir "$tmp/fwprep"
