@@ -293,7 +293,7 @@ func TestMalformedCacheHeader(t *testing.T) {
 						t.Fatalf("prepareCacheFile panicked: %v", r)
 					}
 				}()
-				return prepareCacheFile(path, Options{})
+				return prepareCacheFile(path, Options{}, true)
 			}()
 			if err == nil {
 				t.Fatal("malformed cache accepted")

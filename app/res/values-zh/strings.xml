@@ -101,6 +101,8 @@
     <string name="install_data">正在建立数据卷</string>
     <string name="install_start">开始准备</string>
     <string name="install_failed">准备失败：%1$s</string>
+    <string name="install_corrupt_download">一个已下载的固件文件未通过完整性校验，已删除。请继续下载以重新获取该文件。</string>
+    <string name="install_corrupt_local">本地 IPSW 未通过完整性校验。请选择新获取的 IPSW 或下载固件。</string>
     <string name="install_keep_open">正在估算剩余时间…</string>
     <string name="time_left">剩余约 %1$s</string>
     <string name="notification_title_install">正在准备 iOS 固件</string>

@@ -22,7 +22,7 @@ enum Device {
             11435790353L,
             new String[] {"Firmware/all_flash/DeviceTree.d27ap.im4p", "141-09773-235.dmg.aea", "141-10327-223.dmg.aea"},
             new long[] {51588L, 2415919104L, 8388608000L},
-            new long[] {14_487_942_246L, 7_641_786_443L, 1_500_000_000L, 10_000_000L, 300_000_000L},
+            new long[] {14_487_942_246L, 6_388_701_698L, 10_000_000L, 10_000_000L, 300_000_000L},
             50_000_000_000L, 1170f / 2532f, 1170),
     /** iPhone Duo (V68AP), foldable inner main display (1854 x 2160 @ 430 ppi); installed from a local IPSW. */
     DUO("iPhone19,4", "iPhone Duo", "iPhone", "iOS", "27.2.1", "24B91034", "duo",
@@ -39,7 +39,7 @@ enum Device {
             5578255034L,
             new String[] {"Firmware/all_flash/DeviceTree.n207sap.im4p", "141-08453-168.dmg.aea"},
             new long[] {39628L, 5033164800L},
-            new long[] {11_201_016_522L, 0L, 1_200_000_000L, 10_000_000L, 300_000_000L},
+            new long[] {11_201_016_522L, 0L, 10_000_000L, 10_000_000L, 300_000_000L},
             24_000_000_000L, 352f / 430f, 352),
     /**
      * iPad mini (6th generation), Wi-Fi: the phone's chip (A15) and the phone's build of the
@@ -52,7 +52,7 @@ enum Device {
             new String[] {"Firmware/all_flash/DeviceTree.j310ap.im4p", "141-09336-234.dmg.aea", "141-10472-224.dmg.aea"},
             // The ZIP stores 40094 bytes for the tree. fwprep checks its 40079 bytes after inflation.
             new long[] {40094L, 2415919104L, 8053063680L},
-            new long[] {14_487_942_246L, 7_641_786_443L, 1_500_000_000L, 10_000_000L, 300_000_000L},
+            new long[] {14_487_942_246L, 6_388_701_698L, 10_000_000L, 10_000_000L, 300_000_000L},
             50_000_000_000L, 1488f / 2266f, 1488),
     /** MacBook Air (M1, J313AP). Universal macOS 27.2.1 (26B131) IPSW with OS cryptex. */
     MAC("MacBookAir10,1", "MacBook Air", "Mac", "macOS", "27.2.1", "26B131", "mac",
@@ -62,7 +62,7 @@ enum Device {
             new String[] {"Firmware/all_flash/DeviceTree.j313ap.im4p", "141-12293-176.dmg.aea", "141-12228-174.dmg.aea"},
             // The tree inflates to 43208 bytes, the size fwprep checks.
             new long[] {43125L, 2415919104L, 11274289152L},
-            new long[] {18_000_000_000L, 7_641_786_443L, 2_000_000_000L, 10_000_000L, 300_000_000L},
+            new long[] {18_000_000_000L, 6_388_701_698L, 10_000_000L, 10_000_000L, 300_000_000L},
             65_000_000_000L, 16f / 9f, 1920);
 
     /** The model, as fwprep's `-device` takes it, and what the guide calls the device and its system. */
@@ -73,7 +73,11 @@ enum Device {
     /** The IPSW's members the app downloads, the device tree first, with their sizes in the archive. */
     final String[] members;
     final long[] sizes;
-    /** FirmwareInstall's weights of fwprep's steps: system, cryptex, cache, registry, data. */
+    /**
+     * FirmwareInstall's weights in step order (system, cryptex, cache, registry, data).
+     * The cryptex estimate uses the phone's bytes written, excluding dyld symbols and atlas.
+     * Unpacking now includes rebasing. Only the final patches remain in the cache step.
+     */
     final long[] installWeights;
     /** Free storage the whole installation needs (Setup.storageNeededWhole). */
     final long storageNeeded;

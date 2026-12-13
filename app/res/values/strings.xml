@@ -103,6 +103,8 @@
     <string name="install_data">Making the data volume</string>
     <string name="install_start">Prepare</string>
     <string name="install_failed">Preparing failed: %1$s</string>
+    <string name="install_corrupt_download">A downloaded firmware file failed an integrity check and was removed. Continue the download to replace it.</string>
+    <string name="install_corrupt_local">The local IPSW failed an integrity check. Select a fresh IPSW or download the firmware.</string>
     <string name="install_keep_open">Estimating the time left…</string>
     <string name="time_left">about %1$s left</string>
     <string name="notification_title_install">Preparing the iOS firmware</string>

@@ -483,10 +483,10 @@ public final class SetupActivity extends Activity {
             updateProgress();
             return;
         }
+        if (!DownloadService.running() && FirmwareInstall.status.phase == FirmwareInstall.Phase.FAILED)
+            text(body, FirmwareInstall.status.error, 15, RED);
         if (!DownloadService.running() && !FirmwareDownload.downloaded(this)
                 && FirmwareDownload.have(this) == 0 && Setup.storageOkLocal(this)) {
-            if (FirmwareInstall.status.phase == FirmwareInstall.Phase.FAILED && !FirmwareDownload.downloaded(this))
-                text(body, getString(R.string.install_failed, FirmwareInstall.status.error), 15, RED);
             button(body, getString(R.string.local_open), v -> {
                 Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*").addCategory(Intent.CATEGORY_OPENABLE);
                 pick.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
@@ -512,8 +512,6 @@ public final class SetupActivity extends Activity {
                 progressDetail = text(body, "", 14, GREY);
                 updateProgress();
             } else {
-                if (FirmwareInstall.status.phase == FirmwareInstall.Phase.FAILED)
-                    text(body, getString(R.string.install_failed, FirmwareInstall.status.error), 15, RED);
                 button(body, getString(R.string.install_start), v -> {
                     DownloadService.start(this);
                     FirmwareInstall.status.phase = FirmwareInstall.Phase.RUNNING;
@@ -551,6 +549,8 @@ public final class SetupActivity extends Activity {
                     requestPermissions(new String[] {Manifest.permission.POST_NOTIFICATIONS}, 1);
                 DownloadService.start(this);
                 FirmwareDownload.status.phase = FirmwareDownload.Phase.CONNECTING;
+                // The last install's failure is acted on now: do not show it beside the download.
+                FirmwareInstall.status.phase = FirmwareInstall.Phase.IDLE;
                 main.postDelayed(this::render, 100);
             });
         }
@@ -594,9 +594,7 @@ public final class SetupActivity extends Activity {
             int permille = on ? (int) (i.done * 1000 / FirmwareInstall.total()) : 0;
             progress.setProgress(permille);
             progressText.setText(on ? installStep(this) + " · " + permille / 10 + " %" : "");
-            progressDetail.setText(on && i.rate > 0
-                    ? getString(R.string.time_left, Setup.duration(this, (long) ((FirmwareInstall.total() - i.done) / i.rate)))
-                    : on ? getString(R.string.install_keep_open) : "");
+            progressDetail.setText(on ? FirmwareInstall.progressDetail(this) : "");
             progressDetail.setTextColor(GREY);
             return;
         }

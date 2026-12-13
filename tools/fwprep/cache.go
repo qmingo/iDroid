@@ -711,6 +711,19 @@ func hostHWCap(bit uint64) bool {
 	return true
 }
 
+// An install can leave these out before unpacking. The standalone cache command
+// also accepts a directory that already contains them.
+func discardCacheFile(name string) bool {
+	if !strings.HasPrefix(name, "dyld_shared_cache_arm64e") {
+		return false
+	}
+	switch filepath.Ext(name) {
+	case ".atlas", ".symbols", ".map":
+		return true
+	}
+	return false
+}
+
 // prepareCache prepares the cache files in dir in place and deletes what the device has no
 // use for (the symbols, the atlas).
 func prepareCache(dir string, o Options, progress func(done, total int)) error {
@@ -722,12 +735,11 @@ func prepareCache(dir string, o Options, progress func(done, total int)) error {
 	sort.Strings(all)
 	var files []string
 	for _, p := range all {
-		switch filepath.Ext(p) {
-		case ".atlas", ".symbols", ".map":
+		if discardCacheFile(filepath.Base(p)) {
 			if err := os.Remove(p); err != nil {
 				return err
 			}
-		default:
+		} else {
 			files = append(files, p)
 		}
 	}
@@ -742,7 +754,7 @@ func prepareCache(dir string, o Options, progress func(done, total int)) error {
 		go func() {
 			defer wg.Done()
 			for p := range next {
-				err := prepareCacheFile(p, o)
+				err := prepareCacheFile(p, o, true)
 				mu.Lock()
 				if err != nil && failure == nil {
 					failure = fmt.Errorf("%s: %w", filepath.Base(p), err)
@@ -766,7 +778,10 @@ func prepareCache(dir string, o Options, progress func(done, total int)) error {
 	return saveRestoreFiles(dir)
 }
 
-func prepareCacheFile(path string, o Options) error {
+// The standalone cache command knows the UUID before any worker starts. During
+// install a subcache may be unpacked before the main file, so leave the small
+// UUID-dependent patch list for patchCache once all files are present.
+func prepareCacheFile(path string, o Options, patch bool) error {
 	return mapFile(path, func(b []byte) error {
 		if !strings.HasPrefix(string(b[:7]), "dyld_v1") {
 			return nil
@@ -793,7 +808,9 @@ func prepareCacheFile(path string, o Options) error {
 				rewriteCode(b, m, o)
 			}
 		}
-		_, err = applyCodePatches(b)
+		if patch {
+			_, err = applyCodePatches(b)
+		}
 		return err
 	})
 }
