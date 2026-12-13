@@ -1235,7 +1235,8 @@ std::atomic<bool> g_front_on_host{false};
 void present(uint32_t swap_id, uint32_t surface_id, bool by_host = false, bool* copied = nullptr,
              uint64_t since_ns = 0) {
   if (copied) *copied = false;
-  if (by_host && gpu::present_surface(surface_id, copied)) {
+  const uint64_t period_ns = hostlink::g_refresh_hz > 0 ? 1000000000ull / hostlink::g_refresh_hz : 0;
+  if (by_host && gpu::present_surface(surface_id, copied, since_ns, period_ns)) {
     // The GPU's host presents the IOSurface directly (including multi-plane formats such as
     // RGB10A8_2P_XR10 on iPhone19,4); ikernel never reads the surface's CPU pages here.
     g_front_on_host.store(true);
@@ -1278,11 +1279,8 @@ void present(uint32_t swap_id, uint32_t surface_id, bool by_host = false, bool* 
     if (old) iosurface::unhold(old);
   }
   hostlink::set_scanout(front_lock, front_unlock);
-  // The GPU's picture, where the host shows those: the surface's pages are not read at all.
-  const uint64_t period_ns = hostlink::g_refresh_hz > 0 ? 1000000000ull / hostlink::g_refresh_hz : 0;
-  const bool on_host = by_host && gpu::present_surface(surface_id, copied, since_ns, period_ns);
-  g_front_on_host.store(on_host);
-  if (!on_host) hostlink::changed();
+  g_front_on_host.store(false);
+  hostlink::changed();
 }
 
 // A swap names, for each layer, a shared event to wait on and one to signal: the GPU's work
