@@ -131,10 +131,29 @@ void test_cap_after_refusal() {
   for (int32_t tid = 101; tid <= 146; ++tid) fake.threads.push_back(tid);
   FrameHint hint(seam_say, test_seams(), &fake);
   second(hint);
-  check(fake.asked == std::vector<size_t>({46, 5}), "try the advertised five after all 46 were refused");
+  check(fake.asked == std::vector<size_t>({32, 5}),
+        "try the advertised five after 32 of the 46 were refused");
   check(fake.made.size() == 2 && fake.made[1].size() == 5 && fake.made[1][0] == 130,
         "and takes the thread reporting the frame first");
   check(logged("refused") == 0, "no final refusal");
+}
+
+void test_thread_cap() {
+  Fake fake;
+  g = &fake;
+  fake.self = 130;
+  for (int32_t tid = 101; tid <= 145; ++tid) fake.threads.push_back(tid);  // 45 threads, none refused
+  FrameHint hint(seam_say, test_seams(), &fake);
+  second(hint);
+  check(fake.asked == std::vector<size_t>({32}), "never more than 32 ids are handed over");
+  check(fake.made[0].size() == 32 && fake.made[0][0] == 130 && fake.made[0].back() == 132,
+        "over the cap, the preferred threads truncated: the reporter's first, then the host's in order");
+  check(logged("takes 32 of the 45 threads") == 1, "one line for the truncated session");
+  for (int32_t tid = 146; tid <= 150; ++tid) fake.threads.push_back(tid);
+  second(hint);
+  second(hint);
+  check(fake.sets == 1 && fake.set_to[0].size() == 32,
+        "a grown set is still capped at 32 through setThreads");
 }
 
 void test_refused_then_smaller() {
@@ -234,6 +253,7 @@ void test_recreate_without_set_threads() {
 
 int main() {
   test_frame_policy();
+  test_thread_cap();
   test_cap_after_refusal();
   test_refused_then_smaller();
   test_no_retry_while_threads_stand();

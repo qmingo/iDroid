@@ -20,7 +20,10 @@
 #include "memobj.h"
 #include "iokit.h"
 #include "signals.h"
+#include "trap.h"
 #include "gen/mig_names.inc"
+
+namespace idroid { extern char g_exe_path[1024]; }
 
 namespace idroid::mig {
 namespace {
@@ -510,6 +513,42 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
         uint32_t disp = MACH_MSG_TYPE_MOVE_SEND;
         n = r.ports(&name, &disp, 1, &size, 8);
       }
+      return 0;
+    }
+    case gen::MIG_mach_memory_entry_ownership_from_user: {
+      // (memory entry) [owner] ledger_tag, ledger_flags: whose footprint the entry's pages count
+      // in. Core Audio's MemorySample gives a client's sound (a system sound, the keyboard's
+      // click) to the client's identity token this way before it maps it, and drops the sound
+      // where the call fails. There are no ledgers here, so nothing moves; what XNU answers
+      // (tests/abi/memory_entry_ownership.c), in its order: flags other than
+      // VM_LEDGER_FLAGS_USER are refused; giving the pages to another task, the network tag
+      // and the no-footprint flags need com.apple.private.memory.ownership_transfer (audiomxd
+      // has it); then refused are tags outside VM_LEDGER_TAG_UNCHANGED..VM_LEDGER_TAG_MAX and
+      // what is no entry or has no object of its own to give, and VM_LEDGER_TAG_NONE for one
+      // that is not purgeable. An owner that is no task is none.
+      const int32_t tag = arg<int32_t>(rq, 0), flags = arg<int32_t>(rq, 4);
+      if (flags & ~3) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      const int me = ipc::current_task();
+      uint64_t od = 0;
+      const Kobj owner = rq.nports ? ipc::kobject_of(rq.ports[0], &od) : Kobj::kNone;
+      const bool other = (owner == Kobj::kTask && static_cast<int>(od) != me) ||
+                         (owner == Kobj::kTaskIdentityToken &&
+                          (static_cast<int>(static_cast<uint32_t>(od)) != me ||
+                           static_cast<int32_t>(od >> 32) != ipc::pid_of_task(me)));
+      char value[16];
+      if ((other || tag == 2 /*VM_LEDGER_TAG_NETWORK*/ || flags) &&
+          !trap::entitlement(g_exe_path, "com.apple.private.memory.ownership_transfer", value, sizeof value)) {
+        n = r.simple(8 /*KERN_NO_ACCESS*/);
+        return 0;
+      }
+      const memobj::Ledger ledger =
+          kind == Kobj::kMemEntry ? memobj::ledger_of(rq.kobj_data) : memobj::Ledger::kNone;
+      const bool ok = tag >= -1 && tag <= 5 && ledger != memobj::Ledger::kNone &&
+                      (tag != 0 || ledger == memobj::Ledger::kPurgeable);
+      n = r.simple(ok ? KERN_SUCCESS : KERN_INVALID_ARGUMENT);
       return 0;
     }
     default:

@@ -28,6 +28,11 @@
 // smaller, then halve down to one. Prefer the thread reporting the frame and the host's own
 // threads to the library's workers.
 //
+// Never hand over more than 32 ids, however many threads there are: a refusal is recoverable,
+// but one vendor's powerhal copies the ids into a 128-byte field (32 ids) without checking the
+// count first, and a session of 45 overflowed it into a host kernel panic (#983). Over 32 the
+// preferred order is tried truncated, and a refusal still falls back as below.
+//
 // Guest processes come and go with their threads. Scan at most once every two seconds and
 // retry only when the full set changes, including after a refusal. API 34 can update a live
 // session with setThreads. API 33 needs a new session.
@@ -109,6 +114,8 @@ class FrameHint {
   static constexpr int64_t kThreadRefreshNs = 2 * kSecondNs;
   static constexpr int64_t kIdleGapNs = 250000000;
   static constexpr size_t kTimes = 256;  // the frames of a second the summary's median is of
+  // The most ids a session is ever handed (see the header): a vendor field of 128 bytes.
+  static constexpr size_t kMaxSessionThreads = 32;
 
   // What a test leaves out: the platform's own.
   void defaults() {
@@ -234,17 +241,23 @@ class FrameHint {
     }
 
     size_t n = all_.size();
-    if (try_threads(all_, n)) return;
+    std::vector<int32_t> ranked;
+    if (n > kMaxSessionThreads) {
+      ranked = preferred();
+      n = kMaxSessionThreads;
+      if (try_threads(ranked, n)) return;
+    } else if (try_threads(all_, n)) return;
+    const size_t first = n;  // the largest count actually handed over, for the refusal line
     if (n > 1) {
+      if (ranked.empty()) ranked = preferred();
       const size_t cap = platform_limit();
-      const auto ranked = preferred();
       while (n > 1) {
         n = cap && cap < n ? cap : (n + 1) / 2;
         if (try_threads(ranked, n)) return;
       }
     }
     if (!session_) tids_.clear();
-    refused(all_.size());
+    refused(first);
   }
 
   // The log's one line for a refused session, for as long as none is taken.

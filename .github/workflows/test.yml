@@ -89,6 +89,9 @@ jobs:
             app/src/dev/idroid/panel/TorchLinkState.java tests/host/TorchLinkTest.java
           java -cp build/host/java-classes dev.idroid.panel.TorchLinkTest
           javac --release 8 -Xlint:all -Xlint:-options -d build/host/java-classes \
+            app/src/dev/idroid/panel/IpaSpace.java tests/host/IpaSpaceTest.java
+          java -cp build/host/java-classes dev.idroid.panel.IpaSpaceTest
+          javac --release 8 -Xlint:all -Xlint:-options -d build/host/java-classes \
             app/src/dev/idroid/panel/InstallJobs.java tests/host/InstallJobsTest.java
           java -cp build/host/java-classes dev.idroid.panel.InstallJobsTest
       # The base's ikernel, for the comparison of the two (the guest job). A pull request is

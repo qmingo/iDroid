@@ -65,12 +65,15 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <ctime>
 #include <atomic>
 #include <condition_variable>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -244,6 +247,18 @@ void store64(volatile uint8_t* p, uint64_t v) {
 }
 void store32(volatile uint8_t* p, uint32_t v) {
   __atomic_store_n(reinterpret_cast<volatile uint32_t*>(p), v, __ATOMIC_SEQ_CST);
+}
+
+// The clock the completion records' gpu_start_ns/gpu_end_ns are taken on: metal2vulkan's runtime
+// counts CLOCK_MONOTONIC on Android, and the pinned reims-vgpu forwards those times unchanged
+// (Domain::Device - an offset between the clocks leaves a run's length as it is), so the third time
+// of a latency is read on CLOCK_MONOTONIC too. CLOCK_MONOTONIC_RAW here would measure the NTP slew
+// between the two clocks as well as the delay, which is the one thing this line exists to tell
+// apart.
+static uint64_t record_now_ns() {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
 }
 
 constexpr uint64_t kProducer = offsetof(RgfxRingHeader, producer);
@@ -426,6 +441,11 @@ struct Client {
   std::condition_variable wakes_changed;  // guarded by Host::lock_: wakes, closed, or calls == 0
   // A second's command buffers, for the log: how many completed, and the GPU's time for them.
   uint64_t gpu_buffers = 0, gpu_ns = 0, gpu_longest_ns = 0, gpu_first_ns = 0, gpu_last_ns = 0;
+  // The delivery of completions, as the record's own times say: from the GPU ending a command
+  // buffer to this process reading its completion record. 1 ms buckets to 255, the rest in the
+  // last one: the distribution says whether the wait is the GPU or the delivery.
+  uint64_t lat_ms[256] = {};
+  uint64_t lat_count = 0, lat_sum_ms = 0, lat_max_ms = 0, lat_run_ns = 0, lat_first_ns = 0;
   std::map<uint64_t, std::pair<uint64_t, uint64_t>> calls_noted;  // op << 32 | selector -> count, microseconds
   std::map<uint32_t, uint64_t> submits_noted;  // -v: a Submit's message type -> count
   uint64_t refusal_cache_hits = 0;             // -v: cached pipeline refusals answered without posting
@@ -777,15 +797,17 @@ class Host {
   using SizeDescKey = std::array<uint8_t, sizeof(RgfxTextureDescriptor)>;
   struct SizeDescHash {
     size_t operator()(const SizeDescKey& k) const {
-      uint64_t h = 1469598103934665603ull;
-      for (uint8_t b : k) {
-        h ^= b;
-        h *= 1099511628211ull;
-      }
-      return static_cast<size_t>(h);
+      // Hash the full binary descriptor in blocks, including any embedded zeros.
+      return std::hash<std::string_view>{}({reinterpret_cast<const char*>(k.data()), k.size()});
     }
   };
   static constexpr size_t kSizeCacheGenMax = 8192;
+
+  // Keep both generations' buckets across rotations (size_cache_lock_ held).
+  void rotate_size_cache() {
+    size_cache_cur_.swap(size_cache_prev_);
+    size_cache_cur_.clear();
+  }
 
   bool lookup_size_cache(const SizeDescKey& key, RgfxSizeAndAlign* out_val) {
     std::lock_guard<std::mutex> hold(size_cache_lock_);
@@ -796,24 +818,22 @@ class Host {
     }
     auto pit = size_cache_prev_.find(key);
     if (pit == size_cache_prev_.end()) return false;
-    *out_val = pit->second;
-    size_cache_prev_.erase(pit);
-    if (size_cache_cur_.size() >= kSizeCacheGenMax) {
-      size_cache_prev_ = std::move(size_cache_cur_);
-      size_cache_cur_.clear();
-    }
-    size_cache_cur_.emplace(key, *out_val);
+    // Detach before rotating: the old generation may be cleared beneath this hit.
+    auto node = size_cache_prev_.extract(pit);
+    *out_val = node.mapped();
+    if (size_cache_cur_.size() >= kSizeCacheGenMax) rotate_size_cache();
+    size_cache_cur_.insert(std::move(node));
     return true;
   }
 
   void store_size_cache(const SizeDescKey& key, const RgfxSizeAndAlign& val) {
     std::lock_guard<std::mutex> hold(size_cache_lock_);
-    if (size_cache_cur_.count(key)) return;
     if (size_cache_cur_.size() >= kSizeCacheGenMax) {
-      size_cache_prev_ = std::move(size_cache_cur_);
-      size_cache_cur_.clear();
+      // A concurrent answer for an existing key must not age out the previous generation.
+      if (size_cache_cur_.count(key)) return;
+      rotate_size_cache();
     }
-    size_cache_cur_.emplace(key, val);
+    size_cache_cur_.try_emplace(key, val);
   }
 
   // ---- the device --------------------------------------------------------------------------
@@ -1257,6 +1277,7 @@ class Host {
     {
       std::lock_guard<std::mutex> hold(lock_);
       queues.swap(c.queues);
+      blocks.swap(c.blocks);
       if (!queues.empty()) queues_changed_.notify_all();
       had = c.has_context;
     }
@@ -1274,18 +1295,20 @@ class Host {
     std::vector<uint8_t> reply;
     post(bytes_of(close), RGFX_EVT_COMPLETE, &reply);
     const uint32_t status = status_of(reply);
+    if (!blocks.empty()) {
+      std::lock_guard<std::mutex> reclaim(blocks_lock_);
+      for (const auto& [offset, bytes] : blocks) give_block(offset, bytes);
+    }
     if (status != RGFX_STATUS_OK)
       say("context %u: its close was answered %u", c.context, status);
     std::lock_guard<std::mutex> hold(lock_);
     rgfxIdChunksHand(id_owners_, RGFX_RESOURCE_ID_SMALL_CHUNKS, &c, nullptr);
-    blocks.swap(c.blocks);
-    for (const auto& [offset, bytes] : blocks) give_block(offset, bytes);
     rgfxContextSlotsGive(slots_, c.first_unit, c.units);
     c.has_context = false;
     VERBOSE("context %u closed (%zu queues, %zu blocks)", c.context, queues.size(), blocks.size());
   }
 
-  // ---- blocks (lock_ held) -----------------------------------------------------------------
+  // ---- blocks (blocks_lock_ held) ----------------------------------------------------------
 
   bool take_block(uint64_t bytes, uint64_t align, uint64_t* offset) {
     for (auto it = free_.begin(); it != free_.end(); ++it) {
@@ -1301,8 +1324,8 @@ class Host {
     return false;
   }
 
-  // A block free again, reading zero from here: its pages given back to the system, or
-  // cleared where the kernel refuses that.
+  // The device has let go and the block is neither a client's nor free. Keep it that way
+  // until it reads as zero, without holding up other clients' queue completions on lock_.
   void give_block(uint64_t offset, uint64_t bytes) {
     uint8_t* at = const_cast<uint8_t*>(region_) + offset;
     if (madvise(at, bytes, MADV_REMOVE) != 0) memset(at, 0, bytes);
@@ -1321,7 +1344,7 @@ class Host {
     free_[offset] = bytes;
   }
 
-  // Whether [offset, offset + length) lies in one of the client's blocks.
+  // Whether [offset, offset + length) lies in one of the client's blocks (lock_ held).
   static bool in_blocks(const Client& c, uint64_t offset, uint64_t length) {
     auto it = c.blocks.upper_bound(offset);
     if (it == c.blocks.begin()) return false;
@@ -1500,6 +1523,7 @@ class Host {
         const uint64_t bytes = (size + kPage - 1) & ~(kPage - 1);
         uint64_t offset = 0;
         {
+          std::lock_guard<std::mutex> blocks(blocks_lock_);
           std::lock_guard<std::mutex> hold(lock_);
           if (!c.has_context) return kIOReturnBadArgument;
           if (!take_block(bytes, align, &offset)) {
@@ -1531,11 +1555,10 @@ class Host {
           // No longer the client's to name. A queue whose ring lies in it is the client's to
           // destroy first; one left is no longer watched.
           c.blocks.erase(it);
-          auto rm = std::remove_if(c.queues.begin(), c.queues.end(),
-                                   [&](const Queue& q) {
-                                     return q.create.complete_offset >= in[0] &&
-                                            q.create.complete_offset - in[0] < bytes;
-                                   });
+          auto in_block = [&](uint64_t at) { return at >= in[0] && at - in[0] < bytes; };
+          auto rm = std::remove_if(c.queues.begin(), c.queues.end(), [&](const Queue& q) {
+            return in_block(q.create.submit_offset) || in_block(q.create.complete_offset);
+          });
           if (rm != c.queues.end()) {
             c.queues.erase(rm, c.queues.end());
             queues_changed_.notify_all();
@@ -1561,7 +1584,7 @@ class Host {
               c.context, (unsigned long long)in[0], status_of(reply));
           return kIOReturnSuccess;
         }
-        std::lock_guard<std::mutex> hold(lock_);
+        std::lock_guard<std::mutex> blocks(blocks_lock_);
         give_block(in[0], bytes);
         return kIOReturnSuccess;
       }
@@ -2190,8 +2213,11 @@ class Host {
           moved = true;
         }
         RgfxCbComplete done;
-        if (g_verbose && words[1] >= sizeof done) {
+        if (words[1] >= sizeof done) {
           memcpy(&done, const_cast<uint8_t*>(complete + RGFX_RING_HEADER_SIZE + at % data), sizeof done);
+          note_delivery(c, done.gpu_start_ns, done.gpu_end_ns);
+        }
+        if (g_verbose && words[1] >= sizeof done) {
           note_gpu_time(c, done.gpu_start_ns, done.gpu_end_ns);
           if (g_trace) {
             std::lock_guard<std::mutex> tracing(trace_lock_);
@@ -2448,6 +2474,53 @@ class Host {
     q.posted_seen = producer;
   }
 
+  // A completion's delivery: from the GPU's end of a command buffer (the record's own time) to
+  // this look at its record, both on record_now_ns's clock. 1 ms buckets; the line is printed once
+  // a second of observations. Costs a clock read and an array increment per completion, and changes
+  // no wait, poll or present.
+  //
+  // The gap is an upper bound, not the delivery itself: the decoder splits a command buffer between
+  // encoders by itself (reims-vgpu's decode/split.rs), and the record's end falls before the last
+  // part's own end by the GPU's waits between parts (wire.rs RgfxCbComplete), so a gap measured
+  // from it counts those waits too. The host cannot tell such a buffer apart: it does not offer
+  // RGFX_FEATURE_CB_PARTS, so no RGFX_CMD_COMMAND_BUFFER_PART reaches it.
+  void note_delivery(Client& c, uint64_t start_ns, uint64_t end_ns) {
+    if (!end_ns || end_ns < start_ns) return;
+    const uint64_t now = record_now_ns();
+    if (now < end_ns) return;
+    const uint64_t gap_ms = (now - end_ns) / 1000000ull;
+    ++c.lat_count;
+    c.lat_sum_ms += gap_ms;
+    if (gap_ms > c.lat_max_ms) c.lat_max_ms = gap_ms;
+    ++c.lat_ms[gap_ms < 255 ? gap_ms : 255];
+    c.lat_run_ns += end_ns - start_ns;
+    if (!c.lat_first_ns) c.lat_first_ns = now;
+    if (now - c.lat_first_ns < 1000000000ull) return;
+    // A ceiling rank, so that a percentile of a small sample is a bucket that holds a sample (p50 of
+    // one is that one), and a flag each so bucket 0 - under a millisecond - is reported as 0 rather
+    // than read as "not found".
+    auto rank = [](uint64_t n, uint64_t p) { return (n * p + 99) / 100; };
+    const uint64_t want50 = rank(c.lat_count, 50), want95 = rank(c.lat_count, 95), want99 = rank(c.lat_count, 99);
+    uint64_t p50 = 0, p95 = 0, p99 = 0, seen = 0;
+    bool got50 = false, got95 = false, got99 = false;
+    for (int i = 0; i < 256; ++i) {
+      seen += c.lat_ms[i];
+      if (!got50 && seen >= want50) { p50 = static_cast<uint64_t>(i); got50 = true; }
+      if (!got95 && seen >= want95) { p95 = static_cast<uint64_t>(i); got95 = true; }
+      if (!got99 && seen >= want99) { p99 = static_cast<uint64_t>(i); got99 = true; }
+    }
+    say("delivery (an upper bound: a buffer split between encoders counts its later parts): %s: %llu "
+        "completions over a %.1f s window, the GPU ran %.1f ms of them, each seen this long after the "
+        "GPU ended it: p50 %llu ms, p95 %llu ms, p99 %llu ms, max %llu ms, mean %llu ms",
+        c.name.c_str(), (unsigned long long)c.lat_count, (now - c.lat_first_ns) / 1e9,
+        c.lat_run_ns / 1e6, (unsigned long long)p50, (unsigned long long)p95,
+        (unsigned long long)p99, (unsigned long long)c.lat_max_ms,
+        (unsigned long long)(c.lat_sum_ms / (c.lat_count ? c.lat_count : 1)));
+    c.lat_first_ns = now;
+    memset(c.lat_ms, 0, sizeof c.lat_ms);
+    c.lat_count = c.lat_sum_ms = c.lat_max_ms = c.lat_run_ns = 0;
+  }
+
   // -v: once a second while a client's command buffers complete, how many did and how long
   // the GPU ran for them (as the device says: its clock's start and end of each).
   void note_gpu_time(Client& c, uint64_t start_ns, uint64_t end_ns) {
@@ -2543,9 +2616,21 @@ class Host {
       return kIOReturnUnsupported;
     const bool with_layout = struct_in_size >= sizeof(RgfxSurfacePagesLayout);
     std::unique_lock<std::mutex> hold(surface_lock_);
+    uint64_t offset = 0;
     for (;;) {
       auto it = surfaces_.find(surface);
-      if (it == surfaces_.end()) break;
+      if (it == surfaces_.end()) {
+        // A present needs surface_lock_ too. If reclamation is busy, let it through and
+        // recheck whether another client made the block while we waited.
+        std::unique_lock<std::mutex> blocks(blocks_lock_, std::try_to_lock);
+        if (!blocks) {
+          hold.unlock();
+          std::lock(hold, blocks);
+          if (surfaces_.count(surface)) continue;
+        }
+        if (!take_block(kSurfaceTaken, kPage, &offset)) return kIOReturnNoResources;
+        break;
+      }
       SurfaceBlock& b = it->second;
       if (b.making || b.releasing) {
         surface_changed_.wait_for(hold, std::chrono::milliseconds(200));
@@ -2566,11 +2651,6 @@ class Host {
       rp.map_offset = b.offset;
       rp.map_size = kSurfaceSpan;
       return kIOReturnSuccess;
-    }
-    uint64_t offset = 0;
-    {
-      std::lock_guard<std::mutex> blocks(lock_);
-      if (!take_block(kSurfaceTaken, kPage, &offset)) return kIOReturnNoResources;
     }
     SurfaceBlock& b = surfaces_[surface];
     b.surface = surface;
@@ -2607,20 +2687,23 @@ class Host {
     std::vector<uint8_t> reply;
     const int32_t r = post(std::move(bytes), RGFX_EVT_COMPLETE, &reply, nullptr, gone);
     const uint32_t status = r == kIOReturnSuccess ? status_of(reply) : RGFX_STATUS_REFUSED;
-    hold.lock();
     if (r != kIOReturnSuccess || status != RGFX_STATUS_OK) {
       if (r == kIOReturnSuccess) {
         // Refused: the device holds nothing of it, and the process copies the surface.
+        std::unique_lock<std::mutex> blocks(blocks_lock_, std::defer_lock);
+        std::lock(hold, blocks);
         if (++surfaces_refused_ <= 8)
           say("surface %u: the device refused its pages (status %u): it is copied", surface, status);
-        std::lock_guard<std::mutex> blocks(lock_);
         give_block(offset, kSurfaceTaken);
+      } else {
+        hold.lock();
       }
       // (One not answered may be the device's yet: its block is not given out again.)
       surfaces_.erase(surface);
       surface_changed_.notify_all();
       return r == kIOReturnSuccess ? kIOReturnUnsupported : r;
     }
+    hold.lock();
     b.making = false;
     b.holds[c.id] = 1;
     RgfxBlockGrant share = {};
@@ -2677,11 +2760,12 @@ class Host {
       if (!asked) asked = present_none("a surface block's release waits", release.offset);
       return false;
     });
-    hold.lock();
     if (status_of(reply) == RGFX_STATUS_OK) {
-      std::lock_guard<std::mutex> blocks(lock_);
+      std::unique_lock<std::mutex> blocks(blocks_lock_, std::defer_lock);
+      std::lock(hold, blocks);
       give_block(offset, kSurfaceTaken);
     } else {
+      hold.lock();
       say("surface %u: the release of its block at %#llx was answered %u; it stays held", surface,
           (unsigned long long)offset, status_of(reply));
     }
@@ -2829,11 +2913,14 @@ class Host {
     uint64_t offset = 0;
     uint32_t context;
     {
-      std::lock_guard<std::mutex> hold(lock_);
+      std::lock_guard<std::mutex> blocks(blocks_lock_);
       if (!take_block(kDisplayBlock, kPage, &offset)) {
         say("the display: no room for its queue's rings");
         return false;
       }
+    }
+    {
+      std::lock_guard<std::mutex> hold(lock_);
       context = next_context_;
       next_context_ = next_context_ + 1 < kContextNumberLimit ? next_context_ + 1 : 1;
     }
@@ -3109,6 +3196,11 @@ class Host {
   uint64_t produced_ = 0;
   uint64_t seqno_ = 0;
 
+  // Reclaiming pages can take milliseconds. Keep it off the completion thread's lock_.
+  // Take blocks_lock_ before lock_, and never wait for it while holding surface_lock_.
+  std::mutex blocks_lock_;
+  std::map<uint64_t, uint64_t> free_;  // region offset -> bytes, no two adjacent
+
   std::mutex lock_;  // all below, and every Client
   std::condition_variable replies_changed_;  // waiters_
   std::condition_variable queues_changed_;   // Queue completion / teardown (surface_lock)
@@ -3129,7 +3221,6 @@ class Host {
   uint32_t context_units_ = kRgfxContextOldSpanUnits;
   uint32_t next_context_ = 1;
   const void* id_owners_[RGFX_RESOURCE_ID_SMALL_CHUNKS] = {};
-  std::map<uint64_t, uint64_t> free_;  // region offset -> bytes, no two adjacent
   std::map<uint64_t, EventPort> events_;  // the shared events' ports, by name
   uint64_t event_names_ = 0;              // the last name given
   uint32_t display_context_ = 0;
