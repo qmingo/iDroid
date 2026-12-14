@@ -555,6 +555,7 @@ func buildRegistry(dt *dtNode, camera bool) *regNode {
 		drop(tree, "dispext0")
 		drop(tree, "aop-smart-cover")
 		for _, n := range []string{
+			"display1", "multi-touch2", "mogul-display2",
 			"dart-dispsec", "dart-dispsecgrt", "mapper-dispsec", "mapper-dispsec-piodma",
 			"mapper-dispsec-sca", "mapper-dispsec-scl", "mapper-dispsecgrt",
 			"dart-dispext0", "dart-dispext0-isoc", "mapper-dispext0", "mapper-dispext0-dpa",
@@ -814,7 +815,7 @@ func makeRegistry(devicetree, out string, camera bool) error {
 const registryVersion = "6\n"
 
 // And of the foldable iPhone's tree (iPhone19,4), bumped independently of the standard iPhone.
-const duoRegistryVersion = "duo-1\n"
+const duoRegistryVersion = "duo-2\n"
 
 // The same for what buildRegistry makes of a watch's tree alone, so that a change there makes
 // the watches' registries again and leaves the phones' (which keep no tree to make one from

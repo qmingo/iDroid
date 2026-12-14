@@ -20,6 +20,7 @@
 #include <mutex>
 #include <new>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -903,6 +904,24 @@ void read_battery(Value& props) {
   if (r.cycles >= 0) set(data, "CycleCount", r.cycles);
 }
 
+std::mutex g_props_lock;
+std::unordered_map<int, Value> g_node_overrides;
+
+void merge_dict(Value& dst, const Value& src) {
+  if (dst.t != Value::kDict) dst.t = Value::kDict;
+  for (const auto& kv : src.dict) {
+    bool updated = false;
+    for (auto& existing : dst.dict) {
+      if (existing.first == kv.first) {
+        existing.second = kv.second;
+        updated = true;
+        break;
+      }
+    }
+    if (!updated) dst.dict.emplace_back(kv.first, kv.second);
+  }
+}
+
 const Value& node_properties(int node, Value& snapshot) {
   const Value& props = g_nodes[node].props;
   if (g_nodes[node].cls == "IOBlockStorageDriver") {
@@ -923,10 +942,21 @@ const Value& node_properties(int node, Value& snapshot) {
     snapshot.dict.emplace_back("Statistics", std::move(stats));
     return snapshot;
   }
-  if (node != g_battery) return props;
-  snapshot = props;
-  read_battery(snapshot);
-  return snapshot;
+  if (node == g_battery) {
+    snapshot = props;
+    read_battery(snapshot);
+    return snapshot;
+  }
+  {
+    std::lock_guard<std::mutex> hold(g_props_lock);
+    auto it = g_node_overrides.find(node);
+    if (it != g_node_overrides.end()) {
+      snapshot = props;
+      merge_dict(snapshot, it->second);
+      return snapshot;
+    }
+  }
+  return props;
 }
 
 bool conforms(const Node& n, const std::string& cls) {
@@ -2032,6 +2062,27 @@ void motion_properties(int node, const Request& rq) {
   Value v;
   if (!vm::range_in_guest(addr, size) || !parse_matching(std::string(reinterpret_cast<const char*>(addr), size), &v))
     return;
+  if (v.t == Value::kDict) {
+    {
+      std::lock_guard<std::mutex> hold(g_props_lock);
+      merge_dict(g_node_overrides[node], v);
+    }
+    if (log_on(Log::kMissing)) {
+      std::string summary;
+      for (const auto& kv : v.dict) {
+        if (!summary.empty()) summary += ", ";
+        summary += kv.first;
+        if (kv.second.t == Value::kNumber) {
+          summary += "=" + std::to_string(kv.second.integer());
+        } else if (kv.second.t == Value::kBool) {
+          summary += kv.second.b ? "=true" : "=false";
+        } else if (kv.second.t == Value::kString) {
+          summary += "=\"" + kv.second.s + "\"";
+        }
+      }
+      logf("IOKit set_properties %s: %s", g_nodes[node].name.c_str(), summary.c_str());
+    }
+  }
   const Value* interval = v.get("ReportInterval");
   if (!interval || interval->t != Value::kNumber) return;
   const MotionSensor* m = motion_sensor_of(node);
