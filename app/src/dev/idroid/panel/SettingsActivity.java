@@ -186,7 +186,7 @@ public final class SettingsActivity extends Activity {
             row(g, getString(R.string.net_check), getString(R.string.net_check_detail),
                     v -> NetworkCheck.show(this, current));
         }
-        if (current == Device.PHONE && MainActivity.hasPip(this)) {
+        if (current.phone() && MainActivity.hasPip(this)) {
             android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
             boolean on = prefs.getBoolean(MainActivity.PIP, false);
             ui.switchRow(g, getString(R.string.settings_pip),
@@ -196,7 +196,7 @@ public final class SettingsActivity extends Activity {
                         button.post(this::render);  // (not inside the switch's own callback)
                     });
         }
-        if (current == Device.PHONE && android.os.Build.VERSION.SDK_INT >= 30) {
+        if (current.phone() && android.os.Build.VERSION.SDK_INT >= 30) {
             android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
             boolean on = prefs.getBoolean(MainActivity.NAV_BAR, false);
             ui.switchRow(g, getString(R.string.settings_nav_bar),
@@ -255,7 +255,7 @@ public final class SettingsActivity extends Activity {
                     getString(R.string.settings_turnip_detail, getString(mode.label)), v -> chooseTurnipMode(mode));
             ui.footer(gpu, Device.current(this).words(getString(R.string.display_next_boot)));
         }
-        if (Device.current(this) == Device.PHONE) {
+        if (Device.current(this).phone()) {
             // The features of the running iOS, apart from how it is shown.
             LinearLayout guest = group(null);
             row(guest, getString(R.string.nav_title), getString(R.string.nav_detail), v -> {

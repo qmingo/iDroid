@@ -140,7 +140,7 @@ final class GuestClipboard {
 
     private static int launch(Activity a, String text, byte[] reply) throws IOException, ErrnoException {
         if (text.getBytes(StandardCharsets.UTF_8).length > LIMIT - HEADER) return -1;
-        File home = Device.PHONE.home(a);
+        File home = Device.current(a).home(a);
         File inbox = new InstallJobs(home).inbox;
         FileDescriptor wake = pipe(inbox, ".wake", OsConstants.O_WRONLY);
         try { Os.write(wake, new byte[]{'C'}, 0, 1); }

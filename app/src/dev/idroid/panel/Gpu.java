@@ -173,7 +173,7 @@ final class Gpu {
                     Log.i(TAG, "the GPU's host is up (" + (turnip ? "Turnip" : "the device's driver")
                             + (small ? ", for the apps alone" : "") + ")");
                     remember(c, home, turnip);
-                    List<String> o = options(c, home);
+                    List<String> o = options(c, home, turnip);
                     if (small) Collections.addAll(o, "--gpu-not", "backboardd");
                     if (Device.current(c) == Device.DUO) Collections.addAll(o, "--gpu-not", "MercuryPosterExtension");
                     return o;
@@ -395,7 +395,7 @@ final class Gpu {
     }
 
     /** What scripts/boot-gpu.sh gives ikernel, and why, is said there. */
-    private static List<String> options(Context c, File home) {
+    private static List<String> options(Context c, File home, boolean turnip) {
         List<String> o = new ArrayList<>();
         Collections.addAll(o, "--gpu", SOCKET);
         // cameracaptured is off the GPU only with no ISP provider: with one, its Metal
@@ -406,7 +406,9 @@ final class Gpu {
         File cameraProvider = new File(home, "root/System/Library/MediaCapture/ISP.mediacapture");
         if (!cameraProvider.isFile())
             Collections.addAll(o, "--gpu-not", "cameracaptured");
-        if (Device.current(c) == Device.DUO)
+        // On non-Turnip drivers without ordered attachment reads, Duo's TwoPlaneBlend
+        // pipelines abort backboardd; under Turnip, let backboardd composite on the GPU.
+        if (Device.current(c) == Device.DUO && !turnip)
             Collections.addAll(o, "--gpu-not", "backboardd");
         if (Device.current(c) != Device.MAC) {
             Collections.addAll(o, "--guest-env", "CA_DISABLE_PRECOMPILED_PIPELINES=1",

@@ -811,7 +811,10 @@ func makeRegistry(devicetree, out string, camera bool) error {
 
 // Bump whenever what buildRegistry makes changes: a root made before is made again at its
 // next boot (refreshRegistry).
-const registryVersion = "16\n"
+const registryVersion = "6\n"
+
+// And of the foldable iPhone's tree (iPhone19,4), bumped independently of the standard iPhone.
+const duoRegistryVersion = "duo-1\n"
 
 // The same for what buildRegistry makes of a watch's tree alone, so that a change there makes
 // the watches' registries again and leaves the phones' (which keep no tree to make one from
@@ -832,6 +835,8 @@ func stampFor(dt *dtNode) string {
 		return macRegistryVersion
 	} else if strings.HasPrefix(cstr(m), "iPad") {
 		return padRegistryVersion
+	} else if cstr(m) == "iPhone19,4" {
+		return duoRegistryVersion
 	}
 	return registryVersion
 }

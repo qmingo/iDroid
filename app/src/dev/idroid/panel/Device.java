@@ -125,6 +125,11 @@ enum Device {
         return this == PHONE || this == PAD || this == DUO;
     }
 
+    /** Phone-class devices (standard iPhone and foldable iPhone Duo). */
+    boolean phone() {
+        return this == PHONE || this == DUO;
+    }
+
     /** The device tree's file name (the download keeps the base name). */
     String deviceTree() {
         return members[0].substring(members[0].lastIndexOf('/') + 1);
