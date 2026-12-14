@@ -533,6 +533,15 @@ var duoCodePatches = []codePatch{
 	// CASecureIndicatorLayerInvalidName and crash-loops SpringBoard. Return NULL (skip layer)
 	// in both CPU and GPU modes.
 	{addr: 0x1843E42B4, expect: []uint32{insnNop}, words: []uint32{0xD2800000, 0xD65F03C0}, keepWithGPU: true},
+	// -[SBWindowSceneAuxiliaryContentController ...]: in single-display virtualization on
+	// iPhone19,4 (V68AP), the fullscreen transparent SBWindowSceneAuxiliaryContentWindow
+	// is created with alpha=0 and setHidden:NO (0x2252649C8) above HomeScreen, and never
+	// transitions to passthrough, absorbing all touches before they reach SBHomeScreenWindow.
+	// Keep it hidden on creation (mov w2, #1 -> setHidden:YES) and force w2=0 (touch
+	// passthrough) on updates in both CPU and GPU modes.
+	{addr: 0x2252649C8, expect: []uint32{0x52800002}, words: []uint32{0x52800022}, keepWithGPU: true},
+	{addr: 0x225264FC4, expect: []uint32{0x52000282}, words: []uint32{0x52800002}, keepWithGPU: true},
+	{addr: 0x225264FD0, expect: []uint32{0x52000282}, words: []uint32{0x52800002}, keepWithGPU: true},
 }
 
 // macOS 27.2.1 (26B131, MacBookAir10,1): libsystem_malloc's xzone pointer-range reservation
@@ -1000,6 +1009,26 @@ func refreshWatchCachePatches(root string) error {
 		return err
 	}
 	return writeFileAtomic(stamp, []byte(watchCachePatchVersion))
+}
+
+const duoCachePatchVersion = "duo-1\n" // duo-1: SBWindowSceneAuxiliaryContentWindow touch passthrough
+
+func refreshDuoCachePatches(root string) error {
+	dir := filepath.Join(root, "System/Library/Caches/com.apple.dyld")
+	if _, err := os.Stat(filepath.Join(dir, "dyld_shared_cache_arm64e_x1")); err != nil {
+		return nil // not a Duo cache (or cache not prepared yet)
+	}
+	stamp := filepath.Join(root, "System/Library/Caches/idroid/cache-patches.version")
+	if b, err := os.ReadFile(stamp); err == nil && string(b) == duoCachePatchVersion {
+		return nil
+	}
+	if err := patchCache(dir); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(stamp), 0o755); err != nil {
+		return err
+	}
+	return writeFileAtomic(stamp, []byte(duoCachePatchVersion))
 }
 
 const macCachePatchVersion = "mac-2\n" // mac-1: libmalloc fallback; mac-2: .resolve/33, umask perms, 8-bit FB, LaunchAgents prune
