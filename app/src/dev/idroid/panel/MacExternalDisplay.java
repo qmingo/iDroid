@@ -16,6 +16,8 @@ import android.os.Looper;
 import android.util.DisplayMetrics;
 import android.view.Display;
 import android.view.KeyEvent;
+import android.view.MotionEvent;
+import android.view.PointerIcon;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 import android.view.View;
@@ -42,6 +44,7 @@ final class MacExternalDisplay implements DisplayManager.DisplayListener {
     private final PanelView panel;
     private final Listener listener;
     private final Predicate<KeyEvent> keyHandler;
+    private final Runnable onFocusLost;
     private final DisplayManager displayManager;
     private final Handler handler = new Handler(Looper.getMainLooper());
 
@@ -73,14 +76,19 @@ final class MacExternalDisplay implements DisplayManager.DisplayListener {
     }
 
     MacExternalDisplay(Activity activity, PanelView panel, Listener listener,
-                       Predicate<KeyEvent> keyHandler) {
+                       Predicate<KeyEvent> keyHandler, Runnable onFocusLost) {
         this.activity = activity;
         this.panel = panel;
         this.listener = listener;
         this.keyHandler = keyHandler;
+        this.onFocusLost = onFocusLost;
         this.displayManager = activity.getSystemService(DisplayManager.class);
         this.lastActivityDisplayId = activityDisplayId(activity);
         this.enabled = this.lastActivityDisplayId == Display.DEFAULT_DISPLAY;
+    }
+
+    boolean hasWindowFocus() {
+        return presentation != null && presentation.isShowing() && presentation.windowFocused;
     }
 
     /** Returns the first usable non-default presentation display, or null if none. */
@@ -191,12 +199,14 @@ final class MacExternalDisplay implements DisplayManager.DisplayListener {
         presentation = null;
         activeDisplayId = Display.INVALID_DISPLAY;
         if (p != null) {
+            p.windowFocused = false;
             try {
                 if (p.isShowing()) p.dismiss();
             } catch (IllegalArgumentException ignored) {
                 // Display already detached.
             }
             panel.setExternalSurface(null, 0, 0);
+            if (onFocusLost != null) onFocusLost.run();
         }
     }
 
@@ -219,6 +229,7 @@ final class MacExternalDisplay implements DisplayManager.DisplayListener {
 
     private final class ExternalPresentation extends Presentation implements SurfaceHolder.Callback {
         private final SurfaceView surfaceView;
+        boolean windowFocused;
         private final Runnable rehideBars = () -> {
             if (isShowing()) hideSystemBars(getWindow());
         };
@@ -228,6 +239,7 @@ final class MacExternalDisplay implements DisplayManager.DisplayListener {
             setCancelable(false);
             setCanceledOnTouchOutside(false);
             setOnDismissListener(d -> {
+                windowFocused = false;
                 if (presentation != this) return;
                 int dismissedId = activeDisplayId;
                 presentation = null;
@@ -235,11 +247,13 @@ final class MacExternalDisplay implements DisplayManager.DisplayListener {
                 Display cur = pickDisplay(activity, activityDisplayId(activity));
                 if (cur != null && cur.getDisplayId() == dismissedId) enabled = false;
                 panel.setExternalSurface(null, 0, 0);
+                if (onFocusLost != null) onFocusLost.run();
                 sync();
             });
             surfaceView = new SurfaceView(getContext());
             surfaceView.setFocusable(true);
             surfaceView.setFocusableInTouchMode(true);
+            surfaceView.setPointerIcon(PointerIcon.getSystemIcon(getContext(), PointerIcon.TYPE_NULL));
             surfaceView.getHolder().addCallback(this);
         }
 
@@ -264,14 +278,18 @@ final class MacExternalDisplay implements DisplayManager.DisplayListener {
         @Override
         public void onWindowFocusChanged(boolean hasFocus) {
             super.onWindowFocusChanged(hasFocus);
+            windowFocused = hasFocus;
             if (hasFocus) hideSystemBars(getWindow());
+            else if (onFocusLost != null) onFocusLost.run();
         }
 
         @Override
         protected void onStop() {
+            windowFocused = false;
             Window w = getWindow();
             View decor = w != null ? w.peekDecorView() : null;
             if (decor != null) decor.removeCallbacks(rehideBars);
+            if (onFocusLost != null) onFocusLost.run();
             super.onStop();
         }
 
@@ -294,6 +312,21 @@ final class MacExternalDisplay implements DisplayManager.DisplayListener {
         public boolean dispatchKeyEvent(KeyEvent event) {
             if (keyHandler != null && keyHandler.test(event)) return true;
             return super.dispatchKeyEvent(event);
+        }
+
+        @Override
+        public boolean dispatchGenericMotionEvent(MotionEvent event) {
+            if (panel.handleMouseEvent(event, surfaceView.getWidth(), surfaceView.getHeight())) return true;
+            return super.dispatchGenericMotionEvent(event);
+        }
+
+        @Override
+        public boolean dispatchTouchEvent(MotionEvent event) {
+            if (PanelView.isMouseEvent(event)
+                    && panel.handleMouseEvent(event, surfaceView.getWidth(), surfaceView.getHeight())) {
+                return true;
+            }
+            return super.dispatchTouchEvent(event);
         }
 
         @SuppressWarnings("deprecation")

@@ -34,6 +34,7 @@
 extern int __proc_info(int callnum, int pid, uint32_t flavor, uint64_t arg, void* buffer, int buffersize);
 extern int __mac_syscall(const char* policy, int call, void* arg);
 extern int fileport_makeport(int fd, mach_port_t* port);
+extern size_t os_proc_available_memory(void);
 extern kern_return_t mach_voucher_attr_command(mach_voucher_t, mach_voucher_attr_key_t, mach_voucher_attr_command_t,
                                                mach_voucher_attr_content_t, mach_voucher_attr_content_size_t,
                                                mach_voucher_attr_content_t, mach_voucher_attr_content_size_t*);
@@ -794,6 +795,21 @@ int main(void) {
       ok = 0;
     }
     printf("task_info ABI: %s\n", ok ? "ok" : "FAIL");
+    bad += !ok;
+  }
+
+  // 16. memorystatus_available_memory (syscall 534 / os_proc_available_memory) agrees with
+  //     TASK_VM_INFO.limit_bytes_remaining within sampling drift.
+  {
+    task_vm_info_data_t tvm = {};
+    mach_msg_type_number_t cnt = TASK_VM_INFO_COUNT;
+    kern_return_t kr = task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&tvm, &cnt);
+    size_t avail = os_proc_available_memory();
+    uint64_t rem = tvm.limit_bytes_remaining;
+    uint64_t diff = avail > rem ? (avail - rem) : (rem - avail);
+    int ok = (kr == KERN_SUCCESS && cnt == TASK_VM_INFO_COUNT && avail > 0 && diff <= (64ull << 20));
+    printf("os_proc_available_memory: %zu MiB vs limit_bytes_remaining %llu MiB -> %s\n",
+           avail >> 20, (unsigned long long)(rem >> 20), ok ? "ok" : "FAIL");
     bad += !ok;
   }
 

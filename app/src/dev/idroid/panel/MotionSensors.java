@@ -185,7 +185,11 @@ final class MotionSensors implements SensorEventListener {
         }
     };
 
-    // Which way up, sent when it changes. iOS's numbers, as UIDeviceOrientation's: 1 portrait,
+    void refreshOrientation() {
+        handler.post(() -> reportOrientation = true);
+    }
+
+    // Which way up, sent on change or refresh. UIDeviceOrientation's numbers: 1 portrait,
     // 2 upside down, 3 landscape with the top to the left, 4 to the right, 5 face up, 6 face
     // down. Held up (gravity half or more in the screen's plane), the one whose way down is
     // nearest gravity's, kept until gravity is 60 degrees from it (15 past halfway to the next):
@@ -193,12 +197,14 @@ final class MotionSensors implements SensorEventListener {
     // or down. In between: what it was.
     private final Sensor gravity;
     private int held;  // what was sent last; 0: none since it was turned on
+    private boolean reportOrientation;
     private final SensorEventListener orientation = new SensorEventListener() {
         @Override
         public void onSensorChanged(SensorEvent e) {
             int now = Settings.System.getInt(resolver, Settings.System.ACCELEROMETER_ROTATION, 0) == 0
                     ? 1 : MotionAxes.fromGravity(e.values, G, displayRotation(), held);
-            if (now == held) return;
+            if (now == 0 || (now == held && !reportOrientation)) return;
+            reportOrientation = false;
             held = now;
             link.sensor(e.timestamp - (SystemClock.elapsedRealtimeNanos() - System.nanoTime()), ORIENTATION, now, 0, 0);
         }

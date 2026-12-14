@@ -6,7 +6,7 @@ const path = require('node:path');
 const { test } = require('node:test');
 const {
     TRIAGE_LABELS, inputId, marker, parseFields, attachments, olderThan, sanitize, validateResult,
-    discoverTriage, prepareTriage, publishTriage, markTriageError,
+    discoverTriage, prepareTriage, publishTriage, markTriageError, handleLogs,
 } = require('./issue-triage.cjs');
 
 const LOG_URL = 'https://github.com/user-attachments/files/36300000/idroid-logs-20261214-010203.zip';
@@ -64,7 +64,7 @@ function answer(overrides = {}) {
     return {
         language: 'en', category: 'duplicate', confidence: 'high',
         summary: 'Mali-G615 display freeze on v0.7.1.', reported_version: '0.7.1',
-        duplicate_of: 1601, fixed_in: null, references: [1601], needs_logs: false,
+        duplicate_of: 1601, fixed_in: null, references: [1601],
         evidence: ['gpu-host.log: vkQueueSubmit ERROR_DEVICE_LOST about 20 s after the Home Screen.'],
         comment: 'The log shows the GPU device lost at `vkQueueSubmit` (`ERROR_DEVICE_LOST`): the freeze followed in #1601.',
         ...overrides,
@@ -158,6 +158,11 @@ function harness(t, { number = 1700, issueOverrides = {}, comments = [], event }
                 return structuredClone(state.comments.get(params.issue_number) || []);
             }
             if (method === github.rest.issues.listForRepo) {
+                if (params.labels) {
+                    assert.equal(params.state, 'open');
+                    return structuredClone([...state.issues.values()].filter(item =>
+                        item.state === 'open' && item.labels.some(label => label.name === params.labels)));
+                }
                 state.listParams = params;
                 return structuredClone(state.listing ?? [...state.issues.values()]);
             }
@@ -198,6 +203,7 @@ function harness(t, { number = 1700, issueOverrides = {}, comments = [], event }
             return publishTriage({ github, context, core, env: { ...env, ISSUE_NUMBER: String(number), ...extra } });
         },
         markError: () => markTriageError({ github, context, core, env: { ...env, ISSUE_NUMBER: String(number) } }),
+        logs: (extra = {}) => handleLogs({ github, context, core, env: { ...env, ...extra } }),
     };
 }
 
@@ -354,8 +360,9 @@ test('a reply to what the bot closed is triaged again; what a maintainer closed 
 
     const quiet = harness(t, {
         issueOverrides: { ...closed, closed_by: { login: 'github-actions[bot]', type: 'Bot' } },
-        comments: [triageComment('a', { state: 'closed' })],
+        comments: [],
     });
+    quiet.state.comments.get(1700).push(triageComment(inputId(quiet.live(), []), { state: 'closed' }));
     assert.deepEqual((await quiet.discover({ ISSUE_NUMBER: '1700' })).issues, []);
 });
 
@@ -534,24 +541,19 @@ test('a duplicate of an issue that tracks nothing stays open; a missing or pull-
     await assert.rejects(pull.publish(answer({ duplicate_of: 1800 })), /pull request/);
 });
 
-test('needs-logs follows the answer and the logs actually given', async t => {
-    const info = answer({ category: 'needs_info', confidence: 'high', duplicate_of: null, references: [], needs_logs: true, comment: 'Please share the logs.' });
-    const without = harness(t, { issueOverrides: { body: FORM('_No response_') } });
-    await without.prepare();
-    await without.publish(info);
-    assert.deepEqual(without.labels(), ['bug', 'triage:needs-info', 'needs-logs']);
-    assert.deepEqual(without.state.closes, []);
-    assert.ok(without.state.createdLabels.some(label => label.name === 'needs-logs'));
+test('a triaged report has its logs, so needs-logs goes whatever the answer', async t => {
+    const h = harness(t, { issueOverrides: { labels: [{ name: 'bug' }, { name: 'needs-logs' }] } });
+    await h.prepare();
+    await h.publish(answer({ category: 'needs_info', duplicate_of: null, references: [], comment: 'These logs are from before the problem.' }));
+    assert.deepEqual(h.labels(), ['bug', 'triage:needs-info']);
+    assert.deepEqual(h.state.closes, []);
+});
 
-    const given = harness(t, { issueOverrides: { labels: [{ name: 'bug' }, { name: 'needs-logs' }] } });
-    await given.prepare();
-    await given.publish(info);
-    assert.deepEqual(given.labels(), ['bug', 'triage:needs-info']);
-
-    const notNeeded = harness(t, { issueOverrides: { body: FORM('_No response_'), labels: [{ name: 'needs-logs' }, { name: 'triage:bug' }] } });
-    await notNeeded.prepare();
-    await notNeeded.publish({ ...info, category: 'bug', needs_logs: false });
-    assert.deepEqual(notNeeded.labels(), ['triage:bug']);
+test('a report without logs never reaches the model', async t => {
+    const h = harness(t, { issueOverrides: { body: FORM('_No response_') } });
+    await h.prepare();
+    assert.equal(h.state.outputs.should_triage, 'false');
+    assert.equal(h.state.outputs.skip_reason, 'it has no logs');
 });
 
 test('a reply during the triage, or a triage already posted, leaves the answer unpublished', async t => {
@@ -670,7 +672,6 @@ for (const [name, change, message] of [
     ['a fix in no release', { category: 'fixed', duplicate_of: null, fixed_in: 'v0.9' }, /published release/],
     ['a fix in a draft', { category: 'fixed', duplicate_of: null, fixed_in: 'v0.8-draft' }, /published release/],
     ['fixed_on_main elsewhere', { category: 'fixed_on_main', duplicate_of: null, fixed_in: 'v0.7.1' }, /must be main/],
-    ['needs_logs as text', { needs_logs: 'yes' }, /needs_logs/],
     ['a long reply', { comment: 'x'.repeat(4001) }, /longer than 4000/],
     ['an empty reply', { comment: ' ' }, /comment must be non-empty/],
     ['closing without evidence', { evidence: [] }, /needs evidence/],
@@ -701,21 +702,12 @@ test('validateResult accepts every category that does not close without evidence
     }
 });
 
-test('a failed triage is marked, and asks a report without logs for them once', async t => {
-    const h = harness(t, { issueOverrides: { body: FORM('_No response_') } });
+test('a failed triage is marked triage:error and says nothing', async t => {
+    const h = harness(t);
     await h.prepare();
     await h.markError();
-    assert.deepEqual(h.labels(), ['bug', 'triage:error', 'needs-logs']);
-    assert.equal(h.state.posts.length, 1);
-    assert.match(h.state.posts[0].body, /Share logs/);
-    await h.markError();
-    assert.equal(h.state.posts.length, 1);
-
-    const withLogs = harness(t);
-    await withLogs.prepare();
-    await withLogs.markError();
-    assert.deepEqual(withLogs.labels(), ['bug', 'triage:error']);
-    assert.deepEqual(withLogs.state.posts, []);
+    assert.deepEqual(h.labels(), ['bug', 'triage:error']);
+    assert.deepEqual(h.state.posts, []);
 
     const changed = harness(t);
     await changed.prepare();
@@ -781,4 +773,135 @@ test('a label failure warns but keeps the published triage', async t => {
     await h.publish(answer({ confidence: 'low' }));
     assert.equal(h.state.outputs.published, 'true');
     assert.match(h.state.warnings[0], /label API down/);
+});
+
+const NO_LOGS_BODY = FORM('_No response_');
+
+test('a report without logs is picked for closing, not for the model', async t => {
+    const opened = harness(t, { issueOverrides: { body: NO_LOGS_BODY }, event: { action: 'opened' } });
+    const found = await opened.discover();
+    assert.deepEqual([found.issues, found.noLogs], [[], [1700]]);
+    assert.equal(opened.state.outputs.no_logs, '[1700]');
+    assert.equal(opened.state.outputs.issues, '[]');
+
+    // The sweep catches one whose event was missed; an old one nobody new wrote on stays.
+    const missed = harness(t, { issueOverrides: { body: NO_LOGS_BODY } });
+    missed.state.listing = [missed.live()];
+    assert.deepEqual((await missed.discover()).noLogs, [1700]);
+    const old = harness(t, { issueOverrides: { body: NO_LOGS_BODY, created_at: '2026-12-10T00:00:00Z' } });
+    old.state.listing = [old.live()];
+    assert.deepEqual((await old.discover()).noLogs, []);
+
+    // The project's issues and threads are not the rule's.
+    const answered = harness(t, {
+        issueOverrides: { body: NO_LOGS_BODY },
+        comments: [comment('tiann', 'Which phone?', { author_association: 'OWNER' })],
+        event: { action: 'opened' },
+    });
+    assert.deepEqual((await answered.discover()).noLogs, []);
+});
+
+test('a report without logs is closed with one reply that announces it only once it is closed', async t => {
+    const h = harness(t, { issueOverrides: { body: NO_LOGS_BODY } });
+    const { closed } = await h.logs({ NO_LOGS: '[1700]' });
+    assert.deepEqual(closed, [1700]);
+    assert.deepEqual(h.state.closes, [{ issue: 'I_1700', reason: 'NOT_PLANNED', duplicate: null }]);
+    assert.equal(h.state.posts.length, 1);
+    assert.doesNotMatch(h.state.posts[0].body, /Closing/);
+    assert.ok(h.state.posts[0].body.endsWith(`${marker(inputId(h.live(), []), 'pending')}\n*iDroid Bot*`));
+    const reply = h.triage();
+    assert.match(reply, /Share logs/);
+    assert.match(reply, /Closing until the logs are here: reply with them, and it is reopened/);
+    assert.ok(reply.endsWith(`${marker(inputId(h.live(), []), 'closed')}\n*iDroid Bot*`));
+    assert.deepEqual(h.labels(), ['bug', 'triage:needs-info', 'needs-logs']);
+    assert.equal(h.state.outputs.closed, '[1700]');
+
+    // Run again (a second event, a sweep): nothing more is said.
+    await h.logs({ NO_LOGS: '[1700]', SWEEP: 'true' });
+    assert.equal(h.state.posts.length, 1);
+    assert.equal(h.state.closes.length, 1);
+});
+
+test('the logs rule leaves alone what got its logs, and the project\'s threads', async t => {
+    const given = harness(t, { issueOverrides: { body: NO_LOGS_BODY } });
+    given.state.comments.get(1700).push(comment('reporter', `Logs: ${LOG_URL}`));
+    await given.logs({ NO_LOGS: '[1700]' });
+    assert.deepEqual([given.state.posts, given.state.closes], [[], []]);
+
+    const answered = harness(t, {
+        issueOverrides: { body: NO_LOGS_BODY },
+        comments: [comment('tiann', 'Which phone?', { author_association: 'MEMBER' })],
+    });
+    await answered.logs({ NO_LOGS: '[1700]' });
+    assert.deepEqual([answered.state.posts, answered.state.closes], [[], []]);
+
+    await assert.rejects(given.logs({ NO_LOGS: '["1700; rm"]' }), /Invalid NO_LOGS/);
+});
+
+test('a closing that fails leaves the reply pending, and the next run finishes it', async t => {
+    const h = harness(t, { issueOverrides: { body: NO_LOGS_BODY } });
+    h.state.closeError = Object.assign(new Error('GraphQL is down'), { status: 502 });
+    await assert.rejects(h.logs({ NO_LOGS: '[1700]' }), /#1700: GraphQL is down/);
+    assert.equal(h.live().state, 'open');
+    assert.doesNotMatch(h.triage(), /Closing/);
+
+    h.state.closeError = null;
+    await h.logs({ NO_LOGS: '[1700]' });
+    assert.equal(h.state.posts.length, 1);
+    assert.equal(h.state.closes.length, 1);
+    assert.match(h.triage(), /Closing until the logs are here/);
+});
+
+test('the sweep closes what is still labelled needs-logs without them, and unlabels what got them', async t => {
+    const h = harness(t, { issueOverrides: { body: NO_LOGS_BODY, labels: [{ name: 'bug' }, { name: 'needs-logs' }, { name: 'triage:needs-info' }] } });
+    h.state.issues.set(1701, issue(1701, { labels: [{ name: 'needs-logs' }, { name: 'triage:needs-info' }] }));
+    h.state.comments.set(1701, []);
+    h.state.issues.set(1702, issue(1702, { body: NO_LOGS_BODY, labels: [{ name: 'needs-logs' }] }));
+    h.state.comments.set(1702, [comment('tiann', 'Logs, please.', { author_association: 'OWNER' })]);
+    const { closed } = await h.logs({ SWEEP: 'true' });
+    assert.deepEqual(closed, [1700]);
+    assert.equal(h.live().state, 'closed');
+    // #1701 has its logs: the label goes, the triage label stays.
+    assert.deepEqual(h.state.issues.get(1701).labels.map(label => label.name), ['triage:needs-info']);
+    assert.equal(h.state.issues.get(1701).state, 'open');
+    // #1702's thread is the project's.
+    assert.equal(h.state.issues.get(1702).state, 'open');
+    assert.deepEqual(h.state.posts.map(post => post.issue_number), [1700]);
+
+    // Without SWEEP (an issue's own event), labelled issues are not looked at.
+    const event = harness(t, { issueOverrides: { body: NO_LOGS_BODY, labels: [{ name: 'needs-logs' }] } });
+    assert.deepEqual((await event.logs({ NO_LOGS: '[]' })).closed, []);
+});
+
+test('closed for want of logs: a reply without them changes nothing, one with them reopens it for triage', async t => {
+    const h = harness(t, { issueOverrides: { body: NO_LOGS_BODY } });
+    await h.logs({ NO_LOGS: '[1700]' });
+    const closedAt = '2026-12-14T02:10:00Z';
+    Object.assign(h.live(), { closed_at: closedAt, closed_by: { login: 'github-actions[bot]', type: 'Bot' } });
+
+    h.state.comments.get(1700).push(comment('reporter', 'Why was this closed?', { created_at: '2026-12-14T02:20:00Z' }));
+    h.state.listing = [h.live()];
+    const silent = await h.discover();
+    assert.deepEqual([silent.issues, silent.noLogs], [[], []]);
+    assert.equal(silent.skipped[0].reason, 'it still has no logs');
+
+    h.state.comments.get(1700).push(comment('reporter', `Here: ${LOG_URL}`, { created_at: '2026-12-14T02:30:00Z' }));
+    h.state.listing = [h.live()];
+    assert.deepEqual((await h.discover()).issues, [1700]);
+    const snapshot = await h.prepare();
+    assert.equal(snapshot.mode, 'after_close');
+    assert.equal(snapshot.has_logs, true);
+    await h.publish(answer({ category: 'bug', duplicate_of: null, references: [] }));
+    assert.equal(h.live().state, 'open');
+    assert.equal(h.state.outputs.outcome, 'reopened');
+    assert.deepEqual(h.labels(), ['bug', 'triage:bug']);
+});
+
+test('closed for want of logs: editing them into the report reopens it for triage too', async t => {
+    const h = harness(t, { issueOverrides: { body: NO_LOGS_BODY }, event: { action: 'edited' } });
+    await h.logs({ NO_LOGS: '[1700]' });
+    Object.assign(h.live(), { closed_at: '2026-12-14T02:10:00Z', closed_by: { login: 'github-actions[bot]', type: 'Bot' } });
+    assert.deepEqual((await h.discover()).issues, [], 'nothing changed yet');
+    h.live().body = FORM();
+    assert.deepEqual((await h.discover()).issues, [1700]);
 });

@@ -1496,6 +1496,16 @@ int workloop_collect(uint64_t id, uint64_t changes, int nchanges, uint64_t list,
   return n;
 }
 
+void workloop_rebind_thread(uint64_t id, uint32_t old_thread, uint32_t new_thread) {
+  if (!id || !old_thread || old_thread == new_thread) return;
+  KevHold h;
+  int kq = find_workloop(id, false);
+  if (kq < 0) return;
+  Kq& q = g_kqs[kq];
+  if (q.servicing && q.servicer == old_thread) q.servicer = new_thread;
+  if (q.owner == old_thread) q.owner = new_thread;
+}
+
 void socket_waiting(int fd) {
   mark_tracked_fd(fd);
   KevHold h;

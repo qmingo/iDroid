@@ -22,8 +22,8 @@ do not comment, label, close or edit anything yourself (your token can only read
 `TRIAGE_CONTEXT_PATH` points to a JSON snapshot the workflow prepared. Read it first:
 
 - `repository`, `mode` (`initial`; `follow_up` after the reporter wrote again;
-  `after_close` when the reporter replied to an issue the bot closed, or that was closed
-  after a week without logs), `issue` (number, title, body, author, state, labels),
+  `after_close` when the reporter wrote again on an issue the bot closed, often one closed
+  for having no logs that now has them), `issue` (number, title, body, author, state, labels),
   `fields` (the issue form: `version`, `device`, `stage`, `what`, `logs`), `has_logs`,
   `attachments` (uploaded files), `comments` (`by_reporter`, `association`: `OWNER`,
   `MEMBER` and `COLLABORATOR` are the project), `previous_triage`, and `releases`.
@@ -36,6 +36,10 @@ gh release view "$(jq -r '.releases[0].tag' "$TRIAGE_CONTEXT_PATH")" -R "$repo"
 ```
 
 Use the snapshot's text for the report itself; do not replace it with a live read.
+
+Every report you see has logs, or what passes for them (a link to an uploaded file, a ZIP or
+a gist): the workflow closes one without them before it reaches you. Whether they are the
+right logs is yours to judge.
 
 ## Where the answers are
 
@@ -155,8 +159,9 @@ Choose one. Closing categories close only when your confidence is `high`, so res
 - `bug`: a failure with enough to act on (logs, or a reproducible description where logs
   would not add anything) and no existing issue that covers it. Summarize what the logs
   show; the maintainers take it from there.
-- `needs_info`: a failure, but without what is needed to act on it: the logs, the
-  version, the device or what actually happens.
+- `needs_info`: a failure, but without what is needed to act on it: logs that do not
+  show it (taken before the problem, from another boot, empty, or a file that is not
+  iDroid's ZIP), the version, the device or what actually happens.
 
 When a report holds several problems, triage it by its main one and say in the comment
 where the others are followed (or that they need a report of their own). If one part is
@@ -177,9 +182,10 @@ as `vX.Y.Z`, and the log line or file that settled it.
 - Do not promise a fix or a date, and do not claim what you did not verify.
 - No @mentions, no greetings or sign-off, no emoji, no apologies, no raw HTML. Link only
   to this repository.
-- When `needs_logs` is true, ask for them: long-press iDroid's icon → **Settings** →
-  **Share logs**, right after the problem and before opening the app again, then drop
-  the ZIP file into a comment here. A report without logs is closed after a week.
+- When the logs given cannot show the problem, say why and ask for new ones: long-press
+  iDroid's icon → **Settings** → **Share logs**, right after the problem and before
+  opening the app again (each boot overwrites the log), then drop the ZIP file into a
+  comment here.
 - In `follow_up`, answer what is new; do not repeat the previous triage.
 
 ## Output contract
@@ -198,7 +204,6 @@ Return **only a JSON object**, without Markdown fences or surrounding prose. Use
   "duplicate_of": 1601,
   "fixed_in": null,
   "references": [1601],
-  "needs_logs": false,
   "evidence": [
     "device.txt: iDroid 0.7.1, POCO X6 Pro (MT6897), Mali-G615 MC6.",
     "gpu-host.log: vkQueueSubmit ERROR_DEVICE_LOST about 20 s after the Home Screen.",
@@ -216,9 +221,6 @@ Return **only a JSON object**, without Markdown fences or surrounding prose. Use
 - `fixed_in`: a tag from `releases` for `fixed`, `main` for `fixed_on_main`, otherwise
   `null`.
 - `references`: issue and pull request numbers your answer relies on (at most 20).
-- `needs_logs`: true when acting on the report needs logs it does not have. False for
-  `invalid`, `feature_request`, `question`, and for a problem the description settles
-  without them.
 - `evidence`: the facts the decision rests on, each with its source. A closing category
   at `high` confidence needs at least one.
 - `comment`: the reply, at most 4000 characters.

@@ -414,6 +414,18 @@ uint32_t host_info(int32_t flavor, int32_t* out, uint32_t cap) {
   }
 }
 
+uint64_t limit_bytes_remaining_for_rss(uint64_t rss) {
+  uint64_t total = memsize();
+  uint64_t limit = total / 2;
+  if (limit < (1536ull << 20)) limit = 1536ull << 20;
+  uint64_t remaining = limit > rss ? limit - rss : 0;
+  if (proc::memorystatus_level() < 25) {
+    uint64_t host_avail = 0;
+    if (proc::host_mem_available_bytes(&host_avail) && host_avail < remaining) remaining = host_avail;
+  }
+  return remaining;
+}
+
 uint32_t task_info(int task, int32_t flavor, int32_t* out, uint32_t cap) {
   memset(out, 0, cap * 4);
   switch (flavor) {
@@ -506,10 +518,7 @@ uint32_t task_info(int task, int32_t flavor, int32_t* out, uint32_t cap) {
       int32_t hpid = (pid > 0 && pid != proc::self_pid()) ? proc::host_pid_of(pid) : 0;
       uint64_t vsize = 0, rss = 0, rss_peak = 0;
       read_task_mem(hpid, &vsize, &rss, &rss_peak);
-      uint64_t total = memsize();
-      uint64_t limit = total / 2;
-      if (limit < (1536ull << 20)) limit = 1536ull << 20;
-      uint64_t remaining = limit > rss ? limit - rss : 0;
+      uint64_t remaining = limit_bytes_remaining_for_rss(rss);
       uint8_t raw[372] = {};
       auto put64 = [&](size_t off, uint64_t val) { memcpy(raw + off, &val, 8); };
       auto put32 = [&](size_t off, uint32_t val) { memcpy(raw + off, &val, 4); };
@@ -537,6 +546,12 @@ uint32_t task_info(int task, int32_t flavor, int32_t* out, uint32_t cap) {
 
 
 }  // namespace
+
+uint64_t self_limit_bytes_remaining() {
+  uint64_t vsize = 0, rss = 0, rss_peak = 0;
+  read_task_mem(0, &vsize, &rss, &rss_peak);
+  return limit_bytes_remaining_for_rss(rss);
+}
 
 bool parse(Request& rq) {
   if (rq.size < 24) return false;
@@ -1246,9 +1261,24 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
     case gen::MIG_thread_get_state_to_user: {
       // (flavor, old_stateCnt) -> old_stateCnt, old_state[old_stateCnt]
       uint32_t flavor = arg<uint32_t>(rq, 0), count = arg<uint32_t>(rq, 4);
-      uint32_t reply[1 + 70] = {};
-      if (count > 70) count = 70;
+      uint32_t reply[1 + 132] = {};  // flavor 17 (ARM_NEON_STATE64) answers 132 words
+      if (count > 132) count = 132;
       int kr = thread_get_state_port(rq.remote, flavor, reply + 1, &count);
+      reply[0] = count;
+      n = kr ? r.simple(kr) : r.simple(KERN_SUCCESS, reply, 4 * (1 + count));
+      return 0;
+    }
+    case gen::MIG_thread_info: {
+      // (flavor, thread_info_outCnt) -> thread_info_outCnt, thread_info_out[...]
+      if (kind != Kobj::kThread || rq.data_size < 8) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      int32_t flavor = arg<int32_t>(rq, 0);
+      uint32_t count = arg<uint32_t>(rq, 4);
+      if (count > 32) count = 32;  // THREAD_INFO_MAX
+      uint32_t reply[1 + 32] = {};
+      int kr = thread_info_port(rq.remote, flavor, reply + 1, &count);
       reply[0] = count;
       n = kr ? r.simple(kr) : r.simple(KERN_SUCCESS, reply, 4 * (1 + count));
       return 0;

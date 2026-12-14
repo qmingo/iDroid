@@ -567,11 +567,11 @@ func buildRegistry(dt *dtNode, camera bool) *regNode {
 	// Display: the framebuffer service sits on the DeviceTree's display pipe (disp0), where
 	// IOMobileFramebuffer.framework looks for device_type and the panel properties.
 	if disp0 := find(tree, "disp0"); disp0 != nil {
-		dispProps := vDict{{"IOClass", vStr("IOMobileFramebufferShim")}, {"IOProviderClass", vStr("AppleARMIODevice")},
-			{"IOUserClientClass", vStr("IOMobileFramebufferUserClient")}, {"IOMFBDisplayExternal", vBool(false)}}
 		disp0.children = append(disp0.children, &regNode{name: "disp0", class: "IOMobileFramebufferShim",
 			chain: append([]string{"IOMobileFramebufferShim", "IOMobileFramebuffer"}, base...), planes: 1, id: id.take(),
-			props: dispProps})
+			props: vDict{{"IOClass", vStr("IOMobileFramebufferShim")}, {"IOProviderClass", vStr("AppleARMIODevice")},
+				{"IOUserClientClass", vStr("IOMobileFramebufferUserClient")}, {"IOMFBDisplayExternal", vBool(false)},
+				{"IOMFBNumLayers", framebufferLayers()}}})
 	}
 	if node := find(tree, "backlight"); node != nil && lcd(dt) {
 		node.children = append(node.children, backlightService(node, id))
@@ -601,6 +601,15 @@ func buildRegistry(dt *dtNode, camera bool) *regNode {
 			{"OSKernelCPUType", vU32(0x0100000C)}, {"OSKernelCPUSubtype", vU32(cpuSubtype)},
 			{"IORegistryPlanes", vDict{{"IOService", vStr("IOService")}, {"IODeviceTree", vStr("IODeviceTree")}}}},
 		children: []*regNode{platform, tree}}
+}
+
+// framebufferLayers is what the framebuffer service says of its planes: one, which takes the
+// whole frame. The kernel shows one surface a swap (kernel/iokit.cpp, SwapEnd) and has no
+// second plane to put a layer on. Without it Core Animation gives a Metal layer that fills
+// much of the screen (MapKit's map) a plane of its own, layer 1 of the swap, under the rest
+// of the screen in layer 2, and the map, shown alone and stretched, covered the whole screen.
+func framebufferLayers() value {
+	return vDict{{"MaxNumLayers", vU32(1)}, {"FullFrameRequired", vBool(true)}}
 }
 
 // powerd matches this IOPMPowerSource. The kernel overlays one host reading per
@@ -816,7 +825,7 @@ func makeRegistry(devicetree, out string, camera bool) error {
 
 // Bump whenever what buildRegistry makes changes: a root made before is made again at its
 // next boot (refreshRegistry).
-const registryVersion = "6\n"
+const registryVersion = "7\n"
 
 // And of the foldable iPhone's tree (iPhone19,4), bumped independently of the standard iPhone.
 const duoRegistryVersion = "duo-3\n"
@@ -824,13 +833,13 @@ const duoRegistryVersion = "duo-3\n"
 // The same for what buildRegistry makes of a watch's tree alone, so that a change there makes
 // the watches' registries again and leaves the phones' (which keep no tree to make one from
 // where an older fwprep installed them).
-const watchRegistryVersion = "3.1\n"
+const watchRegistryVersion = "3.2\n"
 
 // The same for macOS roots.
-const macRegistryVersion = "mac-3\n"
+const macRegistryVersion = "mac-4\n"
 
 // And of an iPad's tree.
-const padRegistryVersion = "1\n"
+const padRegistryVersion = "2\n"
 
 // stampFor is the version a registry made from this tree is stamped with.
 func stampFor(dt *dtNode) string {
@@ -887,7 +896,7 @@ func refreshRegistry(root, tree string) (bool, error) {
 		return false, fmt.Errorf("registry.bin is missing or invalid (%w) and no device tree is available", regErr)
 	}
 	switch string(stamp) {
-	case "", "1\n", "2\n", "3\n", "4\n", "5\n":
+	case "", "1\n", "2\n", "3\n", "4\n", "5\n", "6\n":
 		return true, migrateRegistry(dir)
 	default:
 		return false, fmt.Errorf("cannot migrate registry version %q without its device tree", stamp)

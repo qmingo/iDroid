@@ -34,8 +34,8 @@
 // What it does not do yet, and answers kIOReturnUnsupported: pages blocks, the Shared pool and
 // Private blocks, scanouts, batches, deferred and shared pipeline answers,
 // shared textures, surface blocks that are copies (the three-input form), uncached blocks in
-// place, dormant blocks, a surface's seeds. The kext's own feature word says so, and the driver takes no other of the
-// device's features from bit 3.
+// place, dormant blocks, a surface's seeds. From bit 3 the driver takes shared events and,
+// for cached surfaces, the command stream's ordering features.
 //
 // The kext's rules it follows are those of reims-vgpu's guest/kext/src (RgfxAccelerator*.cpp),
 // and it builds that tree's plain headers.
@@ -429,7 +429,6 @@ struct SurfaceBlock {
   uint64_t serial = 0;
   uint64_t ram_offset = 0, length = 0;  // its pages in the surface RAM
   std::map<uint64_t, int> holds;        // client -> its asks not yet let go
-  bool poster = false;                  // a full-screen render target of the wallpaper extension
   bool making = true;                   // its SURFACE_PAGES is not answered yet
   bool releasing = false;               // its BLOCK_RELEASE is not answered yet
   uint64_t cpu_gen = 0;                 // its count of read-write CPU locks
@@ -451,9 +450,7 @@ struct EventPort {
 struct Client {
   uint64_t id = 0;
   uint64_t key = 0;
-  std::string name = "?";  // its process, for the log
-  bool draws_poster = false;
-  bool compositor = false;
+  std::string name;  // its process, for the log
   int connections = 0;
   int calls = 0;  // in flight
   std::atomic<bool> closed{false};  // its close has begun: no call starts
@@ -546,9 +543,14 @@ class Host {
                 read_reg(RGFX_REG_FEATURES_LO);
     features_ext_ = read_reg(RGFX_REG_FEATURES_EXT);
     write_reg(RGFX_REG_STATUS, RGFX_STATUS_RESET);
-    // The one feature from bit 3 this driver carries out (RgfxFeatures.hpp).
-    write_reg(RGFX_REG_DRIVER_FEATURES_LO,
-              static_cast<uint32_t>(features_ & RGFX_FEATURE_SHARED_EVENT_NAMES));
+    // Surfaces in place need both of the device: its use of their pages, and a cache of its own.
+    surfaces_in_place_ = ram_size_ != 0 && (features_ & RGFX_FEATURE_SURFACE_PAGES) &&
+                         (features_ & RGFX_FEATURE_SURFACE_CACHE);
+    // An import-time wait cannot order later writes to the same texture. The bundle names
+    // those dependencies in the command stream and the device carries them out.
+    uint32_t carried = RGFX_FEATURE_SHARED_EVENT_NAMES;
+    if (surfaces_in_place_) carried |= RGFX_FEATURE_SURFACE_ORDER | RGFX_FEATURE_COMMIT_ORDER;
+    write_reg(RGFX_REG_DRIVER_FEATURES_LO, static_cast<uint32_t>(features_) & carried);
     write_reg(RGFX_REG_DRIVER_FEATURES_HI, 0);
     produced_ = load64(ring0_submit() + kProducer);
     consumed_ = load64(ring0_complete() + kConsumer);
@@ -578,9 +580,6 @@ class Host {
         "version %u",
         RGFX_VERSION, (unsigned long long)(size_ >> 20), (unsigned long long)features_,
         features_ext_, (unsigned long long)taken_, info.version);
-    // Surfaces in place need both of the device: its use of their pages, and a cache of its own.
-    surfaces_in_place_ = ram_size_ != 0 && (features_ & RGFX_FEATURE_SURFACE_PAGES) &&
-                         (features_ & RGFX_FEATURE_SURFACE_CACHE);
     say("surfaces: %s (surface RAM %llu MiB, linear textures' rows aligned to %u bytes)",
         surfaces_in_place_ ? "in place, cached" : "copied", (unsigned long long)(ram_size_ >> 20),
         info.version == RGFX_DEVICE_INFO_VERSION ? info.min_linear_alignment_bgra8 : 0);
@@ -1228,26 +1227,23 @@ class Host {
 
   // ---- clients -----------------------------------------------------------------------------
 
-  static void identify_peer(int fd, Client& c) {
+  // Who is at the other end of `fd`, for the log: its pid and its program's name.
+  static std::string peer_name(int fd) {
     ucred cred = {};
     socklen_t len = sizeof cred;
-    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &len) != 0) return;
+    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &len) != 0) return "?";
     char path[64], name[64] = "?";
     snprintf(path, sizeof path, "/proc/%d/comm", cred.pid);
     if (FILE* f = fopen(path, "r")) {
       if (fgets(name, sizeof name, f)) name[strcspn(name, "\n")] = 0;
       fclose(f);
     }
-    c.name = std::to_string(cred.pid) + " " + name;
-    // Linux comm keeps only the first 15 bytes of MercuryPosterExtension.
-    c.draws_poster = !strcmp(name, "MercuryPosterEx");
-    // backboardd can import the poster before its first present or while the panel is blank.
-    c.compositor = !strcmp(name, "backboardd");
+    return std::to_string(cred.pid) + " " + name;
   }
 
   Client* new_client(int peer) {
     auto c = std::make_unique<Client>();
-    identify_peer(peer, *c);
+    c->name = peer_name(peer);
     uint64_t key = 0;
     int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
     if (fd >= 0) {
@@ -1478,6 +1474,10 @@ class Host {
       case kRgfxAccelMethodFeatures:
         if (n_in != 0 || n_out != 3) return kIOReturnBadArgument;
         out[0] = word;
+        // surface_block only accepts cached blocks. Tell the bundle to check their rows
+        // against the cache's copy alignment. A linear texture's stricter alignment sends
+        // Safari tiles to private copies that the compositor cannot share with WebKit.
+        if (surfaces_in_place_) out[0] |= RGFX_FEATURE_SURFACE_CACHE_EVERY;
         out[1] = kRgfxKextFeatureZeroedBlocks | kRgfxKextFeatureContextSpan | batch_features_ |
                  (taken_ & RGFX_FEATURE_SHARED_EVENT_NAMES ? uint64_t{kRgfxKextFeatureSharedEvents} : 0);
         out[2] = kRgfxSelectorMap;
@@ -1782,10 +1782,14 @@ class Host {
         }
         std::vector<uint8_t> reply;
         uint64_t seqno = 0;
-        std::vector<uint8_t> message(struct_in, struct_in + size);
-        if (type == RGFX_CMD_TEXTURE_FROM_IOSURFACE && size >= sizeof(RgfxTextureFromIOSurface))
-          prepare_surface_texture(c, message);
-        int32_t r = post(std::move(message), reply_type, &reply, &seqno, gone);
+        if (type == RGFX_CMD_TEXTURE_FROM_IOSURFACE && size >= sizeof(RgfxTextureFromIOSurface)) {
+          RgfxTextureFromIOSurface texture;
+          memcpy(&texture, struct_in, sizeof texture);
+          constexpr uint32_t kShaderRead = 1;
+          if (texture.desc.usage == kShaderRead)
+            wait_for_surface_writers(c.context, texture.iosurface_id);
+        }
+        int32_t r = post(std::vector<uint8_t>(struct_in, struct_in + size), reply_type, &reply, &seqno, gone);
         bool closed_since;
         {
           std::lock_guard<std::mutex> hold(lock_);
@@ -2598,35 +2602,6 @@ class Host {
       for (const Queue& q : c->queues)
         if (q.create.obj_id == queue) return q.completed < seqno;
     return false;
-  }
-
-  void prepare_surface_texture(const Client& c, std::vector<uint8_t>& message) {
-    RgfxTextureFromIOSurface texture;
-    memcpy(&texture, message.data(), sizeof texture);
-    auto& d = texture.desc;
-    constexpr uint32_t kShaderRead = 1, kRenderTarget = 4;
-    if (d.usage == kShaderRead) wait_for_surface_writers(c.context, texture.iosurface_id);
-
-    if (!display_out_ || d.width != display_out_->width() || d.height != display_out_->height()) return;
-    constexpr uint32_t kBgra8 = 80, kBgra8Srgb = 81;
-    constexpr uint32_t kRgba = 0x05040302, kRgbOne = 0x01040302;  // Metal swizzles, red byte first
-    if (d.swizzle != kRgba) return;
-    if (c.draws_poster && d.usage == kRenderTarget && d.pixel_format == kBgra8Srgb) {
-      std::lock_guard<std::mutex> hold(surface_lock_);
-      auto it = surfaces_.find(texture.iosurface_id);
-      if (it != surfaces_.end()) it->second.poster = true;
-      return;
-    }
-    if (!c.compositor || d.usage != kShaderRead || d.pixel_format != kBgra8) return;
-
-    // Core Animation draws the poster opaque and then source-over. Nonzero RGB
-    // at zero alpha gets added twice. Make only the compositor's view opaque.
-    std::lock_guard<std::mutex> hold(surface_lock_);
-    auto it = surfaces_.find(texture.iosurface_id);
-    if (it == surfaces_.end() || !it->second.poster) return;
-    d.swizzle = kRgbOne;
-    memcpy(message.data(), &texture, sizeof texture);
-    VERBOSE("opaque poster view of surface %u", texture.iosurface_id);
   }
 
   // A read-only IOSurface view can reach the compositor before another context's

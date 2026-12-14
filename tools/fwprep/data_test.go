@@ -430,3 +430,79 @@ func TestStageSystemAppsRecovery(t *testing.T) {
 		t.Fatalf("stale LaunchServices cache must be cleared after partial migration")
 	}
 }
+
+func TestClearSetAside(t *testing.T) {
+	root := t.TempDir()
+	outside := filepath.Join(t.TempDir(), "kept")
+	if err := os.WriteFile(outside, []byte("kept"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// No dirs_cleaner yet, as on a Data volume that has not booted.
+	clearSetAside(root)
+	v := filepath.Join(root, "private/var")
+	for _, d := range []string{"dirs_cleaner/4V", "dirs_cleaner/xp/powerlog", "mobile/dirs_cleaner/aB", "tmp/now"} {
+		if err := os.MkdirAll(filepath.Join(v, d), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(v, "dirs_cleaner/xp/powerlog/log"), []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(v, "dirs_cleaner/4V/link")); err != nil {
+		t.Fatal(err)
+	}
+	clearSetAside(root)
+	for _, d := range []string{"dirs_cleaner", "mobile/dirs_cleaner"} {
+		left, err := os.ReadDir(filepath.Join(v, d))
+		if err != nil || len(left) != 0 {
+			t.Errorf("%s: %d left, %v; want it there and empty", d, len(left), err)
+		}
+	}
+	for _, p := range []string{filepath.Join(v, "tmp/now"), outside} {
+		if _, err := os.Stat(p); err != nil {
+			t.Errorf("%s is gone: %v", p, err)
+		}
+	}
+}
+
+// A dirs_cleaner that is a link names a path of the guest's; nothing behind it is touched.
+func TestClearSetAsideLink(t *testing.T) {
+	root, other := t.TempDir(), t.TempDir()
+	if err := os.MkdirAll(filepath.Join(other, "dir"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "private/var"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(other, filepath.Join(root, "private/var/dirs_cleaner")); err != nil {
+		t.Fatal(err)
+	}
+	clearSetAside(root)
+	if _, err := os.Stat(filepath.Join(other, "dir")); err != nil {
+		t.Errorf("deleted through the link: %v", err)
+	}
+}
+
+// One that cannot be deleted keeps neither the others nor the boot.
+func TestClearSetAsideUndeletable(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root deletes it all the same")
+	}
+	root := t.TempDir()
+	dir := filepath.Join(root, "private/var/dirs_cleaner")
+	for _, d := range []string{"aa/kept", "bb/gone"} {
+		if err := os.MkdirAll(filepath.Join(dir, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Chmod(filepath.Join(dir, "aa"), 0o555); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(filepath.Join(dir, "aa"), 0o755)
+	if err := jobCmd([]string{"-root", root}); err != nil {
+		t.Fatalf("fwprep job fails with it: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "bb")); !os.IsNotExist(err) {
+		t.Errorf("the one after it is still there: %v", err)
+	}
+}
