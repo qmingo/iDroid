@@ -15,7 +15,7 @@ import (
 // Bump whenever launchdDisabledLabels, launchdDisabledAppExtensions, or
 // launchdCoreKeepLabels changes so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v16\n"
+const launchdPruneVersion = "p1-2-v17\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -462,7 +462,15 @@ func pruneLaunchdCache(root string) error {
 	}
 
 	watch := isWatch(root)
+	duo := isDuo(root)
 	pruneLaunchdDocFor(doc, watch)
+	if duo {
+		if appex, ok := doc["AppExtensions"].(map[string]any); ok {
+			for _, key := range duoDisabledAppExtensions {
+				delete(appex, key)
+			}
+		}
+	}
 	// iDroid's own jobs go into the same write: a cache made again from .orig never stands
 	// without them, whatever happens after this. (They are built for the phone's system.)
 	if lds, ok := doc["LaunchDaemons"].(map[string]any); ok && !watch {
@@ -521,6 +529,24 @@ func isWatch(root string) bool { return productName(root) == "Watch OS" }
 
 // isMac says whether the root's firmware is macOS (SystemVersion.plist's ProductName).
 func isMac(root string) bool { return productName(root) == "macOS" }
+
+// isDuo says whether the root is iPhone Duo (iPhone19,4 / arm64e_x1).
+func isDuo(root string) bool {
+	for _, rel := range []string{
+		"System/Cryptexes/OS/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e_x1",
+		"System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e_x1",
+	} {
+		if _, err := os.Stat(filepath.Join(root, rel)); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+// AppExtensions that crash-loop on iPhone Duo and starve the CPU.
+var duoDisabledAppExtensions = []string{
+	"/System/Library/ExtensionKit/Extensions/CollectionsPoster.appex",
+}
 
 // disabledLabels are the labels disabled on the root's kind of device.
 func disabledLabels(watch bool) []string {

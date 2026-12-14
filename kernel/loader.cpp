@@ -755,7 +755,8 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
         if (be32(arch.data()) != 0x0100000C) continue;
         uint64_t off = wide ? be64(arch.data() + 8) : be32(arch.data() + 8);
         uint64_t size = wide ? be64(arch.data() + 16) : be32(arch.data() + 12);
-        bool arm64e = (be32(arch.data() + 4) & 0x00ffffff) == 2;
+        uint32_t sub = be32(arch.data() + 4) & 0x00ffffff;
+        bool arm64e = (sub == static_cast<uint32_t>(identity::cpu_subtype()) || sub == 2);
         if ((!found || arm64e) && off <= file_size && size <= file_size - off) {
           base = off;
           limit = size;

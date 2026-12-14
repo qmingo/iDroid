@@ -29,10 +29,13 @@ unsigned display_scale();
 const Identity& get();
 // Whether the root is a phone's (the firmware iDroid was made for), a watch's, or a Mac's.
 bool phone();
+bool duo();
 bool watch();
 bool mac();
 // Whether the root's system is iOS, a phone's or an iPad's (iPadOS): what the two have in
 // common and a watch's has not (launchd's personas).
 bool ios();
+// CPU_SUBTYPE_ARM64E (2) on standard arm64e devices; 12 (arm64e_x1) on iPhone19,4 (Duo).
+int32_t cpu_subtype();
 
 }  // namespace idroid::identity

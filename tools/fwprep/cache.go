@@ -1014,8 +1014,18 @@ func refreshWatchCachePatches(root string) error {
 const duoCachePatchVersion = "duo-1\n" // duo-1: SBWindowSceneAuxiliaryContentWindow touch passthrough
 
 func refreshDuoCachePatches(root string) error {
-	dir := filepath.Join(root, "System/Library/Caches/com.apple.dyld")
-	if _, err := os.Stat(filepath.Join(dir, "dyld_shared_cache_arm64e_x1")); err != nil {
+	var dir string
+	for _, rel := range []string{
+		"System/Cryptexes/OS/System/Library/Caches/com.apple.dyld",
+		"System/Library/Caches/com.apple.dyld",
+	} {
+		cand := filepath.Join(root, rel)
+		if _, err := os.Stat(filepath.Join(cand, "dyld_shared_cache_arm64e_x1")); err == nil {
+			dir = cand
+			break
+		}
+	}
+	if dir == "" {
 		return nil // not a Duo cache (or cache not prepared yet)
 	}
 	stamp := filepath.Join(root, "System/Library/Caches/idroid/cache-patches.version")

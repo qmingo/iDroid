@@ -103,9 +103,11 @@ bool configure_display(const char* spec) {
 }
 
 bool phone() { return strncmp(get().machine, "iPhone", 6) == 0; }
+bool duo() { return strcmp(get().machine, "iPhone19,4") == 0; }
 bool watch() { return strncmp(get().machine, "Watch", 5) == 0; }
 bool mac() { return strncmp(get().machine, "Mac", 3) == 0; }
 
 bool ios() { return phone() || strncmp(get().machine, "iPad", 4) == 0; }
+int32_t cpu_subtype() { return duo() ? 12 : 2; }
 
 }  // namespace idroid::identity

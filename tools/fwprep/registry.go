@@ -592,9 +592,13 @@ func buildRegistry(dt *dtNode, camera bool) *regNode {
 			{"model", vData(model)}, {"compatible", vData(compatible)},
 			{"IOPolledInterface", vStr("")}},
 		children: services}
+	cpuSubtype := uint32(2)
+	if modelStr == "iPhone19,4" {
+		cpuSubtype = 12
+	}
 	return &regNode{name: "Root", class: "IORegistryEntry", chain: []string{"IORegistryEntry", "OSObject"}, planes: 3,
 		id: 0x100000100 - 1, props: vDict{{"IOKitBuildVersion", vStr("Darwin Kernel Version 27.2.0")},
-			{"OSKernelCPUType", vU32(0x0100000C)}, {"OSKernelCPUSubtype", vU32(2)},
+			{"OSKernelCPUType", vU32(0x0100000C)}, {"OSKernelCPUSubtype", vU32(cpuSubtype)},
 			{"IORegistryPlanes", vDict{{"IOService", vStr("IOService")}, {"IODeviceTree", vStr("IODeviceTree")}}}},
 		children: []*regNode{platform, tree}}
 }
@@ -815,7 +819,7 @@ func makeRegistry(devicetree, out string, camera bool) error {
 const registryVersion = "6\n"
 
 // And of the foldable iPhone's tree (iPhone19,4), bumped independently of the standard iPhone.
-const duoRegistryVersion = "duo-2\n"
+const duoRegistryVersion = "duo-3\n"
 
 // The same for what buildRegistry makes of a watch's tree alone, so that a change there makes
 // the watches' registries again and leaves the phones' (which keep no tree to make one from
