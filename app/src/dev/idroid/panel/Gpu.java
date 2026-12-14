@@ -56,6 +56,29 @@ final class Gpu {
     /** Beside the root: the driver the last host that took a device had, "turnip" or "system". */
     private static final String DRIVER = "gpu-driver";
 
+    enum DriverChoice {
+        AUTO(R.string.settings_gpu_driver_auto),
+        SYSTEM(R.string.settings_gpu_driver_system),
+        TURNIP(R.string.settings_gpu_driver_turnip);
+
+        private static final String PREF = "gpu_driver";
+        final int label;
+
+        DriverChoice(int label) {
+            this.label = label;
+        }
+
+        static DriverChoice current(Context c) {
+            String saved = c.getSharedPreferences("panel", Context.MODE_PRIVATE).getString(PREF, AUTO.name());
+            try { return valueOf(saved); }
+            catch (IllegalArgumentException e) { return AUTO; }
+        }
+
+        void save(Context c) {
+            c.getSharedPreferences("panel", Context.MODE_PRIVATE).edit().putString(PREF, name()).apply();
+        }
+    }
+
     enum TurnipMode {
         SAFE(R.string.settings_turnip_safe, "TU_DEBUG=noubwc"),
         UBWC_HINT(R.string.settings_turnip_ubwc_hint, "TU_DEBUG=", "FD_DEV_FEATURES=enable_tp_ubwc_flag_hint=1"),
@@ -219,11 +242,15 @@ final class Gpu {
      */
     private static List<Boolean> drivers(Context c, File home) {
         boolean carried = carriesTurnip(c);
-        boolean preferTurnip = carried && home != null && preferTurnip(home, stamp(c), Device.current(c));
-        List<Boolean> order = new ArrayList<>();
-        order.add(preferTurnip);
-        if (carried) order.add(!preferTurnip);
-        return order;
+        boolean prefer = carried && home != null && preferTurnip(home, stamp(c), Device.current(c));
+        return driverOrder(carried, DriverChoice.current(c), prefer);
+    }
+
+    static List<Boolean> driverOrder(boolean carried, DriverChoice choice, boolean preferTurnip) {
+        if (!carried) return Collections.singletonList(false);
+        boolean firstTurnip = choice == DriverChoice.TURNIP
+                || (choice == DriverChoice.AUTO && preferTurnip);
+        return java.util.Arrays.asList(firstTurnip, !firstTurnip);
     }
 
     static boolean preferTurnip(File home, String stamp, Device device) {

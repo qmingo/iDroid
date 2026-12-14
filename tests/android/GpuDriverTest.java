@@ -19,6 +19,16 @@ public class GpuDriverTest {
             if (Gpu.preferTurnip(home, "current", Device.PHONE)) throw new AssertionError("phone");
             Files.write(driver.toPath(), Arrays.asList("turnip", "current"));
             if (!Gpu.preferTurnip(home, "current", Device.PHONE)) throw new AssertionError("remembered");
+            if (!Gpu.driverOrder(false, Gpu.DriverChoice.TURNIP, true).equals(Arrays.asList(false)))
+                throw new AssertionError("no turnip carried");
+            if (!Gpu.driverOrder(true, Gpu.DriverChoice.AUTO, false).equals(Arrays.asList(false, true)))
+                throw new AssertionError("auto system first");
+            if (!Gpu.driverOrder(true, Gpu.DriverChoice.AUTO, true).equals(Arrays.asList(true, false)))
+                throw new AssertionError("auto turnip first");
+            if (!Gpu.driverOrder(true, Gpu.DriverChoice.SYSTEM, true).equals(Arrays.asList(false, true)))
+                throw new AssertionError("forced system first");
+            if (!Gpu.driverOrder(true, Gpu.DriverChoice.TURNIP, false).equals(Arrays.asList(true, false)))
+                throw new AssertionError("forced turnip first");
         } finally {
             Files.deleteIfExists(log.toPath());
             Files.deleteIfExists(driver.toPath());

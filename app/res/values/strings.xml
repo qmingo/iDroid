@@ -190,6 +190,10 @@
     <string name="settings_refresh_60_detail">60 Hz: steadier motion and less battery use</string>
     <string name="settings_refresh_30">30 Hz (low-end devices)</string>
     <string name="settings_refresh_30_detail">30 Hz: the least work for a slow processor</string>
+    <string name="settings_gpu_driver">GPU Driver</string>
+    <string name="settings_gpu_driver_auto">Auto</string>
+    <string name="settings_gpu_driver_system">System Driver</string>
+    <string name="settings_gpu_driver_turnip">Turnip (Mesa)</string>
     <string name="settings_turnip_mode">Turnip GPU Mode</string>
     <string name="settings_turnip_detail">%1$s</string>
     <string name="settings_turnip_safe">Safe (No UBWC)</string>

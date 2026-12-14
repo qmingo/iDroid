@@ -180,6 +180,10 @@
     <string name="settings_refresh_60_detail">60 Hz：画面更平稳，也更省电</string>
     <string name="settings_refresh_30">30 Hz（低配设备）</string>
     <string name="settings_refresh_30_detail">30 Hz：对较慢的处理器负担最小</string>
+    <string name="settings_gpu_driver">GPU 驱动</string>
+    <string name="settings_gpu_driver_auto">自动</string>
+    <string name="settings_gpu_driver_system">系统驱动</string>
+    <string name="settings_gpu_driver_turnip">Turnip (Mesa)</string>
     <string name="settings_turnip_mode">Turnip GPU 模式</string>
     <string name="settings_turnip_detail">%1$s · 下次启动时生效</string>
     <string name="settings_turnip_safe">安全模式（禁用 UBWC）</string>
