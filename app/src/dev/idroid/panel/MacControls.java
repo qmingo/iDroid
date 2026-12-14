@@ -6,6 +6,7 @@ import android.content.Context;
 import android.graphics.Color;
 import android.graphics.drawable.GradientDrawable;
 import android.text.InputType;
+import android.text.TextUtils;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.KeyEvent;
@@ -47,18 +48,25 @@ final class MacControls extends FrameLayout {
     private static final int HID_LSHIFT = 0xE1;
     private static final int HID_LALT = 0xE2;
     private static final int HID_LGUI = 0xE3;
+    private static final int HID_RALT = 0xE6;
+    private static final int HID_RGUI = 0xE7;
+    private static final String PREFS = "mac-controls", PREF_SWAP_ALT_CMD = "swap-alt-cmd";
 
     private final Supplier<PanelLink> linkSupplier;
     private final InputSink inputSink;
     private final View keyBar;
     private final TextView toggleBtn;
-    private TextView ctrlBtn, altBtn, cmdBtn;
-    private boolean ctrlLatched, altLatched, cmdLatched;
+    private final TextView externalBtn;
+    private TextView ctrlBtn, altBtn, cmdBtn, swapAltCmdBtn;
+    private boolean ctrlLatched, altLatched, cmdLatched, swapAltCmd;
     private boolean keyboardOpen;
+    private Runnable onExternalToggle;
 
     MacControls(Context context, Supplier<PanelLink> linkSupplier) {
         super(context);
         this.linkSupplier = linkSupplier;
+        this.swapAltCmd = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .getBoolean(PREF_SWAP_ALT_CMD, false);
 
         inputSink = new InputSink(context);
         addView(inputSink, new LayoutParams(1, 1, Gravity.TOP | Gravity.START));
@@ -89,6 +97,9 @@ final class MacControls extends FrameLayout {
             tapHid(HID_SPACE, false);
             sendHid(HID_LGUI, false);
         }));
+        swapAltCmdBtn = keyChip("⌥↔⌘", v -> toggleSwapAltCmd());
+        styleChip(swapAltCmdBtn, swapAltCmd);
+        bar.addView(swapAltCmdBtn);
         bar.addView(keyChip("✕", v -> setKeyboardOpen(false)));
         barScroll.addView(bar);
 
@@ -111,6 +122,43 @@ final class MacControls extends FrameLayout {
         btnLp.rightMargin = dp(14);
         btnLp.bottomMargin = dp(14);
         addView(toggleBtn, btnLp);
+
+        externalBtn = new TextView(context);
+        externalBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        externalBtn.setSingleLine(true);
+        externalBtn.setEllipsize(TextUtils.TruncateAt.END);
+        externalBtn.setMaxWidth(dp(240));
+        externalBtn.setPadding(dp(12), dp(8), dp(12), dp(8));
+        externalBtn.setVisibility(GONE);
+        externalBtn.setOnClickListener(v -> {
+            if (onExternalToggle != null) onExternalToggle.run();
+        });
+        LayoutParams extLp = new LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM | Gravity.START);
+        extLp.leftMargin = dp(14);
+        extLp.bottomMargin = dp(14);
+        addView(externalBtn, extLp);
+    }
+
+    void setOnExternalToggle(Runnable r) {
+        onExternalToggle = r;
+    }
+
+    void setExternalDisplay(boolean available, boolean active, String label) {
+        if (!available) {
+            externalBtn.setVisibility(GONE);
+            return;
+        }
+        externalBtn.setVisibility(VISIBLE);
+        if (active) {
+            externalBtn.setText(label != null && !label.isEmpty() ? label : "External");
+            externalBtn.setTextColor(0xFFF5F5F7);
+            externalBtn.setBackground(pill(0x991C1C1E, dp(18)));
+        } else {
+            externalBtn.setText("Use external");
+            externalBtn.setTextColor(0xFFAEAEB2);
+            externalBtn.setBackground(pill(0x992C2C2E, dp(18)));
+        }
     }
 
     boolean isKeyboardOpen() {
@@ -152,6 +200,7 @@ final class MacControls extends FrameLayout {
         boolean down = action == KeyEvent.ACTION_DOWN;
         int usage = androidKeyToHid(code);
         if (usage != 0) {
+            if (swapAltCmd) usage = swapAltCmdUsage(usage);
             if (down && e.getRepeatCount() > 0 && isModifier(usage)) return true;
             sendHid(usage, down);
             if (!down && !isModifier(usage)) releaseLatchedModifiers();
@@ -180,6 +229,28 @@ final class MacControls extends FrameLayout {
             cmdLatched = !cmdLatched;
             sendHid(HID_LGUI, cmdLatched);
             styleChip(cmdBtn, cmdLatched);
+        }
+    }
+
+    private void toggleSwapAltCmd() {
+        releaseLatchedModifiers();
+        sendHid(HID_LALT, false);
+        sendHid(HID_LGUI, false);
+        sendHid(HID_RALT, false);
+        sendHid(HID_RGUI, false);
+        swapAltCmd = !swapAltCmd;
+        getContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .edit().putBoolean(PREF_SWAP_ALT_CMD, swapAltCmd).apply();
+        styleChip(swapAltCmdBtn, swapAltCmd);
+    }
+
+    private static int swapAltCmdUsage(int usage) {
+        switch (usage) {
+            case HID_LALT: return HID_LGUI;
+            case HID_LGUI: return HID_LALT;
+            case HID_RALT: return HID_RGUI;
+            case HID_RGUI: return HID_RALT;
+            default: return usage;
         }
     }
 
@@ -294,8 +365,16 @@ final class MacControls extends FrameLayout {
             case KeyEvent.KEYCODE_META_LEFT: return HID_LGUI;
             case KeyEvent.KEYCODE_CTRL_RIGHT: return 0xE4;
             case KeyEvent.KEYCODE_SHIFT_RIGHT: return 0xE5;
-            case KeyEvent.KEYCODE_ALT_RIGHT: return 0xE6;
-            case KeyEvent.KEYCODE_META_RIGHT: return 0xE7;
+            case KeyEvent.KEYCODE_ALT_RIGHT: return HID_RALT;
+            case KeyEvent.KEYCODE_META_RIGHT: return HID_RGUI;
+            case KeyEvent.KEYCODE_RO: return 0x87;
+            case KeyEvent.KEYCODE_KATAKANA_HIRAGANA: return 0x88;
+            case KeyEvent.KEYCODE_YEN: return 0x89;
+            case KeyEvent.KEYCODE_HENKAN:
+            case KeyEvent.KEYCODE_KANA: return 0x90;
+            case KeyEvent.KEYCODE_MUHENKAN:
+            case KeyEvent.KEYCODE_EISU: return 0x91;
+            case KeyEvent.KEYCODE_ZENKAKU_HANKAKU: return 0x35;
             default: return 0;
         }
     }

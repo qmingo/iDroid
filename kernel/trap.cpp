@@ -55,6 +55,9 @@ void dispatch(ucontext_t* uc) {
   // Probes go in once the program is past its start (dyld maps over the cache's pages).
   probe_tick();
   Ctx c{uc, current_thread()};
+  // Looking at the clock costs a third of the shortest traps: each thread does it at its first
+  // one and then at every 16th.
+  if (c.th && (c.th->traps++ & 15) == 0) commpage::quiescent_tick();
   uint64_t* x = c.x();
   uint64_t num = x[16];
   // The ARM time traps use a 32-bit call number in w16. The guest never sleeps.

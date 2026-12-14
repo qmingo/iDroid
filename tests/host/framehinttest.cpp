@@ -21,7 +21,9 @@ namespace {
 // What the test's hint service is: its cap, the sessions it takes, and this process's threads.
 struct Fake {
   std::vector<int32_t> threads;
-  std::vector<int32_t> workers;  // the library's threads among them
+  std::vector<int32_t> workers;  // the library's background threads among them
+  std::vector<int32_t> window;   // the library's window thread among them
+  std::vector<int32_t> frame;    // the other frame-critical pipeline threads among them
   int32_t self = 0;
   int64_t now = 0;
   int cap = 0;                                        // 0: no advertised limit
@@ -39,10 +41,14 @@ Fake* g;
 std::vector<int32_t> seam_threads() { ++g->scans; return g->threads; }
 int64_t seam_now() { return g->now; }
 int32_t seam_self() { return g->self; }
-bool seam_library_thread(int32_t tid) {
+FrameHint::ThreadKind seam_thread_kind(int32_t tid) {
+  for (int32_t window : g->window)
+    if (window == tid) return FrameHint::ThreadKind::kWindow;
+  for (int32_t frame : g->frame)
+    if (frame == tid) return FrameHint::ThreadKind::kFrame;
   for (int32_t worker : g->workers)
-    if (worker == tid) return true;
-  return false;
+    if (worker == tid) return FrameHint::ThreadKind::kLibrary;
+  return FrameHint::ThreadKind::kHost;
 }
 void* seam_create(void*, const int32_t* tids, size_t size, int64_t) {
   ++g->creates;
@@ -74,7 +80,7 @@ FrameHint::Seams test_seams() {
   seams.threads = seam_threads;
   seams.now = seam_now;
   seams.self = seam_self;
-  seams.library_thread = seam_library_thread;
+  seams.thread_kind = seam_thread_kind;
   seams.create = seam_create;
   seams.update_target = seam_update_target;
   seams.report = seam_report;
@@ -249,6 +255,24 @@ void test_recreate_without_set_threads() {
         "without setThreads, recreate with the new full set");
 }
 
+void test_frame_threads_prioritized() {
+  Fake fake;
+  g = &fake;
+  fake.self = 950;
+  fake.cap = 5;
+  fake.refuse_above = 5;
+  fake.workers = {901, 902, 903, 904};  // the library's background (compile) threads
+  fake.window = {915};                  // reims-vgpu.wind, last in TID order
+  fake.frame = {911, 912, 913, 914};    // m2v-submit, m2v-complete, gpu-service, display-link
+  fake.threads = {950, 901, 911, 101, 902, 912, 102, 903, 913, 103, 904, 914, 104, 105, 915, 106};
+  FrameHint hint(seam_say, test_seams(), &fake);
+  second(hint);
+  check(fake.asked == std::vector<size_t>({16, 5}), "a capped hint session falls back to five threads");
+  check(fake.made.size() == 2 &&
+            fake.made[1] == std::vector<int32_t>({950, 915, 911, 912, 913}),
+        "the window thread is taken ahead of the other frame threads, host threads and workers");
+}
+
 }  // namespace
 
 int main() {
@@ -260,6 +284,7 @@ int main() {
   test_all_refused_is_not_retried();
   test_growth_after_a_session();
   test_recreate_without_set_threads();
+  test_frame_threads_prioritized();
   if (failures) {
     fprintf(stderr, "%d failed\n", failures);
     return 1;

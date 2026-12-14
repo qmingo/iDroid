@@ -26,18 +26,18 @@ struct ThreadHost {
   ucontext_t* in_call;  // +56: the guest's registers while the thread is in a system call, else null
   uint64_t tmp_x15;     // +64: fast-svc scratch for guest x15 (entry.S / trampoline)
   uint64_t tmp_x16;     // +72: fast-svc scratch for guest x16 (entry.S / trampoline)
-  alignas(16) uint64_t fast_q[64];  // +80: saved guest q0..q31 (512 bytes)
-  alignas(16) ucontext_t fast_uc;   // +592: guest register frame for userspace fast svc
-  // Mach thread_suspend from another thread of the process (thread_suspend_port): the
-  // suspends outstanding, and whether the thread stands still for them, with the guest
-  // registers it stands with. Futex words.
-  int32_t suspend_count;
+  uint32_t pending_sigs;   // +80: per-thread pending Darwin signals (checked in entry.S)
+  uint32_t guest_sigmask;  // +84: per-thread blocked Darwin signals (checked in entry.S)
+  int32_t suspend_count;   // +88: Mach thread_suspend outstanding count (checked in entry.S)
+  uint32_t traps;          // +92: how many it has made (trap.cpp: when to look at the quiescent counter)
+  alignas(16) uint64_t fast_q[64];  // +96: saved guest q0..q31 (512 bytes)
+  alignas(16) ucontext_t fast_uc;   // +608: guest register frame for userspace fast svc
+  // Mach thread_suspend completion state from another thread of the process: whether the
+  // thread stands still for suspends, with the guest registers it stands with. Futex words.
   int32_t stopped;
   ucontext_t* stopped_uc;
   int32_t call_state;  // 1 in a system call, 2 once a suspender took the call's registers
   // Per-thread guest POSIX signal state (Darwin 32-bit signal masks, bit dsig-1).
-  uint32_t guest_sigmask;
-  uint32_t pending_sigs;
   uint32_t sigsuspend_restore_mask;
   uint32_t sigsuspend_temp_mask;
   uint8_t has_sigsuspend_restore;
@@ -57,8 +57,11 @@ static_assert(__builtin_offsetof(ThreadHost, host_x18) == 8);
 static_assert(__builtin_offsetof(ThreadHost, host_tpidr) == 48);
 static_assert(__builtin_offsetof(ThreadHost, tmp_x15) == 64);
 static_assert(__builtin_offsetof(ThreadHost, tmp_x16) == 72);
-static_assert(__builtin_offsetof(ThreadHost, fast_q) == 80);
-static_assert(__builtin_offsetof(ThreadHost, fast_uc) == 592);
+static_assert(__builtin_offsetof(ThreadHost, pending_sigs) == 80);
+static_assert(__builtin_offsetof(ThreadHost, guest_sigmask) == 84);
+static_assert(__builtin_offsetof(ThreadHost, suspend_count) == 88);
+static_assert(__builtin_offsetof(ThreadHost, fast_q) == 96);
+static_assert(__builtin_offsetof(ThreadHost, fast_uc) == 608);
 static_assert(__builtin_offsetof(ucontext_t, uc_mcontext) == 176);
 static_assert(__builtin_offsetof(mcontext_t, regs) == 8);
 static_assert(__builtin_offsetof(mcontext_t, sp) == 256);
@@ -126,6 +129,7 @@ void probe_add(uint64_t addr, int hits, int reg = -1, int64_t off = 0, int64_t o
 void probes_arm();
 void poke_add(uint64_t addr, uint32_t insn);
 void probes_enable(bool on);
+bool probes_configured();
 extern uint32_t g_probe_after;
 void probe_tick();  // every trap: arms the probes at the program's 2000th
 void install_seccomp();
@@ -136,9 +140,11 @@ void install_seccomp();
 extern "C" void idroid_enter_guest_regs(const uint64_t* regs) __attribute__((noreturn));
 // Userspace fast-svc entry jumped to from rewritten svc #0x80 trampolines (entry.S).
 extern "C" void idroid_fast_svc_entry();
+// Store one word at a checked guest address, returning -1 on SIGSEGV/SIGBUS.
+extern "C" int idroid_guest_store32(void* addr, uint32_t value);
 // Fault-contained 32-bit atomic compare-exchange on aligned guest memory (entry.S).
 // Returns 1 on swap, 0 on mismatch (*expected updated), -1 on SIGSEGV/SIGBUS.
 extern "C" int idroid_guest_cas32(uint32_t* addr, uint32_t* expected, uint32_t desired);
-extern "C" char idroid_guest_cas32_fault_lo[];
-extern "C" char idroid_guest_cas32_fault_hi[];
-extern "C" char idroid_guest_cas32_recover[];
+extern "C" char idroid_guest_word_fault_lo[];
+extern "C" char idroid_guest_word_fault_hi[];
+extern "C" char idroid_guest_word_recover[];

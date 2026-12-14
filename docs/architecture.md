@@ -14,11 +14,20 @@ app and links are structured, and where everything lives in the repository.
 - **Each iOS process is a Linux process**, created by `fork`. The kernel state shared across
   processes (ports, messages, the process table, IOSurfaces, memory entries) lives in a
   single shared memory arena.
+- **Mach fileports** keep the original open file description, including its access
+  mode and offset. Regular files stay queued as `SCM_RIGHTS` until the last send
+  right goes away. Each `fileport_makefd` peeks a new descriptor. Discarding the
+  message leaves the guest's POSIX record locks intact. The first eight queues
+  are inherited across forks. Additional queues and other descriptors such as
+  sockets use `pidfd_getfd` where available, or a Unix socket relay on older hosts.
+  When another task drops the last right, the owner's IPC watcher releases its
+  private descriptor even if the owner never uses a kqueue.
 - **One-time shared cache preparation (`fwprep cache`).** Ahead of boots, the dyld shared
   cache is rebased at slide 0 with thread-pointer reads rewritten. `arm64e` code runs with
-  pointer-authentication keys switched off (requires Linux 5.13+ on CPUs with PAuth; Linux
-  5.10 suffices on CPUs without PAuth), so signed pointers behave as plain pointers. Where a
-  processor lacks Armv8.3 features (RCpc, JSCVT, PAuth), authenticated branches and loads
+  pointer-authentication keys switched off, so signed pointers behave as plain pointers.
+  CPUs with PAuth need Linux 5.13+ or a kernel with PAC key control backported, such as
+  Android 5.10 GKI. The minimum without PAuth is Linux 4.19. Where a processor lacks
+  Armv8.3 features (RCpc, JSCVT, PAuth), authenticated branches and loads
   are rewritten to plain forms (and `LDAPR` to `LDAR` when RCpc is absent); remaining
   unsupported instructions trap and are handled in software by `ikernel` (`isa_compat.cpp`,
   experimental).
@@ -58,7 +67,7 @@ preparation step, compiled both as `libfwprep.so` for the Android app and as a h
    preparation would delete. The standalone `fwprep extract` keeps them.
 3. **Shared cache (`fwprep cache`).** During installation, each worker rebases a subcache
    at slide 0 and rewrites thread-pointer accesses and ISA compatibility instructions
-   (`-ldar`, `-nopauth`) as soon as it finishes writing that file. This avoids reading
+   (`-ldar`, `-nopauth`, `-nolse2`) as soon as it finishes writing that file. This avoids reading
    several GB back from storage. The cache step then uses the main file's UUID to select
    and apply the patches defined in `tools/fwprep/cache.go`. The standalone `fwprep cache`
    still does all of this on an extracted directory.
@@ -265,6 +274,15 @@ the app's network access:
   return `ENETUNREACH` because QUIC path migration requires NECP flow registrations not yet
   implemented in `ikernel`.
 
+In launcher Settings for an iPhone or iPad, **Network diagnostics** first shows
+Android's validation and VPN state. Only **Run check** asks the running guest's
+`idroid-installd` to check IPv4 on `en0`, resolve `example.com.` and, on success,
+send a single HTTPS HEAD to `https://example.com/`. The session uses no cookies,
+credentials or cache and declines redirects. The site can see the public source IP.
+The guest writes one status byte per stage to a fresh private file beside the
+root through `/dev/idroid-network-report`. The report contains no addresses.
+An absent helper or a missing report leaves the guest status unknown.
+
 To check DNS on a booted test system, build `tests/guest/dnslookup.c` with
 `scripts/build-guest.sh`. Stage `build/guest/dnslookup` under `/usr/local/bin` and use
 a one-boot launchd job like the one in `scripts/test-audio.sh`, with arguments
@@ -296,6 +314,7 @@ and malformed names. A standalone guest does not run the system daemons.
 | `kernel/loader.cpp`, `commpage.cpp` | shared cache, `dyld`, executable, initial stack, commpages |
 | `kernel/trap.cpp`, `bsd*.cpp`, `mach.cpp` | trap dispatch; BSD calls, `sysctl`, `proc_info`; Mach traps |
 | `kernel/ipc.cpp`, `mig.cpp` | ports, rights, messages, port sets, timers; MIG routines of kernel objects |
+| `kernel/fileport.cpp`, `pidfd.h` | file descriptor transfer through Mach ports and Android pidfd availability |
 | `kernel/threads.cpp`, `kevent.cpp` | pthreads, the workqueue, semaphores; `kqueue`, `kevent`, workloops |
 | `kernel/proc.cpp`, `shm.cpp`, `vm.cpp`, `memobj.cpp` | processes; the shared arena and its locks; the guest address space; memory entries |
 | `kernel/iokit.cpp`, `iosurface.cpp`, `hostlink.cpp` | IOKit registry and user clients (framebuffer, HID, keybag); IOSurface; the panel link and the audio link |

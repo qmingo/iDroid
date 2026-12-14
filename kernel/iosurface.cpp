@@ -127,7 +127,7 @@ constexpr uint64_t kRowAlign = 64;
 // creator's or its format's, not a guess. `extent` is what full rows of the stride take, which a
 // size the creator gave may stop short of.
 bool layout_rows(uint64_t width, uint64_t height, uint64_t ew, uint64_t eh, uint64_t bytes,
-                 uint64_t row_align, bool bytes_known, uint64_t& stride, uint64_t& size,
+                 uint64_t row_align, bool bytes_known, uint64_t lead, uint64_t& stride, uint64_t& size,
                  uint64_t& extent) {
   const uint64_t columns = width / ew + (width % ew != 0);
   const uint64_t rows = height / eh + (height % eh != 0);
@@ -144,13 +144,14 @@ bool layout_rows(uint64_t width, uint64_t height, uint64_t ew, uint64_t eh, uint
   }
   if (__builtin_mul_overflow(rows, stride, &extent)) return false;
   if (!size) {
-    size = extent;
+    if (lead > UINT64_MAX - extent) return false;
+    size = lead + extent;
     return true;
   }
   // A caller may size the buffer to the last row's elements without trailing stride padding
   // (e.g. (rows - 1) * stride + row_bytes, or row_bytes for a single row).
   const uint64_t min_extent = rows ? (rows - 1) * stride + row_bytes : 0;
-  return min_extent <= size;
+  return lead <= size && min_extent <= size - lead;
 }
 
 // Maps surface id here (or adds a reference to its mapping): its own file, or with `in_ram`
@@ -258,7 +259,7 @@ void reply(const Props& p, uint32_t id, const Local& l, std::vector<uint8_t>& ou
   u64(0x28, p.width);
   u64(0x30, p.height);
   u64(0x38, p.bytes_per_row);
-  u64(0x40, 0);  // offset
+  u64(0x40, p.offset);
   u32(0x48, p.pixel_format);
   u32(0x58, p.plane_count);
   u16(0x60, p.bytes_per_element);
@@ -271,6 +272,7 @@ void reply(const Props& p, uint32_t id, const Local& l, std::vector<uint8_t>& ou
     const Plane& pl = p.planes[i];
     u64(o + 0x00, pl.width);
     u64(o + 0x08, pl.height);
+    u64(o + 0x10, pl.base);
     u64(o + 0x18, pl.offset);
     u64(o + 0x20, pl.bytes_per_row);
     u64(o + 0x28, pl.size);
@@ -306,8 +308,73 @@ int32_t lookup(uint32_t id, std::vector<uint8_t>& out) {
 
 namespace {
 
+// Apple's lossless-compression formats (the '&' ones) are served as their linear
+// equivalents: nothing here compresses or decompresses, so a surface asked for in a
+// compressed format is backed linearly and reported as the linear format — which every
+// reader and writer (the guest's Metal, the GPU host) then agrees on. All four
+// compressed formats arrive from the guest with 16x16 compressed-tile plane geometry
+// (element_width=16, element_height=16, bytes_per_element=1024/2048/256) and a
+// compressed alloc_size estimate: strip that tile geometry so layout_at() derives true
+// linear strides and plane offsets, otherwise reims-vgpu sees a tile-row bytes_per_row
+// (e.g. 98304 for 1536px) and refuses BufferTextureLayout. Only the four asked for
+// today are mapped (&BGA is Lossless_32BGRA, &RhA Lossless_64RGBAHalf, &w3r the AGX
+// form of w30r, &b38 the two-plane form of b3a8); any other '&' format is left as-is
+// for the caller in method() to refuse with Unsupported before layout (#949, #1045).
+void compress_normalize(Props& p) {
+  auto clear_compressed_single = [&](uint32_t linear_fmt, uint16_t bpe) {
+    if (p.plane_count) {
+      if (!p.width) p.width = p.planes[0].width;
+      if (!p.height) p.height = p.planes[0].height;
+    }
+    p.pixel_format = linear_fmt;
+    p.plane_count = 0;
+    p.offset = 0;
+    p.bytes_per_row = 0;
+    p.alloc_size = 0;
+    p.bytes_per_element = bpe;
+    p.element_width = 1;
+    p.element_height = 1;
+  };
+  switch (p.pixel_format) {
+    case 0x26424741: clear_compressed_single(0x42475241, 4); break;  // &BGA -> BGRA
+    case 0x26526841: clear_compressed_single(0x52476841, 8); break;  // &RhA -> RGhA
+    case 0x26773372: clear_compressed_single(0x77333072, 4); break;  // &w3r -> w30r
+    case 0x26623338: {  // &b38 -> b3a8 (10-bit color plane + 8-bit alpha plane)
+      p.pixel_format = 0x62336138;
+      p.alloc_size = 0;
+      p.bytes_per_row = 0;
+      p.bytes_per_element = 0;
+      p.element_width = 1;
+      p.element_height = 1;
+      if (!p.plane_count) {
+        p.plane_count = 2;
+        p.planes[0] = {p.width, p.height, 0, 0, 0, 4, 1, 1};
+        p.planes[1] = {p.width, p.height, 0, 0, 0, 1, 1, 1};
+      } else {
+        for (uint32_t i = 0; i < p.plane_count && i < 4; ++i) {
+          Plane& pl = p.planes[i];
+          if (!pl.width) pl.width = p.width;
+          if (!pl.height) pl.height = p.height;
+          pl.base = 0;
+          pl.has_base = false;
+          pl.offset = 0;
+          pl.bytes_per_row = 0;
+          pl.size = 0;
+          pl.element_width = 1;
+          pl.element_height = 1;
+        }
+        p.planes[0].bytes_per_element = 4;
+        if (p.plane_count > 1) p.planes[1].bytes_per_element = 1;
+      }
+      break;
+    }
+    default: break;
+  }
+}
+
 // layout() with the strides and plane offsets it derives aligned to `row_align`.
 bool layout_at(Props& p, uint64_t row_align) {
+  compress_normalize(p);
   if (!p.pixel_format && !p.bytes_per_element && !p.plane_count && !p.alloc_size) p.pixel_format = 0x42475241;  // BGRA
   if (!p.element_width) p.element_width = 1;
   if (!p.element_height) p.element_height = 1;
@@ -324,6 +391,7 @@ bool layout_at(Props& p, uint64_t row_align) {
   // upload and write-back) moves each plane's rows at their stride, the last one's padding too.
   uint64_t backed = 0;
   if (p.plane_count) {
+    p.offset = 0;  // top-level IOSurfaceOffset applies only to non-planar surfaces
     uint64_t at = 0;
     for (uint32_t i = 0; i < p.plane_count; ++i) {
       Plane& pl = p.planes[i];
@@ -331,14 +399,21 @@ bool layout_at(Props& p, uint64_t row_align) {
       if (!pl.element_height) pl.element_height = 1;
       const bool bytes_known = pl.bytes_per_element != 0;
       if (!pl.bytes_per_element) pl.bytes_per_element = 1;
+      if (pl.has_base) {
+        if (!pl.offset) pl.offset = pl.base;
+        if (pl.base > pl.offset) return false;
+      } else {
+        if (!pl.offset && i) pl.offset = align(at, row_align);
+        pl.base = pl.offset;
+      }
+      const uint64_t lead = pl.offset - pl.base;
       uint64_t extent;
       if (!layout_rows(pl.width, pl.height, pl.element_width, pl.element_height, pl.bytes_per_element,
-                       row_align, bytes_known, pl.bytes_per_row, pl.size, extent)) return false;
-      if (!pl.offset && i) pl.offset = align(at, row_align);
-      if (pl.offset > (1ull << 31) || pl.size > (1ull << 31) - pl.offset) return false;
-      if (extent > (1ull << 31) - pl.offset) return false;
-      at = std::max(at, pl.offset + pl.size);
-      backed = std::max(backed, pl.offset + extent);
+                       row_align, bytes_known, lead, pl.bytes_per_row, pl.size, extent)) return false;
+      if (pl.base > (1ull << 31) || pl.size > (1ull << 31) - pl.base) return false;
+      if (pl.offset > (1ull << 31) || extent > (1ull << 31) - pl.offset) return false;
+      at = std::max(at, pl.base + pl.size);
+      backed = std::max(backed, std::max(pl.base + pl.size, pl.offset + extent));
     }
     if (!p.alloc_size) p.alloc_size = at;
     if (p.alloc_size < at) return false;
@@ -352,12 +427,14 @@ bool layout_at(Props& p, uint64_t row_align) {
         case 0x4c303068: case 0x4c303136: case 0x32433038: p.bytes_per_element = 2; break;  // L00h L016 2C08
         case 0x32433066: case 0x52476841: p.bytes_per_element = 8; break;  // 2C0f RGhA
         case 0x52476641: p.bytes_per_element = 16; break;  // RGfA
-        case 0x42475241: case 0x52474241: p.bytes_per_element = 4; break;  // BGRA RGBA
+        case 0x42475241: case 0x52474241: case 0x77333072: p.bytes_per_element = 4; break;  // BGRA RGBA w30r
         default: p.bytes_per_element = 4; bytes_known = false;
       }
     }
     if (!layout_rows(p.width, p.height, p.element_width, p.element_height, p.bytes_per_element,
-                     row_align, bytes_known, p.bytes_per_row, p.alloc_size, backed)) return false;
+                     row_align, bytes_known, p.offset, p.bytes_per_row, p.alloc_size, backed)) return false;
+    if (p.offset > (1ull << 31) || backed > (1ull << 31) - p.offset) return false;
+    backed += p.offset;
   }
   // A size the creator gave that stops short of the last row's padding is backed to the end of
   // that padding, so that no copy of whole rows passes the surface's memory.
@@ -374,7 +451,7 @@ bool planes_overlap(const Props& p) {
     for (uint32_t j = i + 1; j < p.plane_count; ++j) {
       const Plane& a = p.planes[i];
       const Plane& b = p.planes[j];
-      if (a.size && b.size && a.offset < b.offset + b.size && b.offset < a.offset + a.size) return true;
+      if (a.size && b.size && a.base < b.base + b.size && b.base < a.base + a.size) return true;
     }
   return false;
 }
@@ -396,7 +473,7 @@ bool layout(Props& p) {
       return true;
     }
   }
-  return layout_at(p, kRowAlign);
+  return layout_at(p, kRowAlign) && !planes_overlap(p);
 }
 
 void port_gone(uint32_t id) { drop_global(id); }
@@ -451,16 +528,19 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
   switch (selector) {
     case 0: {  // create(parent id; serialized properties) -> lock result
       if (!props) return kIOReturnBadArgument;
-      // Apple's lossless formats, whose name starts with '&' (the compressed ones): a caller that
-      // cannot get one retries with a linear surface, and an allocation that succeeded would leave
-      // its tiles blank, since nothing here compresses or decompresses them. Any of them answers
-      // Unsupported, not only the two WebKit asks for today ('&w3r', '&b38'): '&RhA', a 16-bit
-      // float RGBA surface that SBRendererService asks for, is the same family.
-      if ((props->pixel_format >> 24) == '&') {
+      Props p = *props;
+      // Normalize recognized compressed formats first, then refuse any remaining '&'
+      // format with Unsupported *before* layout validation: a caller that cannot get
+      // a compressed surface retries with a linear one (WebKit does, through
+      // CVPixelBufferCreate's fallback), and an unmapped compressed size that cannot
+      // satisfy the generic layout must not turn that retry signal into BadArgument.
+      // An allocation that succeeded would leave its tiles blank, since nothing here
+      // compresses or decompresses them.
+      compress_normalize(p);
+      if ((p.pixel_format >> 24) == '&') {
         create_failed("compressed format, retried linear", *props, kIOReturnUnsupported, true);
         return kIOReturnUnsupported;
       }
-      Props p = *props;
       if (!layout(p)) {
         create_failed("no layout", p, kIOReturnBadArgument);
         return kIOReturnBadArgument;

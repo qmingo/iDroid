@@ -13,9 +13,6 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.util.Arrays;
-import java.util.Enumeration;
-import java.util.zip.ZipEntry;
-import java.util.zip.ZipFile;
 
 /**
  * This project's own files for iOS's side that the package carries as assets and puts into
@@ -32,8 +29,11 @@ final class GuestFiles {
     static void install(Context c, File root) {
         Device device = Device.current(c);
         if (device == Device.MAC) {
+            copy(c, "assets/audio-mac/iDroidAudio.driver/", new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"));
+            copy(c, "assets/daemons-mac/", new File(root, "usr/libexec"));
             daemonJobs(c, root);
-            timeZone(root);
+            timeZone(root, device);
+            registry(c, root);
             return;
         }
         if (!device.ios()) {  // the daemons and the driver are built for iOS
@@ -47,7 +47,7 @@ final class GuestFiles {
         copy(c, "assets/daemons/", new File(root, "usr/libexec"));
         daemonJobs(c, root);
         shallowFramebuffer(root);
-        timeZone(root);
+        timeZone(root, device);
         registry(c, root);
         camera(c, root);
     }
@@ -56,6 +56,7 @@ final class GuestFiles {
         File staging = new File(c.getFilesDir(), "camera-provider");
         if (copy(c, "assets/camera/", staging) == 0) return;
         try {
+            // With a "Back Ultra Wide Camera": the back camera at its widest zoom (0.6x on a Galaxy S24 Ultra).
             org.json.JSONObject lenses = CameraLink.capabilities(c);
             File inventory = new File(c.getFilesDir(), "camera-capabilities.json");
             android.util.AtomicFile file = new android.util.AtomicFile(inventory);
@@ -85,22 +86,28 @@ final class GuestFiles {
     }
 
     /**
-     * iOS's time zone, Android's: /var/db/timezone/localtime names the zone, as the firmware's
+     * Follow Android's time zone. /var/db/timezone/localtime names the zone, as the firmware's
      * own Settings writes it (a link into /var/db/timezone/zoneinfo, which tzinit points at the
      * system's zone data). `fwprep data` makes a Data volume with UTC there; without this the
      * status bar's clock is the phone's less its offset from UTC. Set at every boot, so that a
-     * zone Android changed to while iOS was off holds at the next. A zone the firmware's data
+     * zone Android changed to while the guest was off holds at the next. A zone the firmware's data
      * does not have leaves the link as it is.
      */
-    private static void timeZone(File root) {
+    private static void timeZone(File root, Device device) {
         String zone = java.util.TimeZone.getDefault().getID();
         if (!zone.matches("[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+)*")) return;
         if (!new File(root, "usr/share/zoneinfo.default/" + zone).isFile()) {
-            Log.w(TAG, "iOS's zone data has no " + zone + ": its time zone stays as it is");
+            Log.w(TAG, "Guest zone data has no " + zone + ": its time zone stays as it is");
             return;
         }
-        File link = new File(root, "private/var/db/timezone/localtime");
         String target = "/var/db/timezone/zoneinfo/" + zone;
+        setTimeZoneLink(new File(root, "private/var/db/timezone/localtime"), target);
+        // macOS seeds /etc/localtime as a separate link directly to US/Pacific.
+        // The menu bar and date read that link even when the one above is current.
+        if (device == Device.MAC) setTimeZoneLink(new File(root, "private/etc/localtime"), target);
+    }
+
+    private static void setTimeZoneLink(File link, String target) {
         try {
             if (target.equals(android.system.Os.readlink(link.getPath()))) return;
         } catch (android.system.ErrnoException e) {
@@ -113,7 +120,7 @@ final class GuestFiles {
             android.system.Os.symlink(target, fresh.getPath());
             android.system.Os.rename(fresh.getPath(), link.getPath());
         } catch (android.system.ErrnoException e) {
-            Log.w(TAG, "cannot set iOS's time zone", e);
+            Log.w(TAG, "cannot set guest time zone at " + link, e);
         }
     }
 
@@ -178,7 +185,8 @@ final class GuestFiles {
      * present) and changes nothing where it is current, so it runs before every boot.
      */
     private static void daemonJobs(Context c, File root) {
-        if (!new File(root, "System/Library/xpc/launchd.plist").exists()) return;
+        if (!new File(root, "System/Library/xpc/launchd.plist").exists()
+                && !new File(root, "System/Library/xpc/launchd.plist.orig").exists()) return;
         try {
             File fwprep = new File(c.getApplicationInfo().nativeLibraryDir, "libfwprep.so");
             if (!fwprep.exists()) {
@@ -198,38 +206,27 @@ final class GuestFiles {
         }
     }
 
+    /** Applies exact POSIX permissions (e.g. 0755 or 0644), propagating errors as IOException. */
+    static void chmod(File f, int mode) throws IOException {
+        try {
+            android.system.Os.chmod(f.getPath(), mode);
+        } catch (android.system.ErrnoException e) {
+            throw new IOException("chmod " + Integer.toOctalString(mode) + " " + f, e);
+        }
+    }
+
     /**
      * The package's files under `prefix` into `to`, where they differ; none: nothing.
      * Returns how many files the package has there (0 also when it cannot be read).
      */
     static int copy(Context c, String prefix, File to) {
-        int files = 0;
-        try (ZipFile apk = new ZipFile(c.getApplicationInfo().sourceDir)) {
-            for (Enumeration<? extends ZipEntry> all = apk.entries(); all.hasMoreElements(); ) {
-                ZipEntry e = all.nextElement();
-                if (e.isDirectory() || !e.getName().startsWith(prefix)) continue;
-                files++;
-                File f = new File(to, e.getName().substring(prefix.length()));
-                if (!f.getCanonicalPath().startsWith(to.getCanonicalPath() + File.separator)) continue;
-                f.getParentFile().mkdirs();
-                byte[] bytes;
-                try (InputStream in = apk.getInputStream(e)) {
-                    bytes = readAll(in);
-                }
-                if (f.exists() && f.length() == bytes.length && Arrays.equals(bytes, readAll(f))) continue;
-                // A new file, not the old one written over: a process that has it mapped keeps its own.
-                File fresh = new File(f.getPath() + ".new");
-                try (OutputStream out = new FileOutputStream(fresh)) {
-                    out.write(bytes);
-                }
-                if (!fresh.renameTo(f)) throw new IOException("cannot put " + f + " in place");
-                f.setExecutable(true, false);
-            }
+        try {
+            return BundleAssets.install(
+                    new File(c.getApplicationInfo().sourceDir), prefix, to, true, GuestFiles::chmod);
         } catch (IOException e) {
             Log.w(TAG, "cannot install " + prefix, e);
             return 0;
         }
-        return files;
     }
 
     private static byte[] readAll(InputStream in) throws IOException {

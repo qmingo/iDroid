@@ -58,6 +58,37 @@ var pauthCases = []struct {
 	{"ret", 0xD65F03C0, 0},
 }
 
+func TestHostOptions(t *testing.T) {
+	hw := func(bits ...uint64) func(uint64) bool {
+		return func(bit uint64) bool {
+			return slices.Contains(bits, bit)
+		}
+	}
+	for _, c := range []struct {
+		name    string
+		goos    string
+		goarch  string
+		hwcap   func(uint64) bool
+		ldar    bool
+		noPauth bool
+		noLse2  bool
+	}{
+		{"Android without RCpc, PAuth or LSE2", "android", "arm64", hw(), true, true, true},
+		{"Android with all", "android", "arm64", hw(hwcapLRCPC, hwcapPACA, hwcapUSCAT), false, false, false},
+		{"Android without RCpc", "android", "arm64", hw(hwcapPACA, hwcapUSCAT), true, false, false},
+		{"Android without PAuth", "android", "arm64", hw(hwcapLRCPC, hwcapUSCAT), false, true, false},
+		{"Android without LSE2", "android", "arm64", hw(hwcapLRCPC, hwcapPACA), false, false, true},
+		{"Linux without RCpc, PAuth or LSE2", "linux", "arm64", hw(), true, true, true},
+		{"a Mac: the defaults", "darwin", "arm64", hw(), false, false, false},
+		{"not arm64", "android", "386", hw(), false, false, false},
+	} {
+		got := hostOptions(c.goos, c.goarch, c.hwcap)
+		if want := (Options{Ldar: c.ldar, NoPauth: c.noPauth, NoLse2: c.noLse2}); got != want {
+			t.Errorf("%s: got %+v, want %+v", c.name, got, want)
+		}
+	}
+}
+
 func TestPlainPauth(t *testing.T) {
 	for _, c := range pauthCases {
 		if got := plainPauth(c.in); got != c.want {
@@ -176,6 +207,63 @@ func TestRewriteCodeXpaci(t *testing.T) {
 		}
 		if got := words(b, m.foff+0x1000, m.foff+0x1004); !slices.Equal(got, want) {
 			t.Errorf("NoPauth %v: got %#08x, want %#08x", o.NoPauth, got, want)
+		}
+	}
+}
+
+// The lookup in a method cache, from the assembler: only a host without LSE2 gets the check of
+// an address read as 0, and only where every instruction around it is the expected one.
+func TestRewriteMethodLookup(t *testing.T) {
+	lookup := []uint32{
+		0xA8FF25B1, //    ldp  x17, x9, [x13], #-16
+		0xEB01013F, //    cmp  x9, x1
+		0x54000081, //    b.ne 1f
+		0xCA01014A, // 2: eor  x10, x10, x1
+		0xCA10014A, //    eor  x10, x10, x16
+		0xD61F0220, //    br   x17
+		0xB4000089, // 1: cbz  x9, 3f
+		0xEB0A01BF, //    cmp  x13, x10
+		0x54FFFF02, //    b.hs to the ldp
+		0xD503201F, //    nop
+		0xD503201F, // 3: the miss
+	}
+	const eor, next = 3, 6
+	with := func(i int, w uint32) []uint32 { l := slices.Clone(lookup); l[i] = w; return l }
+	run := func(code []uint32, o Options) ([]uint32, int) {
+		b, m := pauthImage("/usr/lib/libobjc.A.dylib")
+		binary.LittleEndian.PutUint64(b[m.foff+32+72+40:], uint64(len(code)*4)) // __text's size
+		for i, w := range code {
+			binary.LittleEndian.PutUint32(b[m.foff+0x1000+uint64(i)*4:], w)
+		}
+		n := rewriteCode(b, m, o)
+		if again := rewriteCode(b, m, o); again != 0 {
+			t.Errorf("second pass rewrote %d", again)
+		}
+		var got []uint32
+		for i := range code {
+			got = append(got, binary.LittleEndian.Uint32(b[m.foff+0x1000+uint64(i)*4:]))
+		}
+		return got, n
+	}
+	if got, n := run(lookup, Options{NoLse2: true}); n != 1 || !slices.Equal(got, with(eor, 0xB40000F1)) { // cbz x17, 3b
+		t.Errorf("rewrote %d: %#08x", n, got)
+	}
+	for _, c := range []struct {
+		name string
+		code []uint32
+		o    Options
+	}{
+		{"a host with LSE2", lookup, Options{Ldar: true, NoPauth: true}},
+		{"another load", with(0, 0xA9402511), Options{NoLse2: true}},
+		{"another compare", with(1, 0xEB02013F), Options{NoLse2: true}},
+		{"b.eq", with(2, 0x54000080), Options{NoLse2: true}},
+		{"b.ne out of the section", with(2, 0x54001001), Options{NoLse2: true}},
+		{"b.ne before the section", with(2, 0x54FFF001), Options{NoLse2: true}},
+		{"no cbz x9 there", with(next, 0xB400008A), Options{NoLse2: true}},
+		{"the section's start", lookup[eor:], Options{NoLse2: true}},
+	} {
+		if got, n := run(c.code, c.o); n != 0 || !slices.Equal(got, c.code) {
+			t.Errorf("%s: rewrote %d: %#08x", c.name, n, got)
 		}
 	}
 }
@@ -379,6 +467,32 @@ func TestApplyCodePatches(t *testing.T) {
 	if got := le.Uint32(b[0x1040:]); got != 0x11111111 {
 		t.Errorf("the first patch was made before the second failed: %#08x", got)
 	}
+
+	// A patch that knows the replaced code by its digest alone: made where it is that code, left
+	// where it is made already, and refused, with the ones before it, where it is other code.
+	activePatches = []codePatch{
+		{addr: 0x10040, expect: []uint32{0x11111111}, words: []uint32{0xAAAAAAAA}},
+		{addr: 0x20040, sum: "044039e6fba2f8009382a5e2da0792ca603f8f397963d58975e179f836b480d2", words: []uint32{0xBBBBBBBB, 0xCCCCCCCC}},
+	}
+	reset("")
+	b = patchCacheFile(0x48)
+	for _, run := range []string{"first", "second"} {
+		if n, err := applyCodePatches(b); n != 2 || err != nil {
+			t.Fatalf("the %s run made %d patches, %v, want 2", run, n, err)
+		}
+		if got, want := words(b, 0x2040, 0x2044), []uint32{0xBBBBBBBB, 0xCCCCCCCC}; !slices.Equal(got, want) {
+			t.Errorf("the %s run: got %#08x, want %#08x", run, got, want)
+		}
+	}
+	b = patchCacheFile(0x48)
+	le.PutUint32(b[0x2044:], 0x44444444)
+	if _, err := applyCodePatches(b); err == nil {
+		t.Fatal("a patch over other code than its digest's was made")
+	}
+	if got := words(b, 0x1040, 0x2040, 0x2044); !slices.Equal(got, []uint32{0x11111111, 0x22222222, 0x44444444}) {
+		t.Errorf("a refused patch left %#08x", got)
+	}
+	activePatches[1] = codePatch{addr: 0x20040, expect: []uint32{0x22222222, 0x33333333}, words: []uint32{0xBBBBBBBB, 0xCCCCCCCC}}
 
 	// What a cache with a list of its own replaced, for ikernel to put back for a GPU.
 	reset("5d2c3c24243038ad87c8de1e45cab89c")

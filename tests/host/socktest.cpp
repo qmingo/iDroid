@@ -26,7 +26,10 @@
 #include <string>
 
 #include "../../kernel/gen/trap_names.inc"
+#include "../../kernel/commpage.h"
+#include "../../kernel/identity.h"
 #include "../../kernel/path.h"
+#include "../../kernel/proc.h"
 #include "../../kernel/trap.h"
 #include "../../kernel/vm.h"
 
@@ -55,7 +58,7 @@ namespace path {
 const char* root() { return test_root.c_str(); }
 const char* shm_dir() { return "/unused"; }
 size_t root_len() { return 1; }
-int resolve(const char* guest, bool, char* host_out, char*, const char*) {
+int resolve(const char* guest, bool, char* host_out, char*, const char*, bool) {
   snprintf(host_out, kMax, "%s", guest);
   return 0;
 }
@@ -80,6 +83,33 @@ namespace torch {
 bool is_inherited_writable(int) { return false; }
 bool is_writable_fd(int) { return false; }
 }  // namespace torch
+namespace commpage {
+uint64_t absolute_time() { return 1000; }
+}  // namespace commpage
+namespace identity {
+bool ios() { return false; }
+}  // namespace identity
+namespace proc {
+Cred& cred() {
+  static Cred c{};
+  return c;
+}
+int32_t self_pid() { return 10; }
+uint64_t start_abstime_of(int32_t) { return 500; }
+int snapshot_net(NetSnapshot* out, int max_out) {
+  if (!out || max_out < 1) return 0;
+  NetSnapshot s{};
+  s.pid = 42;
+  s.uid = 501;
+  snprintf(s.comm, sizeof s.comm, "demo");
+  s.tcp_rx_bytes = 2048;
+  s.tcp_tx_bytes = 512;
+  s.tcp_rx_packets = 2;
+  s.tcp_tx_packets = 1;
+  out[0] = s;
+  return 1;
+}
+}  // namespace proc
 }  // namespace idroid
 
 namespace idroid::trap {
@@ -268,6 +298,93 @@ int main() {
   close(server);
   close(client);
   close(listener);
+
+  // Verify ntstat control socket subscription, REM_SRC suppression, and Exec peer cleanup.
+  {
+    r = call(B_socket, {32 /*PF_SYSTEM*/, SOCK_DGRAM, 2 /*SYSPROTO_CONTROL*/});
+    int ctl = static_cast<int>(r.v0);
+    check("socket(PF_SYSTEM, SYSPROTO_CONTROL)", r.err == 0 && ctl >= 0);
+    // sockaddr_ctl: len=32, family=32, ss_sysaddr=2, sc_id=2 (com.apple.network.statistics)
+    uint8_t sctl[32] = {};
+    sctl[0] = 32;
+    sctl[1] = 32;
+    uint16_t sysaddr = 2;
+    uint32_t sc_id = 2;
+    memcpy(sctl + 2, &sysaddr, 2);
+    memcpy(sctl + 4, &sc_id, 4);
+    memcpy(gmem + kAddr, sctl, sizeof sctl);
+    r = call(B_connect, {static_cast<uint64_t>(ctl), G(kAddr), sizeof sctl});
+    check("connect(ntstat)", r.err == 0);
+
+    // ADD_ALL_SRCS for TCP (provider 2), context=1
+    uint8_t add_req[40] = {};
+    uint64_t ctx = 1;
+    uint32_t mtype = 1002;
+    uint16_t mlen = 40;
+    uint32_t prov = 2;
+    memcpy(add_req + 0, &ctx, 8);
+    memcpy(add_req + 8, &mtype, 4);
+    memcpy(add_req + 12, &mlen, 2);
+    memcpy(add_req + 32, &prov, 4);
+    memcpy(gmem + kData, add_req, sizeof add_req);
+    r = call(B_sendto, {static_cast<uint64_t>(ctl), G(kData), sizeof add_req, 0, 0, 0});
+    check("ntstat ADD_ALL_SRCS", r.err == 0 && r.v0 == sizeof add_req);
+
+    uint8_t pkt[1024] = {};
+    ssize_t n1 = recv(ctl, pkt, sizeof pkt, MSG_DONTWAIT);
+    uint32_t t1 = 0;
+    uint64_t srcref = 0;
+    if (n1 >= 32) {
+      memcpy(&t1, pkt + 8, 4);
+      memcpy(&srcref, pkt + 16, 8);
+    }
+    check("ntstat emits SRC_ADDED for pid 42", n1 == 32 && t1 == 10001 && srcref == ((2ull << 32) | 42u));
+    ssize_t n2 = recv(ctl, pkt, sizeof pkt, MSG_DONTWAIT);
+    uint32_t t2 = 0;
+    if (n2 >= 16) memcpy(&t2, pkt + 8, 4);
+    check("ntstat emits SUCCESS after ADD_ALL_SRCS", n2 == 16 && t2 == 0);
+
+    // REM_SRC must keep the source suppressed on subsequent GET_UPDATE(ALL).
+    uint8_t rem_req[24] = {};
+    ctx = 2;
+    mtype = 1003;
+    mlen = 24;
+    memcpy(rem_req + 0, &ctx, 8);
+    memcpy(rem_req + 8, &mtype, 4);
+    memcpy(rem_req + 12, &mlen, 2);
+    memcpy(rem_req + 16, &srcref, 8);
+    memcpy(gmem + kData, rem_req, sizeof rem_req);
+    r = call(B_sendto, {static_cast<uint64_t>(ctl), G(kData), sizeof rem_req, 0, 0, 0});
+    check("ntstat REM_SRC", r.err == 0);
+    // Drain SRC_REMOVED + SUCCESS.
+    recv(ctl, pkt, sizeof pkt, MSG_DONTWAIT);
+    recv(ctl, pkt, sizeof pkt, MSG_DONTWAIT);
+
+    uint8_t upd_req[24] = {};
+    ctx = 3;
+    mtype = 1007;  // GET_UPDATE
+    mlen = 24;
+    uint64_t all_ref = ~0ull;
+    memcpy(upd_req + 0, &ctx, 8);
+    memcpy(upd_req + 8, &mtype, 4);
+    memcpy(upd_req + 12, &mlen, 2);
+    memcpy(upd_req + 16, &all_ref, 8);
+    memcpy(gmem + kData, upd_req, sizeof upd_req);
+    r = call(B_sendto, {static_cast<uint64_t>(ctl), G(kData), sizeof upd_req, 0, 0, 0});
+    check("ntstat GET_UPDATE after REM_SRC", r.err == 0);
+    ssize_t n3 = recv(ctl, pkt, sizeof pkt, MSG_DONTWAIT);
+    uint32_t t3 = 0;
+    if (n3 >= 16) memcpy(&t3, pkt + 8, 4);
+    check("REM_SRC suppresses re-announcement on GET_UPDATE", n3 == 16 && t3 == 0);
+
+    // Exec reset must close the kernel peer end so a send to it fails with ECONNREFUSED.
+    trap::necp_reset(trap::NecpReset::Exec);
+    errno = 0;
+    ssize_t s4 = send(ctl, "x", 1, MSG_DONTWAIT | MSG_NOSIGNAL);
+    check("Exec closes ntstat peer", s4 < 0 && errno == ECONNREFUSED);
+    close(ctl);
+  }
+
   if (failures) {
     fprintf(stderr, "socktest: %d failed\n", failures);
     return 1;

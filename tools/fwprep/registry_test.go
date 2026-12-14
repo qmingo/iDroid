@@ -346,3 +346,179 @@ func TestBacklightDriverIsTheLitPanelsAlone(t *testing.T) {
 		t.Errorf("lMaxPanel = %v, want 500 nits in 16.16", v)
 	}
 }
+
+// buildMacRegistry seeds housing-color and an empty syscfg-v2-data header on /chosen so
+// libMobileGestalt does not wait 5 seconds per AppKit launch for AppleDiagnosticDataAccessReadOnly.
+func TestMacChosenSysCfgAndHousingColor(t *testing.T) {
+	chosenNode := &dtNode{props: []dtProp{{name: "name", value: []byte("chosen\x00")}}}
+	dt := &dtNode{
+		props: []dtProp{
+			{name: "name", value: []byte("device-tree\x00")},
+			{name: "model", value: []byte("MacBookAir10,1\x00")},
+		},
+		children: []*dtNode{chosenNode},
+	}
+	reg := buildMacRegistry(dt)
+	var find func(n *regNode, name string) *regNode
+	find = func(n *regNode, name string) *regNode {
+		if n.name == name {
+			return n
+		}
+		for _, c := range n.children {
+			if f := find(c, name); f != nil {
+				return f
+			}
+		}
+		return nil
+	}
+	chosen := find(reg, "chosen")
+	if chosen == nil {
+		t.Fatal("chosen node missing from macOS registry")
+	}
+	wantHousing := []byte{1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0}
+	if v, idx := chosen.props.get("housing-color"); idx < 0 || !bytes.Equal([]byte(v.(vData)), wantHousing) {
+		t.Errorf("housing-color = %v, want %x", v, wantHousing)
+	}
+	wantSysCfg := []byte{
+		'g', 'f', 'C', 'S',
+		24, 0, 0, 0,
+		24, 0, 0, 0,
+		2, 0, 2, 0,
+		0, 0, 0, 0,
+		0, 0, 0, 0,
+	}
+	if v, idx := chosen.props.get("syscfg-v2-data"); idx < 0 || !bytes.Equal([]byte(v.(vData)), wantSysCfg) {
+		t.Errorf("syscfg-v2-data = %v, want %x", v, wantSysCfg)
+	}
+	if got := stampFor(dt); got != macRegistryVersion {
+		t.Errorf("stampFor(Mac) = %q, want %q", got, macRegistryVersion)
+	}
+}
+
+func tinyMacTree() []byte {
+	prop := func(k string, v []byte) []byte {
+		var p []byte
+		name := make([]byte, 32)
+		copy(name, k)
+		p = append(p, name...)
+		p = append(p, u32(uint32(len(v)))...)
+		p = append(p, v...)
+		for len(p)%4 != 0 {
+			p = append(p, 0)
+		}
+		return p
+	}
+	// Root node: 2 props (name, model), 1 child (chosen).
+	var b []byte
+	b = append(b, u32(2)...)
+	b = append(b, u32(1)...)
+	b = append(b, prop("name", []byte("device-tree\x00"))...)
+	b = append(b, prop("model", []byte("MacBookAir10,1\x00"))...)
+	// Child node: 1 prop (name=chosen), 0 children.
+	b = append(b, u32(1)...)
+	b = append(b, u32(0)...)
+	b = append(b, prop("name", []byte("chosen\x00"))...)
+	return b
+}
+
+func TestRefreshMacRegistryUpgradesFromMac1(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, registryDir)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, registryTree), tinyMacTree(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, registryStamp), []byte("mac-1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, registryFile), []byte("old-mac-1-registry"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// First refresh upgrades mac-1 -> current macRegistryVersion from the retained DeviceTree without a fallback path.
+	if made, err := refreshRegistry(root, ""); err != nil || !made {
+		t.Fatalf("mac-1 upgrade: made=%v, err=%v", made, err)
+	}
+	if b, err := os.ReadFile(filepath.Join(dir, registryStamp)); err != nil || string(b) != macRegistryVersion {
+		t.Fatalf("stamp = %q (%v), want %q", b, err, macRegistryVersion)
+	}
+	rebuilt, err := os.ReadFile(filepath.Join(dir, registryFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"housing-color", "syscfg-v2-data", "AppleSmartBattery", "IOPMPowerSource"} {
+		if !bytes.Contains(rebuilt, []byte(want)) {
+			t.Fatalf("rebuilt macOS registry missing %q", want)
+		}
+	}
+
+	// An existing mac-2 root also upgrades to mac-3 with AppleSmartBattery.
+	if err := os.WriteFile(filepath.Join(dir, registryStamp), []byte("mac-2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, registryFile), []byte("old-mac-2-registry"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if made, err := refreshRegistry(root, ""); err != nil || !made {
+		t.Fatalf("mac-2 upgrade: made=%v, err=%v", made, err)
+	}
+	if b, err := os.ReadFile(filepath.Join(dir, registryStamp)); err != nil || string(b) != macRegistryVersion {
+		t.Fatalf("stamp after mac-2 upgrade = %q (%v), want %q", b, err, macRegistryVersion)
+	}
+	rebuilt2, err := os.ReadFile(filepath.Join(dir, registryFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(rebuilt2, []byte("AppleSmartBattery")) || !bytes.Contains(rebuilt2, []byte("IOPMPowerSource")) {
+		t.Fatalf("mac-2 upgraded registry missing AppleSmartBattery or IOPMPowerSource")
+	}
+
+	// Second refresh with matching stamp and a valid registry.bin must be a no-op
+	// and leave registry.bin untouched.
+	sentinel := serializeRegistry(nodeValue(&regNode{name: "keep-current-mac-registry"}))
+	if err := os.WriteFile(filepath.Join(dir, registryFile), sentinel, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if made, err := refreshRegistry(root, ""); err != nil || made {
+		t.Fatalf("second refresh: made=%v, err=%v (want no-op)", made, err)
+	}
+	if got, err := os.ReadFile(filepath.Join(dir, registryFile)); err != nil || !bytes.Equal(got, sentinel) {
+		t.Fatalf("second refresh modified registry.bin: %q (%v)", got, err)
+	}
+}
+
+func TestRefreshRegistryRebuildsCorruptOrMissing(t *testing.T) {
+	root := t.TempDir()
+	tree := filepath.Join(t.TempDir(), "DeviceTree")
+	if err := os.WriteFile(tree, tinyTree(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := installRegistry(root, tree); err != nil {
+		t.Fatal(err)
+	}
+	regPath := filepath.Join(root, registryDir, registryFile)
+
+	// Zero-filled registry.bin with matching registry.version must rebuild from kept DeviceTree.
+	if err := os.WriteFile(regPath, make([]byte, 4096), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if made, err := refreshRegistry(root, ""); err != nil || !made {
+		t.Fatalf("zeroed registry.bin: made=%v, err=%v (want rebuild)", made, err)
+	}
+	if _, err := readRegistry(regPath); err != nil {
+		t.Fatalf("rebuilt registry.bin invalid: %v", err)
+	}
+
+	// Missing registry.bin with matching registry.version must also rebuild from kept DeviceTree.
+	if err := os.Remove(regPath); err != nil {
+		t.Fatal(err)
+	}
+	if made, err := refreshRegistry(root, ""); err != nil || !made {
+		t.Fatalf("missing registry.bin: made=%v, err=%v (want rebuild)", made, err)
+	}
+	if _, err := readRegistry(regPath); err != nil {
+		t.Fatalf("rebuilt missing registry.bin invalid: %v", err)
+	}
+}

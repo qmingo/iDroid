@@ -9,18 +9,14 @@
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <pthread.h>
+#include <signal.h>
 #include <sys/eventfd.h>
 #include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
-#include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/un.h>
 #include <unistd.h>
-
-#ifndef __NR_pidfd_open
-#define __NR_pidfd_open 434
-#endif
 
 #include <atomic>
 #include <cerrno>
@@ -37,6 +33,7 @@
 
 #include "battery.h"
 #include "log.h"
+#include "pidfd.h"
 #include "shm.h"
 #include "torch.h"
 
@@ -50,6 +47,7 @@ namespace {
 constexpr uint32_t kFrameMagic = 0x42464449;  // 'IDFB'
 constexpr uint32_t kPowerMagic = 0x57504449;  // 'IDPW'
 constexpr uint32_t kTouchMagic = 0x43544449;  // 'IDTC'
+constexpr uint32_t kPointerMagic = 0x54504449;  // 'IDPT'
 constexpr uint32_t kKeyMagic = 0x594b4449;    // 'IDKY'
 constexpr uint32_t kWheelMagic = 0x52434449;  // 'IDCR'
 constexpr uint32_t kTimeMagic = 0x4d544449;   // 'IDTM'
@@ -125,6 +123,13 @@ void* touch_main(void* arg) {
       memcpy(&in.x, &w[2], 4);
       memcpy(&in.y, &w[3], 4);
       in.time_ns = at;
+    } else if (magic == kPointerMagic) {
+      in.kind = Input::kPointer;
+      in.a = w[0];
+      in.b = w[1];
+      memcpy(&in.x, &w[2], 4);
+      memcpy(&in.y, &w[3], 4);
+      in.time_ns = at;
     } else if (magic == kTimeMagic) {
       memcpy(&at, &w[0], 8);
       continue;
@@ -149,6 +154,7 @@ void* touch_main(void* arg) {
     } else if (magic == kWheelMagic) {
       in.kind = Input::kWheel;
       memcpy(&in.y, &w[0], 4);
+      memcpy(&in.x, &w[1], 4);
     } else if (magic == kNoPicturesMagic) {
       pthread_mutex_lock(&g_lock);
       client->host_shown = w[0] == 0;
@@ -1013,20 +1019,20 @@ bool TorchSession::sync_owner_watch(uint32_t op, int32_t owner_pid) {
   }
   if (owner_pid == watched_pid && owner_pidfd >= 0) return true;
   clear_owner_watch();
-  int pfd = -1;
-  int pfd_err = 0;
-  {
+  if (allow_pidfd) {
     std::lock_guard<std::mutex> hold(g_torch_fds_lock);
-    pfd = static_cast<int>(syscall(__NR_pidfd_open, static_cast<pid_t>(owner_pid), 0u));
+    int pfd = pidfd::open(owner_pid);
     if (pfd >= 0) {
       owner_pidfd = pfd;
       if (ls >= 0 && ls == g_torch_listener) g_torch_owner_pidfd = pfd;
       watched_pid = owner_pid;
-    } else {
-      pfd_err = errno;
+      return true;
     }
+    if (errno == ENOSYS) allow_pidfd = false;
   }
-  if (pfd < 0 && pfd_err == ESRCH) {
+  // Without pidfds, the regular reaper releases the owner. Also catch an
+  // already reaped owner when resyncing the link.
+  if (kill(owner_pid, 0) < 0 && errno == ESRCH) {
     torch::release_process(owner_pid);
     return false;
   }

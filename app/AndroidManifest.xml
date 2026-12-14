@@ -32,7 +32,7 @@
             android:screenOrientation="unspecified"
             android:windowSoftInputMode="adjustNothing|stateHidden"
             android:supportsPictureInPicture="true"
-            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|keyboard|navigation">
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|density|keyboardHidden|keyboard|navigation">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
@@ -60,6 +60,10 @@
             android:authorities="dev.idroid.panel.logs"
             android:exported="false"
             android:grantUriPermissions="true" />
+        <!-- iOS kept running while the app is elsewhere (BackgroundService). -->
+        <service
+            android:name=".BackgroundService"
+            android:exported="false" />
         <service
             android:name=".DownloadService"
             android:exported="false"

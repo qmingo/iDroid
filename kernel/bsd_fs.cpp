@@ -140,18 +140,20 @@ int fd_guest_path(int fd, char* out) {
 }
 
 // (dirfd, path) -> host path, guest path.
-int at_path(int64_t dirfd, const char* g, bool follow, char* host_out, char* guest_out = nullptr) {
+int at_path(int64_t dirfd, const char* g, bool follow, char* host_out, char* guest_out = nullptr,
+            bool no_link_anywhere = false) {
   if (g[0] == '/' || static_cast<int32_t>(dirfd) == d::AT_FDCWD_)
-    return path::resolve(g, follow, host_out, guest_out);
+    return path::resolve(g, follow, host_out, guest_out, nullptr, no_link_anywhere);
   char base[path::kMax];
   if (int e = fd_guest_path(static_cast<int>(dirfd), base)) return e;
-  return path::resolve(g, follow, host_out, guest_out, base);
+  return path::resolve(g, follow, host_out, guest_out, base, no_link_anywhere);
 }
 
-int at(int64_t dirfd, uint64_t p, bool follow, char* host_out, char* guest_out = nullptr) {
+int at(int64_t dirfd, uint64_t p, bool follow, char* host_out, char* guest_out = nullptr,
+       bool no_link_anywhere = false) {
   const char* g = gstr(p);
   if (!g) return d::EFAULT_;
-  return at_path(dirfd, g, follow, host_out, guest_out);
+  return at_path(dirfd, g, follow, host_out, guest_out, no_link_anywhere);
 }
 
 // A path of the guest's as XNU's copyinstr takes it: EFAULT where it cannot be read,
@@ -326,19 +328,24 @@ void record_inode_path(int32_t fsid, uint64_t ino, const char* guest_path) {
   s.seq.store(v + 2, std::memory_order_release);
 }
 
+constexpr uint64_t kFsoptNoFollow = 0x1, kFsoptUtimesNull = 0x400, kFsoptNoFollowAny = 0x800,
+                   kFsoptResolveBeneath = 0x1000;
+
 Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist, uint64_t buf,
-                   uint64_t size, uint64_t options, int fd = -1) {
+                   uint64_t size, uint64_t options, int fd = -1, bool dir_only = false) {
   uint32_t al[6];  // bitmapcount|reserved, common, vol, dir, file, fork
   memcpy(al, gp<uint8_t>(alist), 24);
   uint32_t common = al[1], vol = al[2], dir = al[3], file = al[4];
   ILOG(kTrap, "  getattrlist %s common %#x vol %#x dir %#x file %#x fork %#x opts %#llx size %llu", guest_path, common,
        vol, dir, file, al[5], (unsigned long long)options, (unsigned long long)size);
+  const bool nofollow = !dir_only && (options & (kFsoptNoFollow | kFsoptNoFollowAny)) != 0;
   struct stat st;
-  int r = fd >= 0 ? fstat(fd, &st) : (options & 1 /*FSOPT_NOFOLLOW*/) ? lstat(host_path, &st) : stat(host_path, &st);
+  int r = fd >= 0 ? fstat(fd, &st) : nofollow ? lstat(host_path, &st) : stat(host_path, &st);
   if (r != 0) return Sys::fail(d::err(errno));
+  if (dir_only && !S_ISDIR(st.st_mode)) return Sys::fail(d::ENOTDIR_);
   bool need_owner = (common & (0x8000u | 0x10000u)) != 0;
   bool need_mode = (common & 0x20000u) != 0;
-  d::apply_guest_mode(st, host_path, fd, !(options & 1), need_owner, need_mode);
+  d::apply_guest_mode(st, host_path, fd, !nofollow, need_owner, need_mode);
   bool returned = common & 0x80000000u;
   const uint32_t kCmnKnown = 0x7FFFFFFFu, kDirKnown = 0x3F, kFileKnown = 0x37FF & ~0x800u;
   uint32_t vol_known = 0x80000000u | 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80 | 0x100 |
@@ -435,7 +442,7 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
       case 0x8000: o.put32(st.st_uid); break;   // owner
       case 0x10000: o.put32(st.st_gid); break;  // group
       case 0x20000: o.put32(st.st_mode & 0177777); break;  // ACCESSMASK: va_mode, type bits included
-      case 0x40000: o.put32(d::get_guest_flags(fd >= 0 ? nullptr : host_path, fd, !(options & 1))); break;
+      case 0x40000: o.put32(d::get_guest_flags(fd >= 0 ? nullptr : host_path, fd, !nofollow)); break;
       case 0x80000: case 0x100000: o.put32(0); break;
       case 0x200000: o.put32(7); break;  // user access: R|W|X
       case 0x400000: o.ref("", 0); break;
@@ -573,14 +580,13 @@ int xattr_name(const char* darwin_name, char* out, size_t cap) {
 // options (FSOPT_*).
 constexpr uint32_t kCmnSet = 0x51C7FF00u, kCmnVolSet = 0x00006700u, kVolSet = 0x80002000u, kFileSet = 0x20u;
 constexpr uint64_t kAttrMaxBuffer = 8192;
-constexpr uint64_t kFsoptNoFollow = 0x1, kFsoptUtimesNull = 0x400, kFsoptNoFollowAny = 0x800,
-                   kFsoptResolveBeneath = 0x1000;
-// The two restrictions a lookup can carry (no symbolic link on the way, nothing outside the
-// starting directory) are not ones ikernel can keep: a path is resolved to a host path
+// Not following a link, which FSOPT_NOFOLLOW and FSOPT_NOFOLLOW_ANY ask for, is done below.
+// The other restriction a lookup can carry - nothing outside the starting directory,
+// FSOPT_RESOLVE_BENEATH - is not one ikernel can keep: a path is resolved to a host path
 // here (path::resolve) and the host then looks that up again for each operation, so what
-// was checked is not held until the file is changed. A call that asks for one is refused
+// was checked is not held until the file is changed. A call that asks for it is refused
 // before anything is looked at, not answered as if the restriction held.
-constexpr uint64_t kFsoptRestrictedLookup = kFsoptNoFollowAny | kFsoptResolveBeneath;
+constexpr uint64_t kFsoptRestrictedLookup = kFsoptResolveBeneath;
 
 // Whether the caller may write the file, by the guest's owner and mode of it (the host's
 // say nothing: every guest user is the one host user).
@@ -1025,6 +1031,15 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       if ((e = fd_guest_path(static_cast<int>(a[0]), gpath))) { *out = Sys::fail(e); return true; }
       *out = (e = path::chdir(gpath)) ? Sys::fail(e) : Sys::ok();
       return true;
+    // The calling thread's own working directory; fd -1 gives it the process's again.
+    case B___pthread_chdir:
+      *out = (e = path::chdir(gstr(a[0]), true)) ? Sys::fail(e) : Sys::ok();
+      return true;
+    case B___pthread_fchdir:
+      if (static_cast<int>(a[0]) == -1) { path::thread_cwd_clear(); *out = Sys::ok(); return true; }
+      if ((e = fd_guest_path(static_cast<int>(a[0]), gpath))) { *out = Sys::fail(e); return true; }
+      *out = (e = path::chdir(gpath, true)) ? Sys::fail(e) : Sys::ok();
+      return true;
     case B_pipe: {
       int fds[2];
       if (pipe(fds) != 0) { *out = Sys::fail(d::err(errno)); return true; }
@@ -1132,8 +1147,17 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       }
       bool isat = n == B_getattrlistat;
       uint64_t opts = isat ? a[5] : a[4];
-      if ((e = at(isat ? static_cast<int64_t>(a[0]) : d::AT_FDCWD_, a[isat ? 1 : 0], !(opts & 1), hp, gpath))) { *out = Sys::fail(e); return true; }
-      *out = do_getattrlist(hp, gpath, a[isat ? 2 : 1], a[isat ? 3 : 2], a[isat ? 4 : 3], opts);
+      const char* gpth = gstr(a[isat ? 1 : 0]);
+      if (!gpth) { *out = Sys::fail(d::EFAULT_); return true; }
+      size_t len = strlen(gpth);
+      // A path that ends in a slash names a directory: a link there must be followed (and
+      // fails with ELOOP under "/.nofollow/" or FSOPT_NOFOLLOW_ANY).
+      const bool dir_only = len > 0 && gpth[len - 1] == '/';
+      const bool follow = dir_only || !(opts & (kFsoptNoFollow | kFsoptNoFollowAny));
+      const bool no_links = (opts & kFsoptNoFollowAny) != 0;
+      if ((e = at_path(isat ? static_cast<int64_t>(a[0]) : d::AT_FDCWD_, gpth, follow, hp,
+                       gpath, no_links))) { *out = Sys::fail(e); return true; }
+      *out = do_getattrlist(hp, gpath, a[isat ? 2 : 1], a[isat ? 3 : 2], a[isat ? 4 : 3], opts, -1, dir_only);
       return true;
     }
     case B_setattrlist: case B_setattrlistat: case B_fsetattrlist: {
@@ -1167,7 +1191,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       // anything else is ENOTDIR (the resolver drops the slash).
       size_t len = strlen(name);
       const bool dir_only = len > 0 && name[len - 1] == '/';
-      const bool follow = dir_only || !(opts & kFsoptNoFollow);
+      bool follow = dir_only || !(opts & (kFsoptNoFollow | kFsoptNoFollowAny));
       // A relative path starts from a directory: a descriptor of anything else is ENOTDIR,
       // before ".." could make a sibling's name of the file's own.
       if (name[0] != '/' && static_cast<int32_t>(dirfd) != d::AT_FDCWD_) {
@@ -1175,7 +1199,10 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         if (fstat(static_cast<int>(dirfd), &ds) != 0) { *out = Sys::fail(d::EBADF_); return true; }
         if (!S_ISDIR(ds.st_mode)) { *out = Sys::fail(d::ENOTDIR_); return true; }
       }
-      if ((e = at_path(dirfd, name, follow, hp))) { *out = Sys::fail(e); return true; }
+      // FSOPT_NOFOLLOW_ANY refuses a link anywhere in the path, not only in the last
+      // component: the resolver answers ELOOP for one in the middle.
+      const bool no_links = (opts & kFsoptNoFollowAny) != 0;
+      if ((e = at_path(dirfd, name, follow, hp, nullptr, no_links))) { *out = Sys::fail(e); return true; }
       if (d::is_macos_sealed_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
       // The file itself, held from here to the last change (do_setattrlist).
       int held = open(hp, O_PATH | O_CLOEXEC | (follow ? 0 : O_NOFOLLOW) | (dir_only ? O_DIRECTORY : 0));
@@ -1341,7 +1368,8 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       } else {
         if ((e = path::resolve(gstr(a[0]), !(a[5] & 1), hp))) { *out = Sys::fail(e); return true; }
         if (d::is_macos_sealed_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
-        r = setxattr(hp, nm, gp<void>(a[2]), a[3], 0);
+        r = (a[5] & 1) ? lsetxattr(hp, nm, gp<void>(a[2]), a[3], 0)
+                       : setxattr(hp, nm, gp<void>(a[2]), a[3], 0);
       }
       *out = (r < 0 && (errno == ENOTSUP || errno == EOPNOTSUPP)) ? Sys::ok() : host(r);
       return true;
@@ -1354,9 +1382,10 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         if (d::is_macos_sealed_fd(static_cast<int>(a[0]))) { *out = Sys::fail(d::EROFS_); return true; }
         r = fremovexattr(static_cast<int>(a[0]), nm);
       } else {
-        if ((e = path::resolve(gstr(a[0]), true, hp))) { *out = Sys::fail(e); return true; }
+        // (path, name, options): XATTR_NOFOLLOW 0x1 asks for the link itself.
+        if ((e = path::resolve(gstr(a[0]), !(a[2] & 1), hp))) { *out = Sys::fail(e); return true; }
         if (d::is_macos_sealed_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
-        r = removexattr(hp, nm);
+        r = (a[2] & 1) ? lremovexattr(hp, nm) : removexattr(hp, nm);
       }
       if (r < 0 && (errno == ENODATA || errno == ENOTSUP || errno == EOPNOTSUPP)) { *out = Sys::fail(d::ENOATTR_); return true; }
       *out = host(r);

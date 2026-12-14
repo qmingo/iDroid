@@ -32,6 +32,7 @@ add_executable(ikernel
   kernel/bsd_net.cpp
   kernel/bsd_if.cpp
   kernel/bsd_misc.cpp
+  kernel/fileport.cpp
   kernel/codesign.cpp
   kernel/mach.cpp
   kernel/mig.cpp

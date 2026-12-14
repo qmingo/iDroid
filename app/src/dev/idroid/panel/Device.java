@@ -54,15 +54,20 @@ enum Device {
             new long[] {40094L, 2415919104L, 8053063680L},
             new long[] {14_487_942_246L, 6_388_701_698L, 10_000_000L, 10_000_000L, 300_000_000L},
             50_000_000_000L, 1488f / 2266f, 1488),
-    /** MacBook Air (M1, J313AP). Universal macOS 27.2.1 (26B131) IPSW with OS cryptex. */
+    /** MacBook Air (M1, J313AP). Universal macOS 27.2.1 (26B131) IPSW with OS and App cryptexes. */
     MAC("MacBookAir10,1", "MacBook Air", "Mac", "macOS", "27.2.1", "26B131", "mac",
             "https://updates.cdn-apple.com/2026FallFCS/c202a724-db7e-4d56-917b-110aa0226507/"
                     + "UniversalMac_27.2.1_26B131_Restore.ipsw",
             25595954706L,
-            new String[] {"Firmware/all_flash/DeviceTree.j313ap.im4p", "141-12293-176.dmg.aea", "141-12228-174.dmg.aea"},
-            // The tree inflates to 43208 bytes, the size fwprep checks.
-            new long[] {43125L, 2415919104L, 11274289152L},
-            new long[] {18_000_000_000L, 6_388_701_698L, 10_000_000L, 10_000_000L, 300_000_000L},
+            new String[] {
+                    "Firmware/all_flash/DeviceTree.j313ap.im4p",
+                    "141-12233-179.dmg",
+                    "141-12293-176.dmg.aea",
+                    "141-12228-174.dmg.aea"
+            },
+            // The tree inflates to 43208 bytes and the App cryptex (141-12233-179.dmg) to 54525952 bytes.
+            new long[] {43125L, 32865328L, 2415919104L, 11274289152L},
+            new long[] {18_000_000_000L, 6_440_000_000L, 10_000_000L, 10_000_000L, 300_000_000L},
             65_000_000_000L, 16f / 9f, 1920);
 
     /** The model, as fwprep's `-device` takes it, and what the guide calls the device and its system. */
@@ -155,7 +160,8 @@ enum Device {
     static int[] macPanelGeometry(Context c) {
         android.util.DisplayMetrics dm = new android.util.DisplayMetrics();
         android.hardware.display.DisplayManager dman = c.getSystemService(android.hardware.display.DisplayManager.class);
-        android.view.Display disp = dman != null ? dman.getDisplay(android.view.Display.DEFAULT_DISPLAY) : null;
+        android.view.Display disp = MacExternalDisplay.pickBootDisplay(c);
+        if (disp == null && dman != null) disp = dman.getDisplay(android.view.Display.DEFAULT_DISPLAY);
         if (disp != null) disp.getRealMetrics(dm);
         else dm = c.getResources().getDisplayMetrics();
         int w = Math.max(dm.widthPixels, dm.heightPixels);

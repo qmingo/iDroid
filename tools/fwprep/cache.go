@@ -4,7 +4,9 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"flag"
 	"fmt"
 	"os"
@@ -46,13 +48,20 @@ type codePatch struct {
 	addr        uint64
 	expect      []uint32
 	words       []uint32
-	keepWithGPU bool // stay patched even when GPU is active (not written to idroid-restore)
+	sum         string // the SHA-256, in hex, of the bytes that words replaces
+	keepWithGPU bool   // stay patched even when GPU is active (not written to idroid-restore)
 }
 
 func branch(from, to uint64) uint32 { return 0x14000000 | uint32(((to-from)>>2)&0x3FFFFFF) }
 
+// cbz64 is `cbz xN, to` at from (to within 1 MiB).
+func cbz64(from uint64, n uint32, to uint64) uint32 {
+	return 0xB4000000 | uint32(((to-from)>>2)&0x7FFFF)<<5 | n&0x1F
+}
+
 // Code patches, by unslid address (a patch already made is left; expect, where given, is
-// what must be there otherwise). New ones go here; `fwprep cache -patch-only` adds them to
+// what must be there otherwise, and so is what sum is of: the way to check the firmware's
+// instructions without having them here). New ones go here; `fwprep cache -patch-only` adds them to
 // a prepared cache.
 var codePatches = []codePatch{
 	// QuartzCore: no Metal device exists, so the window server composites in software.
@@ -63,6 +72,39 @@ var codePatches = []codePatch{
 	{addr: 0x184301BB4, expect: []uint32{0xD503237F}, words: []uint32{branch(0x184301BB4, 0x1846713D8)}},
 	// CAMetalContextCreate() waits 30 s for an IOAcceleratorES service: return NULL at once.
 	{addr: 0x1846BA540, words: []uint32{0xD2800000, 0xD65F03C0}},
+	// PencilKit: +[PKMetalResourceHandler sharedResourceHandlerWithDevice:] makes a handler
+	// even for a nil device, and the handler's block then builds its compute pipelines from
+	// functions a nil device never made: Metal aborts on "computeFunction must not be nil".
+	// Without a GPU that is every app that shows PencilKit's canvas: opening a picture in
+	// Files (Preview's markup) ends the app. The method is objc_direct: callers bl to it
+	// with no selector, so x0 is the class and x1 the device (it retains x1, then
+	// objc_opt_self's x0). Its pacibsp (a no-op with the keys off) becomes
+	// cbz x1 to -[PKSelectionView editingInteractionConfiguration], whose body is
+	// mov x0, #0; ret: no device, no handler. A device goes on as before, so where the GPU's
+	// host runs nothing is put back.
+	{addr: 0x1CADFADFC, expect: []uint32{0xD503237F}, words: []uint32{cbz64(0x1CADFADFC, 1, 0x1CAE33654)}},
+	// CA::OGL::Context::push_surface asserts (ogl-context.cpp:1309) on a surface missing from
+	// the context's lists; the software context's IOSurface wrapper never adds its surface
+	// (the Metal one does), which ends backboardd at the app-to-home zoom. The not-found
+	// branch adds it instead (mov x0, x21; mov x1, x20; bl Context::add_surface; b found).
+	// Harmless where Metal runs: only a surface that used to assert goes this way.
+	{addr: 0x18434F8C4, sum: "f783863af5fa4cb48aa0e3fcba49ef2d8018c10b258a43a90c3eccf467d8e7c6",
+		words: []uint32{0xAA1503E0, 0xAA1403E1, 0x9402997F, branch(0x18434F8D0, 0x18434F8FC)}},
+	// NeutrinoCore: -[NUDevice_iOS _newRendererWithOptions:error:] asserts "Software renderer
+	// is unsupported" without a Metal device (SBRendererService: black wallpaper; widget
+	// renderers). Its failing branch returns [[NUSoftwareRenderer alloc] initWithOptions:]
+	// instead (a NURenderer over a software_renderer CIContext): adrp/ldr the class from the
+	// superref at 0x1E16A4FF0, bl objc_alloc, mov x2, x19, bl initWithOptions:, b to the
+	// Metal branch's tail.
+	{addr: 0x1BFA6F470, sum: "ce774756cd4460c0715aaca6b741e78a0cf8531e26db1b27cf893ed8ec1a56c6",
+		words: []uint32{0xB010E1A8, 0xF947F900, 0x941A8FDA, 0xAA1303E2, 0x94173010, branch(0x1BFA6F484, 0x1BFA6F44C)}},
+	// CoreImage: -[CIContext initWithOptions:] without a Metal device falls back to the GL
+	// context (nil on iOS 27): make it the CPU one (CI::SWContext) instead, and drop the nil
+	// exit for "GLES 3 but no Metal".
+	{addr: 0x1A59AD2A8, sum: "ea1794906f8138adfa4c443d8d0d618e1c5f49a2cbbfbe613433a9ff0e4beca6",
+		words: []uint32{0x949AE3BA}}, // bl internalSWContextWithOptions:
+	{addr: 0x1A59AD100, sum: "e6e0c83a03401f664e9075aeed341daf28fddc1292b8a5d2bb47827196dc7c65",
+		words: []uint32{0xD503201F}}, // tbz -> nop
 }
 
 var le = binary.LittleEndian
@@ -201,6 +243,8 @@ func rewriteTpidrro(b []byte, m mapping) int {
 // LDAPR (RCpc, Armv8.3) becomes LDAR, whose ordering is stronger, only for a host without
 // RCpc (Options.Ldar): on one that has it LDAR would be the slower. The cache has some
 // 166,000 of them.
+// A host without LSE2 (Options.NoLse2) gets one check in each copy of objc_msgSend: see
+// emptySlotCheck.
 // Only instruction sections are looked at: the cache's executable mappings also hold
 // strings and constants, which a pattern of 19 fixed bits would match now and then.
 const (
@@ -248,7 +292,51 @@ const (
 	ldaprMask      = 0x3FFFFC00
 	ldapr          = 0x38BFC000 // LDAPR{B,H} Wt/Xt, [Xn] (size in bits 31:30)
 	ldar           = 0x08DFFC00 // LDAR{B,H} Wt/Xt, [Xn]
+	bucketLoad     = 0xA8FF25B1 // LDP X17, X9, [X13], #-16
+	bucketCompare  = 0xEB01013F // CMP X9, X1
+	bucketSign     = 0xCA01014A // EOR X10, X10, X1
+	branchCondMask = 0xFF00001F
+	branchNE       = 0x54000001 // B.NE label
+	cbzX9          = 0xB4000009 // CBZ X9, label
 )
+
+// emptySlotCheck is what the word at off becomes on a host without LSE2, or 0 where it stays.
+// A method cache's entry is 16 bytes, the method's address and its selector. libobjc fills an
+// empty one with a single STP, and objc_msgSend and its kin read it with a single LDP, with no
+// lock: that needs the 16 bytes to be seen whole, which only LSE2 (Armv8.4) promises. Without
+// it the new selector can be read with the old address, 0, and the call jumps there.
+//
+//	    ldp  x17, x9, [x13], #-16
+//	    cmp  x9, x1
+//	    b.ne next
+//	hit: eor x10, x10, x1    <- becomes cbz x17, miss
+//	    ...
+//	next: cbz x9, miss
+//
+// The EOR is the first half of the value that checks the address's signature. Those checks are
+// in their plain forms (plainPauth), so nothing uses it. The function's second loop branches
+// back to hit, so one check does for both. An address read with no selector goes to miss as it
+// is, and _cache_getImp has such a check of its own. start and end are the section's.
+func emptySlotCheck(b []byte, off, start, end uint64) uint32 {
+	if le.Uint32(b[off:]) != bucketSign || off < start+12 ||
+		le.Uint32(b[off-12:]) != bucketLoad || le.Uint32(b[off-8:]) != bucketCompare {
+		return 0
+	}
+	target := func(at uint64, w uint32) uint64 { return at + uint64(int64(int32(w<<8)>>13)*4) } // imm19
+	bne := le.Uint32(b[off-4:])
+	if bne&branchCondMask != branchNE {
+		return 0
+	}
+	next := target(off-4, bne)
+	if next < start || next+4 > end {
+		return 0
+	}
+	cbz := le.Uint32(b[next:])
+	if cbz&branchCondMask != cbzX9 {
+		return 0
+	}
+	return cbz64(off, 17, target(next, cbz))
+}
 
 // plainLdapr is LDAPR's LDAR, or 0 where w is no LDAPR.
 func plainLdapr(w uint32) uint32 {
@@ -379,6 +467,9 @@ func rewriteCode(b []byte, m mapping, o Options) int {
 					}
 					if p == 0 && o.Ldar {
 						p = plainLdapr(w)
+					}
+					if p == 0 && o.NoLse2 {
+						p = emptySlotCheck(b, off, from, from+ssize)
 					}
 					if p != 0 {
 						le.PutUint32(b[off:], p)
@@ -653,6 +744,9 @@ func applyCodePatches(b []byte) (int, error) {
 						return 0, fmt.Errorf("patch at %#x: found %#x, not %#x", p.addr, have, w)
 					}
 				}
+				if have := sha256.Sum256(b[off : off+uint64(len(p.words))*4]); p.sum != "" && hex.EncodeToString(have[:]) != p.sum {
+					return 0, fmt.Errorf("patch at %#x: not the code it was made for", p.addr)
+				}
 				todo = append(todo, located{p, off})
 			}
 			done++
@@ -676,24 +770,30 @@ func applyCodePatches(b []byte) (int, error) {
 type Options struct {
 	Ldar    bool // LDAPR to LDAR: for a host without RCpc
 	NoPauth bool // XPACI to NOP, the stubs' BRAA to BR: for a host without PAuth
+	NoLse2  bool // objc_msgSend checks for an entry read in halves: for a host without LSE2
 }
 
 // HostOptions are the options for the machine fwprep runs on (the phone, when the app
 // installs the firmware). Elsewhere (a Mac preparing a cache for a device) they are the
 // defaults, which suit a host with every feature.
 func HostOptions() Options {
-	// The phone's build is GOOS=android, which "linux" does not match: NoPauth looks for
-	// both. Ldar is left as it was, so that this changes nothing on a phone with PAuth.
-	linux := runtime.GOOS == "linux" || runtime.GOOS == "android"
+	return hostOptions(runtime.GOOS, runtime.GOARCH, hostHWCap)
+}
+
+func hostOptions(goos, goarch string, hwcap func(uint64) bool) Options {
+	linux := goos == "linux" || goos == "android"
+	arm64 := goarch == "arm64"
 	return Options{
-		Ldar:    runtime.GOOS == "linux" && runtime.GOARCH == "arm64" && !hostHWCap(hwcapLRCPC),
-		NoPauth: linux && runtime.GOARCH == "arm64" && !hostHWCap(hwcapPACA),
+		Ldar:    linux && arm64 && !hwcap(hwcapLRCPC),
+		NoPauth: linux && arm64 && !hwcap(hwcapPACA),
+		NoLse2:  linux && arm64 && !hwcap(hwcapUSCAT),
 	}
 }
 
 const (
 	atHWCap    = 16
 	hwcapLRCPC = 1 << 15
+	hwcapUSCAT = 1 << 25 // LSE2
 	hwcapPACA  = 1 << 30
 )
 
@@ -978,6 +1078,7 @@ func cacheCmd(args []string) error {
 	o := HostOptions()
 	fl.BoolVar(&o.Ldar, "ldar", o.Ldar, "rewrite LDAPR to LDAR, for a device without RCpc (the default on such a device)")
 	fl.BoolVar(&o.NoPauth, "nopauth", o.NoPauth, "rewrite XPACI and the stubs' BRAA, for a device without PAuth (the default on such a device)")
+	fl.BoolVar(&o.NoLse2, "nolse2", o.NoLse2, "make objc_msgSend check for a method cache's entry read in halves, for a device without LSE2 (the default on such a device)")
 	fl.Parse(args)
 	if fl.NArg() != 1 || (*from != "" && *patchOnly) {
 		usage()

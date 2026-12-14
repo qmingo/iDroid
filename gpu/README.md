@@ -1,5 +1,9 @@
 # Hardware rendering
 
+The app uses CPU rendering on Android 10. The GPU host needs Android 11 or later.
+On Android 11 the display link assigns each live buffer an ID until the reader removes it.
+On Android 12 and later it uses the platform buffer IDs.
+
 iOS draws with Metal. Here Metal's commands are carried out by the Android device's GPU
 through Vulkan, with [reims-vgpu](https://github.com/steelbrain/reims-vgpu) (a
 paravirtual Metal device made for macOS guests) doing both ends of it:
@@ -193,8 +197,26 @@ system anew (the frame log through `files/ikernel.args`, for that boot), and the
 two read the app's log and processes.
 
 `drag.sh` prints ikernel's swaps a second and the frames on the glass. It needs root on
-the phone, and its coordinates are one phone's. On that phone (120 Hz) a page drag shows
-100 to 108 frames a second and a scroll in Settings 111.
+the phone, and its coordinates are one phone's. It saves overlapping snapshots of the
+panel layer's SurfaceFlinger timestamps in `build/gpu/latency.txt`. Run
+`python3 gpu/perf/present.py build/gpu/latency.txt` to measure them again. The rate is
+the number of intervals from the first new frame to the last divided by their span,
+including stops between swipes. The first presentation of a ready buffer counts once,
+as does a refresh. A changing period or a lost window invalidates the run. This measures
+presentation cadence. Timing from finger down to lift also needs the input timestamps.
+
+For a sustained 120 Hz check, keep the app in front, confirm the actual period in each
+snapshot (about 8.33 ms) and keep the same guest size and scale across builds. Record the
+temperature at both ends. Compare a drag between pages separately from a drag past the
+first page, where Today and its widgets also appear.
+
+On Android 12 and later, a phone's single-finger drag past touch slop can wait for
+SurfaceFlinger to commit the preceding buffer. Only the display listener waits, for
+at most one refresh, when the guest and display rates match at 90 Hz or above. Each
+move renews this policy for 40 ms without extending a pending wait. A flick at lift
+gets the existing half-refresh limit. A new touch or another finger cancels the wait.
+Compare ready-to-present time as well as frame rate when testing the policy. That
+interval excludes the input, guest and rendering work before the buffer became ready.
 
 Things that make the numbers lie: a system just booted (busy for minutes); a warm phone
 (it holds its processors' clocks down); a vendor that caps the refresh rate (MIUI: 60 Hz
@@ -213,6 +235,18 @@ command buffer completes, so it takes about a second of every second at any fram
 `--no-frame-hint` runs the host with no performance hint session
 (`gpu/host/frame_hint.hpp`), which keeps the CPUs of the host's threads fast while frames run
 long: compare the two on a phone whose governor holds its CPUs slow.
+
+`gpu-host --env M2V_TRACE_PASSES=16` samples one in 16 Metal command buffers. The
+`m2v-passes` line on retirement gives CPU recording, commit, scheduling and retirement
+times, GPU start and duration, then render encoders (`R`) and compute dispatches (`C`).
+Times are in nanoseconds. Without calibrated command-buffer timestamps, `start=? ns=?`
+leaves the per-pass durations available from their own query pairs. A missing pair
+shows `?` for that interval. Each colour lists its slot, texture index, format, storage,
+Metal load and store, then initial Vulkan load and store numbers. For example
+`DontCare+DontCare>1+0~6@0` means clear and initially store, final discard mask 0x6
+(slots 1 and 2), no interruptions. The mask and interruption count apply to the whole
+render encoder. Each interval includes preceding GPU stalls. A sample fits 256 intervals
+and reports truncation. Leave the variable unset for frame-rate comparisons.
 
 `--trace-draws` is `--trace` with each render pass opened up: the fragment function of
 every pipeline the pass sets, with `*N` for the draws made with it, the scissors, the
@@ -275,6 +309,15 @@ active), emitting an explicit load-to-first-read `BY_REGION` barrier, and using 
 two-subpass own-inputs `VkRenderPass` on Qualcomm proprietary drivers for single-sample
 passes with ≥ 1 colour attachment to avoid an Adreno FlexRender direct-mode vs. GMEM
 split bug (which also affects `VK_KHR_dynamic_rendering_local_read`).
+
+An uninterrupted colour pass with a stored output can omit the final write-back of
+cleared `Memoryless` scratch colours whose Metal store is `DontCare`. In the render
+pass object path, the first drawing subpass can record into a secondary command buffer.
+This lets the primary choose compatible stores after the draws. A barrier or copy that
+interrupts rendering forces the original stores before the next load. The initial zero
+clear, subpass ordering and load-to-read dependency stay in place. Late stores, queries,
+depth or stencil, additional planes, resolves, multisampling and layered rendering keep
+their stores. The dynamic rendering path is unchanged.
 
 For ARM Mali drivers that report `VK_EXT_robustness2::nullDescriptor` (tested on
 Mali-G715 `v1.r54p3` / Pixel 9a and Mali-G2 Ultra NX `v1.r56p0` / MT6995),

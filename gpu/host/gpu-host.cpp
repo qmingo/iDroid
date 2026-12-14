@@ -46,6 +46,7 @@
 #include <sys/resource.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stddef.h>
@@ -76,6 +77,7 @@
 #include <string_view>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "reims_graphics_wire.h"
@@ -291,6 +293,10 @@ struct GpuPerf {
   int p_cpus = 0;
   cpu_set_t p_mask{};
   std::mutex lock;  // one look at /proc at a time
+  // Under lock: each thread already given render priority, by the name it had: a thread whose
+  // TID the kernel gives to another is not mistaken for the one that had it.
+  std::unordered_map<int32_t, std::string> boosted_;
+  std::chrono::steady_clock::time_point placed_at_{};  // under lock: the last full scan
 
   void init() {
     // Detect P-cores (all clusters faster than the lowest-frequency efficiency cluster).
@@ -357,21 +363,35 @@ struct GpuPerf {
     }
   }
 
-  void boost_tid(int32_t tid, int nice_val, bool pin_p) {
-    setpriority(PRIO_PROCESS, static_cast<id_t>(tid), nice_val);
-    if (pin_p && has_p_cores) sched_setaffinity(tid, sizeof p_mask, &p_mask);
+  // Whether the thread took the whole placement: a process Android has restricted to another
+  // CPU set can refuse the affinity, and a refusal is retried by the next scan.
+  bool boost_tid(int32_t tid, int nice_val, bool pin_p) {
+    bool placed = setpriority(PRIO_PROCESS, static_cast<id_t>(tid), nice_val) == 0;
+    if (pin_p && has_p_cores)
+      placed = sched_setaffinity(tid, sizeof p_mask, &p_mask) == 0 && placed;
+    return placed;
   }
 
   // Each thread of this process whose work is a frame's: its window draw, its submissions and
-  // their completions. Never "reims-vgpu.grap": Linux truncates a thread's comm to 15 bytes, so
-  // the background shader compile pool ("reims-vgpu.graphics-compile-0..3") shares that prefix
-  // and is no part of a frame.
+  // their completions, its service thread and its display relay. Never "reims-vgpu.grap": Linux
+  // truncates a thread's comm to 15 bytes, so the background shader compile pool
+  // ("reims-vgpu.graphics-compile-0..3") shares that prefix and is no part of a frame.
+  // QueueCreate bursts call this often: a full scan waits 500 ms after the last (the first
+  // always scans), and a thread it has placed is not placed again unless its TID now names
+  // another thread.
   void apply_placement() {
     std::lock_guard<std::mutex> hold(lock);
+    const auto now = std::chrono::steady_clock::now();
+    if (!placed_at_.time_since_epoch().count() || now - placed_at_ >= std::chrono::milliseconds(500))
+      placed_at_ = now;
+    else
+      return;
+    std::unordered_set<int32_t> live;
     if (DIR* d = opendir("/proc/self/task")) {
       while (dirent* e = readdir(d)) {
         if (e->d_name[0] < '0' || e->d_name[0] > '9') continue;
         int32_t tid = static_cast<int32_t>(atoi(e->d_name));
+        live.insert(tid);
         char path[96], comm[64] = {};
         snprintf(path, sizeof path, "/proc/self/task/%d/comm", tid);
         int fd = open(path, O_RDONLY | O_CLOEXEC);
@@ -380,11 +400,17 @@ struct GpuPerf {
         close(fd);
         if (n <= 0) continue;
         if (strncmp(comm, "reims-vgpu.wind", 15) == 0 || strncmp(comm, "m2v-submit", 10) == 0 ||
-            strncmp(comm, "m2v-complete", 12) == 0)
-          boost_tid(tid, -8, true);
+            strncmp(comm, "m2v-complete", 12) == 0 || strncmp(comm, "gpu-service", 11) == 0 ||
+            strncmp(comm, "display-link", 12) == 0) {
+          auto it = boosted_.find(tid);
+          if (it != boosted_.end() && it->second == comm) continue;
+          if (boost_tid(tid, -8, true)) boosted_[tid] = comm;
+        }
       }
       closedir(d);
     }
+    for (auto it = boosted_.begin(); it != boosted_.end();)
+      if (live.count(it->first)) ++it; else it = boosted_.erase(it);
   }
 };
 
@@ -440,7 +466,7 @@ struct Client {
   uint64_t wakes = 0;
   std::condition_variable wakes_changed;  // guarded by Host::lock_: wakes, closed, or calls == 0
   // A second's command buffers, for the log: how many completed, and the GPU's time for them.
-  uint64_t gpu_buffers = 0, gpu_ns = 0, gpu_longest_ns = 0, gpu_first_ns = 0, gpu_last_ns = 0;
+  uint64_t gpu_buffers = 0, gpu_ns = 0, gpu_longest_ns = 0, gpu_first_ns = 0;
   // The delivery of completions, as the record's own times say: from the GPU ending a command
   // buffer to this process reading its completion record. 1 ms buckets to 255, the rest in the
   // last one: the distribution says whether the wait is the GPU or the delivery.
@@ -916,6 +942,7 @@ class Host {
   // queues' rings (RgfxAccelerator::queueInterrupt), which wakes a process's completion thread
   // for a ring whose producer moved and that holds records the process has not taken.
   void service_loop() {
+    pthread_setname_np(pthread_self(), "gpu-service");
     {
       int32_t tid = static_cast<int32_t>(syscall(SYS_gettid));
       perf_.boost_tid(tid, -8, true);
@@ -949,7 +976,7 @@ class Host {
             std::lock_guard<std::mutex> hold(present_lock_);
             auto pending = copies_.find(h.seqno);
             if (pending != copies_.end()) {
-              pending->second = true;
+              pending->second = CopyState::kDrawn;
               copy_changed_.notify_all();
             }
             continue;
@@ -1295,16 +1322,20 @@ class Host {
     std::vector<uint8_t> reply;
     post(bytes_of(close), RGFX_EVT_COMPLETE, &reply);
     const uint32_t status = status_of(reply);
+    if (status != RGFX_STATUS_OK)
+      say("context %u: its close was answered %u", c.context, status);
+    // Once the device has answered, OpenContext and ResourceIds can reuse the slots
+    // and chunks even while the detached blocks are still waiting to be cleared.
+    {
+      std::lock_guard<std::mutex> hold(lock_);
+      rgfxIdChunksHand(id_owners_, RGFX_RESOURCE_ID_SMALL_CHUNKS, &c, nullptr);
+      rgfxContextSlotsGive(slots_, c.first_unit, c.units);
+      c.has_context = false;
+    }
     if (!blocks.empty()) {
       std::lock_guard<std::mutex> reclaim(blocks_lock_);
       for (const auto& [offset, bytes] : blocks) give_block(offset, bytes);
     }
-    if (status != RGFX_STATUS_OK)
-      say("context %u: its close was answered %u", c.context, status);
-    std::lock_guard<std::mutex> hold(lock_);
-    rgfxIdChunksHand(id_owners_, RGFX_RESOURCE_ID_SMALL_CHUNKS, &c, nullptr);
-    rgfxContextSlotsGive(slots_, c.first_unit, c.units);
-    c.has_context = false;
     VERBOSE("context %u closed (%zu queues, %zu blocks)", c.context, queues.size(), blocks.size());
   }
 
@@ -2240,6 +2271,15 @@ class Host {
   // its command buffers' encoders and draws, counted for the second's line of the log. The
   // ring's producer is where a record ends, so a look begins where the last one ended.
   void note_posted(Client& c, Queue& q) {
+    // Keep the decision outside the op loop. The normal -v scan needs neither
+    // the trace's snapshot nor its per-op formatting and texture lookups.
+    if (g_trace) scan_posted<true>(c, q);
+    else scan_posted<false>(c, q);
+  }
+
+  template <bool trace>
+  void scan_posted(Client& c, Queue& q) {
+    const bool trace_draws = trace && g_trace_draws;
     volatile uint8_t* ring = region_ + q.create.submit_offset;
     const uint64_t data = q.create.submit_data_size;
     const uint64_t producer = load64(ring + kProducer);
@@ -2249,41 +2289,44 @@ class Host {
     }
     static constexpr size_t kPostedScratchCap = 256u << 10;
     for (uint64_t at = q.posted_seen; at + 8 <= producer;) {
+      const uint8_t* entry = const_cast<uint8_t*>(ring + RGFX_RING_HEADER_SIZE + at % data);
       uint32_t words[2];
-      memcpy(words, const_cast<uint8_t*>(ring + RGFX_RING_HEADER_SIZE + at % data), sizeof words);
+      memcpy(words, entry, sizeof words);
       if (words[1] < 8 || words[1] % 8 || words[1] > data - at % data || words[1] > producer - at) break;
       // A command buffer, in the ring or (too large for it) in a block the ring's record names.
-      std::vector<uint8_t> large_record;
-      auto take_record = [&](size_t len) -> std::vector<uint8_t>& {
-        std::vector<uint8_t>& dst = len <= kPostedScratchCap ? posted_scratch_ : large_record;
-        dst.resize(len);
-        return dst;
-      };
-      std::vector<uint8_t>* rec_ptr = nullptr;
+      const uint8_t* bytes = nullptr;
+      size_t length = 0;
       uint64_t seqno = 0;
-      bool whole = false;
       if (words[0] == RGFX_CMD_COMMAND_BUFFER && words[1] >= sizeof(RgfxCommandBuffer)) {
-        rec_ptr = &take_record(words[1]);
-        memcpy(rec_ptr->data(), const_cast<uint8_t*>(ring + RGFX_RING_HEADER_SIZE + at % data), words[1]);
-        RgfxMsgHeader mh;
-        memcpy(&mh, rec_ptr->data(), sizeof mh);
-        seqno = mh.seqno;
-        whole = true;
+        bytes = entry;
+        length = words[1];
       } else if (words[0] == RGFX_CMD_COMMAND_BUFFER_IN_REGION && words[1] >= sizeof(RgfxCommandBufferInRegion)) {
         RgfxCommandBufferInRegion ref;
-        memcpy(&ref, const_cast<uint8_t*>(ring + RGFX_RING_HEADER_SIZE + at % data), sizeof ref);
+        memcpy(&ref, entry, sizeof ref);
         seqno = ref.header.seqno;
         if (ref.byte_length >= sizeof(RgfxCommandBuffer) && ref.byte_length <= (64u << 20) &&
             ref.region_offset <= size_ && ref.byte_length <= size_ - ref.region_offset) {
-          rec_ptr = &take_record(ref.byte_length);
-          memcpy(rec_ptr->data(), const_cast<uint8_t*>(region_ + ref.region_offset), ref.byte_length);
-          whole = true;
+          bytes = const_cast<uint8_t*>(region_ + ref.region_offset);
+          length = ref.byte_length;
         }
       }
-      if (whole) {
-        const std::vector<uint8_t>& record = *rec_ptr;
+      if (bytes) {
+        // -v only counts tags. Copy each op header once, never its payload. Tracing also
+        // reads bodies, so keep the snapshot for it: the producer can reuse these bytes.
+        std::vector<uint8_t> large_record;
+        auto& record = length <= kPostedScratchCap ? posted_scratch_ : large_record;
+        if constexpr (trace) {
+          record.resize(length);
+          memcpy(record.data(), bytes, length);
+          bytes = record.data();
+          if (words[0] == RGFX_CMD_COMMAND_BUFFER) {
+            RgfxMsgHeader mh;
+            memcpy(&mh, bytes, sizeof mh);
+            seqno = mh.seqno;
+          }
+        }
         ++c.posted_buffers;
-        c.posted_bytes += record.size();
+        c.posted_bytes += length;
         std::string text;  // --trace: its encoders, and each render pass's first colour and draws
         std::string kernel;  // the compute encoder's, as last set
         uint32_t pass_draws = 0;
@@ -2293,15 +2336,15 @@ class Host {
           if (in_pass) text += ":" + std::to_string(pass_draws) + "d";
           in_pass = false, pass_draws = 0, pipeline_draws = 0;
         };
-        for (uint64_t o = sizeof(RgfxCommandBuffer); o + sizeof(RgfxOpHeader) <= record.size();) {
+        for (uint64_t o = sizeof(RgfxCommandBuffer); o + sizeof(RgfxOpHeader) <= length;) {
           RgfxOpHeader h;
-          memcpy(&h, record.data() + o, sizeof h);
+          memcpy(&h, bytes + o, sizeof h);
           // The op is the record's, whole: a length past it is a record cut short, and its
           // body is not read.
-          if (h.len < sizeof h || h.len % 8 || h.len > record.size() - o) break;
+          if (h.len < sizeof h || h.len % 8 || h.len > length - o) break;
           if (h.tag == 1) {
             ++c.passes;
-            if (g_trace) {
+            if constexpr (trace) {
               end_pass();
               in_pass = true;
               RgfxRenderPassDesc desc = {};
@@ -2322,17 +2365,17 @@ class Host {
                 if (k != kinds_.end() && k->second) kind = k->second;
               }
               char one[96];
-              if (g_trace_draws) {  // which texture: the low bits of its object, its format and kind
+              if (trace_draws) {  // which texture: the low bits of its object, its format and kind
                 snprintf(one, sizeof one, " #%llx/f%u%c", (unsigned long long)(color.texture_obj_id & 0xffff), format, kind);
                 text += one;
               }
-              snprintf(one, sizeof one, "%sR%ux%u/%c%c%s", g_trace_draws ? "" : " ", wh.first, wh.second,
+              snprintf(one, sizeof one, "%sR%ux%u/%c%c%s", trace_draws ? "" : " ", wh.first, wh.second,
                        color.load_action == 1 ? 'L' : color.load_action == 2 ? 'C' : '-',
                        color.store_action == 1 ? 'S' : color.store_action == 0 ? '-' : 'r',
                        desc.depth.texture_obj_id || desc.stencil.texture_obj_id ? "+ds" : "");
               text += one;
               // The pass's other colour attachments, each with its index.
-              for (uint32_t i = 1; g_trace_draws && i < desc.color_count && i < 8; i++) {
+              for (uint32_t i = 1; trace_draws && i < desc.color_count && i < 8; i++) {
                 RgfxRenderPassColorAttachment more = {};
                 if (h.len < sizeof h + sizeof desc + (i + 1) * sizeof more) break;
                 memcpy(&more, record.data() + o + sizeof h + sizeof desc + i * sizeof more, sizeof more);
@@ -2349,18 +2392,18 @@ class Host {
             }
           } else if (h.tag == 2) {
             ++c.computes;
-            if (g_trace) end_pass(), text += " C";
+            if (trace) end_pass(), text += " C";
           } else if (h.tag == 3) {
             ++c.blits;
-            if (g_trace) end_pass(), text += " B";
-          } else if (g_trace && (h.tag == 5 || h.tag == 6) && h.len >= sizeof h + 16) {
+            if (trace) end_pass(), text += " B";
+          } else if (trace && (h.tag == 5 || h.tag == 6) && h.len >= sizeof h + 16) {
             uint64_t body[2];
             memcpy(body, record.data() + o + sizeof h, sizeof body);
             char one[80];
             snprintf(one, sizeof one, " %s(%llx,%llu)", h.tag == 5 ? "signal" : "wait", (unsigned long long)body[0],
                      (unsigned long long)body[1]);
             end_pass(), text += one;
-          } else if (g_trace_draws && h.tag == RGFX_OP_RENDER_SET_RENDER_PIPELINE_STATE && h.len >= sizeof h + 8) {
+          } else if (trace_draws && h.tag == RGFX_OP_RENDER_SET_RENDER_PIPELINE_STATE && h.len >= sizeof h + 8) {
             // --trace-draws: the fragment function of each pipeline a pass sets, and how many
             // draws it had (the count follows the name of the one before).
             uint64_t id;
@@ -2370,7 +2413,7 @@ class Host {
             if (pass_draws != pipeline_draws) text += "*" + std::to_string(pass_draws - pipeline_draws);
             pipeline_draws = pass_draws;
             text += " {" + (it != names_.end() ? it->second : std::string("?")) + "}";
-          } else if (g_trace_draws && h.tag == RGFX_OP_RENDER_SET_FRAGMENT_TEXTURE && h.len >= sizeof h + 16) {
+          } else if (trace_draws && h.tag == RGFX_OP_RENDER_SET_FRAGMENT_TEXTURE && h.len >= sizeof h + 16) {
             uint64_t d[2];  // the texture, the index
             memcpy(d, record.data() + o + sizeof h, sizeof d);
             std::lock_guard<std::mutex> tracing(trace_lock_);
@@ -2382,14 +2425,14 @@ class Host {
                      it != sizes_.end() ? it->second.first : 0, it != sizes_.end() ? it->second.second : 0,
                      f != formats_.end() ? f->second : 0, k != kinds_.end() && k->second ? k->second : '?');
             text += one;
-          } else if (g_trace_draws && h.tag == RGFX_OP_RENDER_SET_SCISSOR_RECT && h.len >= sizeof h + 32) {
+          } else if (trace_draws && h.tag == RGFX_OP_RENDER_SET_SCISSOR_RECT && h.len >= sizeof h + 32) {
             uint64_t d[4];
             memcpy(d, record.data() + o + sizeof h, sizeof d);
             char one[96];
             snprintf(one, sizeof one, " s%llu,%llu+%llux%llu", (unsigned long long)d[0], (unsigned long long)d[1],
                      (unsigned long long)d[2], (unsigned long long)d[3]);
             text += one;
-          } else if (g_trace && h.tag == RGFX_OP_COMPUTE_SET_COMPUTE_PIPELINE_STATE && h.len >= sizeof h + 8) {
+          } else if (trace && h.tag == RGFX_OP_COMPUTE_SET_COMPUTE_PIPELINE_STATE && h.len >= sizeof h + 8) {
             // A compute encoder's kernel, the textures it is given and what it dispatches.
             uint64_t id;
             memcpy(&id, record.data() + o + sizeof h, sizeof id);
@@ -2397,7 +2440,7 @@ class Host {
             auto it = names_.find(id);
             kernel = it != names_.end() ? it->second : std::string("?");
             text += "[" + kernel + "]";
-          } else if (g_trace && h.tag == RGFX_OP_COMPUTE_SET_TEXTURE && h.len >= sizeof h + 16) {
+          } else if (trace && h.tag == RGFX_OP_COMPUTE_SET_TEXTURE && h.len >= sizeof h + 16) {
             uint64_t id;
             memcpy(&id, record.data() + o + sizeof h, sizeof id);
             std::lock_guard<std::mutex> tracing(trace_lock_);
@@ -2407,19 +2450,19 @@ class Host {
             snprintf(one, sizeof one, " t%ux%u/f%u", it != sizes_.end() ? it->second.first : 0,
                      it != sizes_.end() ? it->second.second : 0, f != formats_.end() ? f->second : 0);
             text += one;
-            if (g_trace_draws) {
+            if (trace_draws) {
               snprintf(one, sizeof one, "#%llx", (unsigned long long)(id & 0xffff));
               text += one;
             }
-          } else if (g_trace && h.tag == RGFX_OP_COMPUTE_SET_IMAGEBLOCK_WIDTH && h.len >= sizeof h + 16) {
+          } else if (trace && h.tag == RGFX_OP_COMPUTE_SET_IMAGEBLOCK_WIDTH && h.len >= sizeof h + 16) {
             uint64_t d[2];
             memcpy(d, record.data() + o + sizeof h, sizeof d);
             text += " block" + std::to_string(d[0]) + "x" + std::to_string(d[1]);
-          } else if (g_trace && h.tag == RGFX_OP_COMPUTE_SET_THREADGROUP_MEMORY_LENGTH && h.len >= sizeof h + 16) {
+          } else if (trace && h.tag == RGFX_OP_COMPUTE_SET_THREADGROUP_MEMORY_LENGTH && h.len >= sizeof h + 16) {
             uint64_t d[2];
             memcpy(d, record.data() + o + sizeof h, sizeof d);
             text += " mem" + std::to_string(d[0]);
-          } else if (g_trace && h.tag == RGFX_OP_COMPUTE_SET_BUFFERS && h.len >= sizeof h + 16) {
+          } else if (trace && h.tag == RGFX_OP_COMPUTE_SET_BUFFERS && h.len >= sizeof h + 16) {
             // The kernel's uniforms as the client has them now: the first few of each kernel.
             uint64_t d[2];
             memcpy(d, record.data() + o + sizeof h, sizeof d);
@@ -2443,7 +2486,7 @@ class Host {
               }
               say("uniforms of %s at index %llu:%s", kernel.c_str(), (unsigned long long)(d[0] + k), all.c_str());
             }
-          } else if (g_trace && (h.tag == RGFX_OP_COMPUTE_DISPATCH_THREADGROUPS || h.tag == RGFX_OP_COMPUTE_DISPATCH_THREADS) &&
+          } else if (trace && (h.tag == RGFX_OP_COMPUTE_DISPATCH_THREADGROUPS || h.tag == RGFX_OP_COMPUTE_DISPATCH_THREADS) &&
                      h.len >= sizeof h + 48) {
             uint64_t d[6];
             memcpy(d, record.data() + o + sizeof h, sizeof d);
@@ -2452,7 +2495,7 @@ class Host {
                      (unsigned long long)d[0], (unsigned long long)d[1], (unsigned long long)d[3], (unsigned long long)d[4]);
             text += one;
             ++c.dispatches;
-          } else if (g_trace && h.tag == 8) {
+          } else if (trace && h.tag == 8) {
             end_pass(), text += " ask";
           } else if (h.tag >= 4102 && h.tag <= 4113) {
             ++c.draws, ++pass_draws;
@@ -2461,7 +2504,7 @@ class Host {
           }
           o += h.len;
         }
-        if (g_trace) {
+        if constexpr (trace) {
           end_pass();
           char tail[40];
           snprintf(tail, sizeof tail, " (%zu bytes)", record.size());
@@ -2523,21 +2566,28 @@ class Host {
 
   // -v: once a second while a client's command buffers complete, how many did and how long
   // the GPU ran for them (as the device says: its clock's start and end of each).
+  //
+  // The window is the host's clock, as it is for the delivery above. The device's start and end
+  // say how long a buffer ran, not when this process read its completion, and the two can be far
+  // apart: an old submit reaped late, or the service thread catching up after a stall, hands over
+  // a start from well before. Latched from such a start the window is already past a second at its
+  // first sample, so the line fires at once on a handful of buffers and reports that buffer's age
+  // as the span it covers - "4 command buffers in 8079.96 s" for about a second of observing them.
   void note_gpu_time(Client& c, uint64_t start_ns, uint64_t end_ns) {
     if (!start_ns || end_ns < start_ns) return;
-    if (!c.gpu_first_ns) c.gpu_first_ns = start_ns;
+    const uint64_t now = record_now_ns();
     ++c.gpu_buffers;
     c.gpu_ns += end_ns - start_ns;
     if (end_ns - start_ns > c.gpu_longest_ns) c.gpu_longest_ns = end_ns - start_ns;
-    if (end_ns > c.gpu_last_ns) c.gpu_last_ns = end_ns;
-    if (c.gpu_last_ns - c.gpu_first_ns < 1000000000ull) return;
+    if (!c.gpu_first_ns) c.gpu_first_ns = now;
+    if (now - c.gpu_first_ns < 1000000000ull) return;
     VERBOSE("the GPU: %s: %llu command buffers in %.2f s, %.1f ms of the GPU's time (longest %.1f); posted %llu "
             "(%llu KiB): %llu render passes, %llu draws, %llu blit and %llu compute encoders, %llu dispatches",
-            c.name.c_str(), (unsigned long long)c.gpu_buffers, (c.gpu_last_ns - c.gpu_first_ns) / 1e9, c.gpu_ns / 1e6,
+            c.name.c_str(), (unsigned long long)c.gpu_buffers, (now - c.gpu_first_ns) / 1e9, c.gpu_ns / 1e6,
             c.gpu_longest_ns / 1e6, (unsigned long long)c.posted_buffers, (unsigned long long)(c.posted_bytes >> 10),
             (unsigned long long)c.passes, (unsigned long long)c.draws, (unsigned long long)c.blits,
             (unsigned long long)c.computes, (unsigned long long)c.dispatches);
-    c.gpu_buffers = c.gpu_ns = c.gpu_longest_ns = c.gpu_first_ns = c.gpu_last_ns = 0;
+    c.gpu_buffers = c.gpu_ns = c.gpu_longest_ns = c.gpu_first_ns = 0;
     c.posted_buffers = c.posted_bytes = c.passes = c.computes = c.blits = c.draws = c.dispatches = 0;
   }
 
@@ -3052,16 +3102,19 @@ class Host {
     std::unique_lock<std::mutex> hold(present_lock_);
     if (surface == refused_surface_) return kIOReturnUnsupported;
     const uint64_t seqno = post_present(surface);
-    auto pending = copies_.emplace(seqno, false).first;
+    auto pending = copies_.emplace(seqno, CopyState::kPending).first;
     display_out_->note_presented();
-    const bool drawn =
-        copy_changed_.wait_for(hold, std::chrono::milliseconds(kPresentDrawnMs), [&] { return pending->second; });
+    copy_changed_.wait_for(hold, std::chrono::milliseconds(kPresentDrawnMs),
+                           [&] { return pending->second != CopyState::kPending; });
+    const CopyState state = pending->second;
+    copies_.erase(pending);
+    if (state == CopyState::kRefused) return kIOReturnUnsupported;
+    const bool drawn = state == CopyState::kDrawn;
     if (drawn)
       *copied = 1;
     else if (++presents_not_drawn_ <= 10 || presents_not_drawn_ % 256 == 0)
       say("the display: no copy of surface %u's present after %d ms (%llu so far)", surface, kPresentDrawnMs,
           (unsigned long long)presents_not_drawn_.load());
-    copies_.erase(pending);
     hold.unlock();
     if (drawn && since_ns && period_ns && g_frame_hint) {
       struct timespec ts;
@@ -3127,6 +3180,10 @@ class Host {
       // A refused replacement leaves the previous surface on the display.
       if (seqno == shown_seqno_) shown_block_ = 0;
       refused_surface_ = it->second;
+      if (auto pending = copies_.find(seqno); pending != copies_.end()) {
+        pending->second = CopyState::kRefused;
+        copy_changed_.notify_all();
+      }
       if (++presents_refused_ <= 10 || presents_refused_ % 256 == 0)
         say("the display: the present of surface %u was answered %u (%u so far)", it->second, status,
             presents_refused_);
@@ -3247,9 +3304,10 @@ class Host {
   static constexpr int kPresentDrawnMs = 50;  // how long a present waits for its picture
   std::atomic<uint64_t> presents_not_drawn_{0};
   FrameHint frame_hint_{say};  // the host's part of each frame, for Android's performance hints
+  enum class CopyState : uint8_t { kPending, kDrawn, kRefused };
   std::mutex present_lock_;  // all below; held over a present's post, and under no other lock
   std::condition_variable copy_changed_;
-  std::map<uint64_t, bool> copies_;  // one entry per caller waiting for its own draw
+  std::map<uint64_t, CopyState> copies_;  // one entry per caller waiting for its own draw
   uint32_t present_ids_ = 0;
   std::map<uint64_t, uint32_t> presents_;  // the presents not yet answered: seqno -> surface
   uint32_t refused_surface_ = 0;

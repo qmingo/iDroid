@@ -230,6 +230,11 @@ final class Installer {
         return signal(new File(Device.PHONE.home(c), "quick-actions.fifo"), command);
     }
 
+    static boolean checkNetwork(Context c, Device device) {
+        return device.ios() && Device.current(c) == device && device.installed(c)
+                && signal(new File(device.home(c), "quick-actions.fifo"), (byte)'D');
+    }
+
     private static boolean signal(File fifo, byte command) {
         try {
             FileDescriptor fd = Os.open(fifo.getPath(), OsConstants.O_WRONLY | OsConstants.O_NONBLOCK | OsConstants.O_NOFOLLOW, 0);

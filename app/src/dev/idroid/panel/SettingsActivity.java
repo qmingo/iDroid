@@ -3,6 +3,7 @@
 package dev.idroid.panel;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.graphics.Typeface;
 import android.os.Build;
 import android.os.Bundle;
@@ -41,6 +42,7 @@ public final class SettingsActivity extends Activity {
     private ScrollView scroll;
     private TextView updateDetail, logsDetail;
     private final BootDiagnostics diagnostics = new BootDiagnostics();
+    private AlertDialog crashes;
 
     @Override protected void onStart() {
         super.onStart();
@@ -49,6 +51,7 @@ public final class SettingsActivity extends Activity {
 
     @Override protected void onStop() {
         diagnostics.pause();
+        if (crashes != null) crashes.dismiss();
         super.onStop();
     }
     private boolean checking, collecting;
@@ -168,11 +171,20 @@ public final class SettingsActivity extends Activity {
             String detail = d.system + " " + d.version + (now ? " · " + getString(R.string.settings_device_current) : "");
             row(g, d.name, detail, v -> { if (!now) switchTo(d); });
         }
+        boolean installed = false;
+        for (Device d : Device.listed()) installed |= d.installed(this);
+        if (installed)
+            row(g, getString(R.string.settings_delete_system), getString(R.string.settings_delete_system_detail),
+                    v -> deleteSystem());
+        if (!deleting && Kernel.trash(this).exists())
+            finishDeleting(null);  // what a deletion the app was ended in left
         if (current.ios()) {
             row(g, getString(R.string.ipa_pick), getString(R.string.ipa_pick_detail, current.system),
                     v -> InstallActivity.pick(this));
             row(g, getString(R.string.ipa_history), getString(R.string.ipa_history_detail),
                     v -> { Installer.recover(this); InstallHistory.show(this); });
+            row(g, getString(R.string.net_check), getString(R.string.net_check_detail),
+                    v -> NetworkCheck.show(this, current));
         }
         if (current == Device.PHONE && MainActivity.hasPip(this)) {
             android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
@@ -182,6 +194,16 @@ public final class SettingsActivity extends Activity {
                     (button, checked) -> {
                         prefs.edit().putBoolean(MainActivity.PIP, checked).apply();
                         button.post(this::render);  // (not inside the switch's own callback)
+                    });
+        }
+        if (current == Device.PHONE && android.os.Build.VERSION.SDK_INT >= 30) {
+            android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
+            boolean on = prefs.getBoolean(MainActivity.NAV_BAR, false);
+            ui.switchRow(g, getString(R.string.settings_nav_bar),
+                    getString(on ? R.string.settings_nav_bar_on : R.string.settings_nav_bar_off), on,
+                    (button, checked) -> {
+                        prefs.edit().putBoolean(MainActivity.NAV_BAR, checked).apply();
+                        button.post(this::render);
                     });
         }
         if (current == Device.WATCH) {
@@ -205,7 +227,7 @@ public final class SettingsActivity extends Activity {
                     : getString(R.string.phone_points, display.points);
             row(screen, getString(R.string.phone_zoom), zoomDetail,
                     v -> chooseDisplay(prefs, display, true));
-            row(screen, getString(R.string.phone_quality), display.scale + "× · " + display.mode(),
+            row(screen, getString(R.string.phone_quality), qualityLabel(display),
                     v -> chooseDisplay(prefs, display, false));
             // The default is worth knowing only while these still are; a choice just made says what it takes.
             ui.footer(screen, hint != null ? hint : getString(R.string.display_next_boot));
@@ -220,6 +242,10 @@ public final class SettingsActivity extends Activity {
         bar.leftMargin = bar.rightMargin = dp(16);
         bar.bottomMargin = dp(12);
         g.addView(brightness, bar);
+        Gpu.RefreshMode refresh = Gpu.RefreshMode.current(this);
+        LinearLayout rate = group(null);
+        row(rate, getString(R.string.settings_refresh), getString(refresh.detail), v -> chooseRefreshMode(refresh));
+        ui.footer(rate, Device.current(this).words(getString(R.string.display_next_boot)));
         if (Gpu.carriesTurnip(this)) {
             Gpu.TurnipMode mode = Gpu.TurnipMode.current(this);
             LinearLayout gpu = group(null);
@@ -237,6 +263,10 @@ public final class SettingsActivity extends Activity {
                                 | android.content.Intent.FLAG_ACTIVITY_CLEAR_TOP
                                 | android.content.Intent.FLAG_ACTIVITY_SINGLE_TOP));
             });
+            android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
+            ui.switchRow(guest, getString(R.string.nav_button), getString(R.string.nav_button_detail),
+                    prefs.getBoolean(QuickButton.ENABLED, false),
+                    (button, checked) -> prefs.edit().putBoolean(QuickButton.ENABLED, checked).apply());
             row(guest, getString(R.string.clip_title), getString(R.string.clip_detail), v -> GuestClipboard.menu(this));
         }
         g = group(null);
@@ -245,9 +275,21 @@ public final class SettingsActivity extends Activity {
         if (collecting) logsDetail.setText(R.string.logs_collecting);
         row(g, getString(R.string.diag_title), null, v -> diagnostics.show(this));
         row(g, getString(R.string.exit_title), getString(R.string.exit_detail), v -> ExitReport.preview(this));
+        if (Device.current(this).ios())
+            row(g, getString(R.string.crashes_title), getString(R.string.crashes_detail), v -> showCrashes());
         g = group(null);
         row(g, getString(R.string.settings_about), null, v -> go(Page.ABOUT));
         row(g, getString(R.string.settings_licenses), null, v -> go(Page.LICENSES));
+    }
+
+    private void chooseRefreshMode(Gpu.RefreshMode current) {
+        Gpu.RefreshMode[] modes = Gpu.RefreshMode.values();
+        String[] labels = new String[modes.length];
+        for (int i = 0; i < modes.length; i++) labels[i] = getString(modes[i].label);
+        ui.choose(getString(R.string.settings_refresh), labels, current.ordinal(), which -> {
+            modes[which].save(this);
+            render();
+        });
     }
 
     private void chooseTurnipMode(Gpu.TurnipMode current) {
@@ -289,6 +331,92 @@ public final class SettingsActivity extends Activity {
                 .show();
     }
 
+    /** Whether a system is being deleted (deleteSystem), on the main thread. */
+    private static boolean deleting;
+
+    /**
+     * A device's system deleted, to free its storage (tiann/iDroid#1291): one of those
+     * installed, after asking, since its apps and data go with it. Not while a firmware is
+     * downloaded or installed, as for a switch.
+     */
+    private void deleteSystem() {
+        if (deleting) return;  // it says when it is done
+        if (DownloadService.running()) {
+            android.widget.Toast.makeText(this, R.string.settings_device_busy, android.widget.Toast.LENGTH_LONG).show();
+            return;
+        }
+        java.util.List<Device> installed = new java.util.ArrayList<>();
+        for (Device d : Device.listed()) if (d.installed(this)) installed.add(d);
+        String[] names = new String[installed.size()];
+        for (int i = 0; i < names.length; i++) {
+            Device d = installed.get(i);
+            names[i] = d.name + " · " + d.system + " " + d.version;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle(R.string.settings_delete_system_choose)
+                .setItems(names, (dialog, which) -> confirmDelete(installed.get(which)))
+                .setNegativeButton(android.R.string.cancel, null)
+                .show();
+    }
+
+    private void confirmDelete(Device d) {
+        boolean now = d == Device.current(this);
+        new AlertDialog.Builder(this)
+                .setTitle(getString(R.string.settings_delete_system_confirm, d.system, d.name))
+                .setMessage(getString(R.string.settings_delete_system_confirm_detail, d.name)
+                        + (now ? "\n\n" + getString(R.string.settings_delete_system_running, d.name) : ""))
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(R.string.settings_delete_system_delete, (dialog, which) -> {
+                    if (DownloadService.running() || deleting) return;
+                    deleting = true;
+                    final android.content.Context app = getApplicationContext();
+                    new Thread(() -> {
+                        boolean moved = Kernel.deleteSystem(app, d);
+                        runOnUiThread(() -> {
+                            if (now) {
+                                // As after a switch: the app opens again, at the guide's firmware step.
+                                startActivity(new android.content.Intent(app, MainActivity.class)
+                                        .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK
+                                                | android.content.Intent.FLAG_ACTIVITY_CLEAR_TASK));
+                                finish();
+                            } else if (!isFinishing() && !isDestroyed()) {
+                                render();
+                            }
+                            deleting = false;
+                            finishDeleting(moved ? null : app.getString(R.string.settings_delete_system_failed));
+                        });
+                    }, "delete system").start();
+                })
+                .show();
+    }
+
+    /**
+     * Frees what Kernel.deleteSystem moved aside, in the background (some gigabytes of
+     * files take a while), and says how much when it is done; `failed`, if not null, is said instead.
+     */
+    private void finishDeleting(String failed) {
+        deleting = true;
+        final android.content.Context app = getApplicationContext();
+        final android.os.Handler main = new android.os.Handler(android.os.Looper.getMainLooper());
+        new Thread(() -> {
+            long before = Setup.freeStorage(app);
+            boolean gone = Kernel.finishDeleting(app);
+            long freed = Math.max(0, Setup.freeStorage(app) - before);
+            main.post(() -> {
+                deleting = false;
+                String said = failed != null ? failed
+                        : gone ? app.getString(R.string.settings_delete_system_done, Setup.bytes(freed))
+                        : app.getString(R.string.settings_delete_system_failed);
+                android.widget.Toast.makeText(app, said, android.widget.Toast.LENGTH_LONG).show();
+            });
+        }, "delete system files").start();
+    }
+
+    private String qualityLabel(PhoneDisplay mode) {
+        return mode.quality == PhoneDisplay.AUTO ? getString(R.string.phone_quality_auto)
+                : mode.scale + "× · " + mode.mode();
+    }
+
     private void chooseDisplay(android.content.SharedPreferences prefs, PhoneDisplay current, boolean zoom) {
         int[] choices;
         if (zoom) {
@@ -296,11 +424,11 @@ public final class SettingsActivity extends Activity {
             choices[0] = PhoneDisplay.MATCH_SCREEN;
             System.arraycopy(PhoneDisplay.WIDTHS, 0, choices, 1, PhoneDisplay.WIDTHS.length);
         } else {
-            choices = new int[]{2, 3};
+            choices = new int[]{2, 3, PhoneDisplay.AUTO};
         }
         String[] labels = new String[choices.length];
         int checked = 0;
-        int currentChoice = zoom ? (current.matched ? PhoneDisplay.MATCH_SCREEN : current.points) : current.scale;
+        int currentChoice = zoom ? (current.matched ? PhoneDisplay.MATCH_SCREEN : current.points) : current.quality;
         int[] screenPx = Device.screenPixels(this);
         for (int i = 0; i < choices.length; i++) {
             int n = choices[i];
@@ -316,7 +444,7 @@ public final class SettingsActivity extends Activity {
                 PhoneDisplay mode = current.matched
                         ? PhoneDisplay.forScreen(screenPx[0], screenPx[1], n)
                         : new PhoneDisplay(current.points, n);
-                labels[i] = n + "× · " + mode.mode();
+                labels[i] = qualityLabel(mode);
             }
         }
         ui.choose(getString(zoom ? R.string.phone_zoom : R.string.phone_quality), labels, checked, which -> {
@@ -429,6 +557,38 @@ public final class SettingsActivity extends Activity {
             }
             if (newer != null) UpdateCheck.offer(this, newer, false);
         });
+    }
+
+    /** Read only when opened. No archive, saved history or share intent. */
+    private void showCrashes() {
+        Device device = Device.current(this);
+        if (!device.ios() || crashes != null) return;
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle(R.string.crashes_title)
+                .setMessage(R.string.crashes_reading).setPositiveButton(android.R.string.ok, null).show();
+        crashes = dialog;
+        dialog.setOnDismissListener(d -> crashes = null);
+        new Thread(() -> {
+            java.util.List<AppCrashes.Entry> entries;
+            try {
+                entries = AppCrashes.read(new java.io.File(device.home(this), "ikernel.log"));
+            } catch (IOException | SecurityException | UnsupportedOperationException e) {
+                entries = null;
+            }
+            final java.util.List<AppCrashes.Entry> found = entries;
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed() || !dialog.isShowing()) return;
+                if (device != Device.current(this)) { dialog.dismiss(); return; }
+                if (found == null) { dialog.setMessage(getString(R.string.crashes_failed)); return; }
+                StringBuilder message = new StringBuilder(getString(R.string.crashes_scope,
+                        AppCrashes.GROUPS, AppCrashes.LIMIT / 1024));
+                if (found.isEmpty()) message.append("\n\n").append(getString(R.string.crashes_empty));
+                for (AppCrashes.Entry e : found) {
+                    message.append("\n\n").append(getString(e.extension ? R.string.crashes_extension
+                            : R.string.crashes_app, e.process, e.signal, e.count));
+                }
+                dialog.setMessage(message);
+            });
+        }, "app-crashes").start();
     }
 
     /** The logs in an archive (LogShare), made on a thread of its own, then the share sheet. */

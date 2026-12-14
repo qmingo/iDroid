@@ -37,6 +37,11 @@
 #include "vm.h"
 
 extern "C" void idroid_signal_entry(int, siginfo_t*, void*);
+extern "C" __attribute__((visibility("hidden"))) uint32_t g_pending_guest_sigs = 0;
+extern "C" __attribute__((visibility("hidden"))) uint8_t g_need_reap_children = 0;
+// Read by the clock fast path in entry.S as one byte, like g_need_reap_children.
+extern "C" __attribute__((visibility("hidden"))) std::atomic<bool> g_sigchld_autoreap{false};
+static_assert(sizeof(std::atomic<bool>) == 1 && std::atomic<bool>::is_always_lock_free);
 
 namespace idroid {
 namespace d = darwin;
@@ -283,10 +288,7 @@ struct GuestSigAction {
 
 GuestSigAction g_guest_actions[32];
 std::atomic<int> g_sigact_lock{0};
-std::atomic<uint32_t> g_pending_guest_sigs{0};
-std::atomic<bool> g_sigchld_autoreap{false};
 std::atomic<bool> g_sigchld_caught{false};
-std::atomic<bool> g_need_reap_children{false};
 siginfo_t g_pending_siginfo[32];
 int32_t g_pending_sender_pid[32];
 
@@ -437,7 +439,7 @@ bool deliver_guest_signal_frame(ThreadHost* th, ucontext_t* uc, int dsig, const 
 }
 
 __attribute__((noinline)) void deliver_pending_guest_signal(ThreadHost* th, ucontext_t* uc) {
-  if (g_need_reap_children.exchange(false, std::memory_order_acq_rel) ||
+  if (__atomic_exchange_n(&g_need_reap_children, 0, __ATOMIC_ACQ_REL) ||
       (g_sigchld_autoreap.load(std::memory_order_acquire) &&
        !g_sigchld_caught.load(std::memory_order_acquire) && proc::take_child_exited())) {
     proc::reap_auto_reaped_children();
@@ -450,7 +452,7 @@ __attribute__((noinline)) void deliver_pending_guest_signal(ThreadHost* th, ucon
   th->can_restart = 0;
 
   uint32_t th_pend = __atomic_load_n(&th->pending_sigs, __ATOMIC_ACQUIRE);
-  uint32_t gl_pend = g_pending_guest_sigs.load(std::memory_order_acquire);
+  uint32_t gl_pend = __atomic_load_n(&g_pending_guest_sigs, __ATOMIC_ACQUIRE);
   uint32_t avail = (th_pend | gl_pend) & ~check_mask;
   if (!avail) {
     if (from_sigsuspend) th->has_sigsuspend_restore = 0;
@@ -465,7 +467,7 @@ __attribute__((noinline)) void deliver_pending_guest_signal(ThreadHost* th, ucon
       if (__atomic_fetch_and(&th->pending_sigs, ~bit, __ATOMIC_ACQ_REL) & bit) claimed = true;
     }
     if (!claimed && (gl_pend & bit)) {
-      if (g_pending_guest_sigs.fetch_and(~bit, std::memory_order_acq_rel) & bit) claimed = true;
+      if (__atomic_fetch_and(&g_pending_guest_sigs, ~bit, __ATOMIC_ACQ_REL) & bit) claimed = true;
     }
     if (!claimed) continue;
 
@@ -515,8 +517,8 @@ inline void call_leave(ThreadHost* th, ucontext_t* uc) {
   // no pending signal, autoreap state, or syscall restart/sigsuspend restore is active.
   const uint32_t work =
       __atomic_load_n(&th->pending_sigs, __ATOMIC_RELAXED) |
-      g_pending_guest_sigs.load(std::memory_order_relaxed) |
-      static_cast<uint32_t>(g_need_reap_children.load(std::memory_order_relaxed)) |
+      __atomic_load_n(&g_pending_guest_sigs, __ATOMIC_RELAXED) |
+      static_cast<uint32_t>(__atomic_load_n(&g_need_reap_children, __ATOMIC_RELAXED)) |
       static_cast<uint32_t>(g_sigchld_autoreap.load(std::memory_order_relaxed)) |
       th->can_restart | th->has_sigsuspend_restore;
   if (__builtin_expect(work != 0, 0)) deliver_pending_guest_signal(th, uc);
@@ -965,7 +967,7 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
     // the child's guest PID even if automatic reaping retires its Proc slot first.
     const int32_t sender_pid = translate_sender_pid(si);
     if (dsig == 20 /*SIGCHLD*/ && g_sigchld_autoreap.load(std::memory_order_acquire)) {
-      g_need_reap_children.store(true, std::memory_order_release);
+      __atomic_store_n(&g_need_reap_children, 1, __ATOMIC_RELEASE);
     }
     ThreadHost* th = current_thread();
     if (!th) th = g_tls_th;
@@ -994,7 +996,7 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
     g_pending_sender_pid[dsig] = sender_pid;
     uint32_t bit = 1u << (dsig - 1);
     if (th) __atomic_fetch_or(&th->pending_sigs, bit, __ATOMIC_RELEASE);
-    else g_pending_guest_sigs.fetch_or(bit, std::memory_order_release);
+    else __atomic_fetch_or(&g_pending_guest_sigs, bit, __ATOMIC_RELEASE);
     return;
   }
   // A write into memory that is being made shareable: it waited, and goes again.
@@ -1002,14 +1004,13 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
   // Lazily realize a cross-task mach_vm_map / mach_vm_remap published into this task.
   if (sig == SIGSEGV && memobj::on_remote_fault(reinterpret_cast<uint64_t>(si->si_addr))) return;
   // A write into a write-protected CoW snapshot range: restore writability and retry.
-  if (sig == SIGSEGV && si->si_code == SEGV_ACCERR &&
-      pc != reinterpret_cast<uint64_t>(si->si_addr) &&
-      memobj::on_write_fault(reinterpret_cast<uint64_t>(si->si_addr))) return;
-  // A fault inside idroid_guest_cas32 (unmapped or read-only guest memory): return -1.
+  if (sig == SIGSEGV &&
+      memobj::handle_write_fault(sig, si->si_code, pc, reinterpret_cast<uint64_t>(si->si_addr))) return;
+  // A fault accessing a guest word in store32 or cas32 returns -1.
   if ((sig == SIGSEGV || sig == SIGBUS) &&
-      pc >= reinterpret_cast<uint64_t>(idroid_guest_cas32_fault_lo) &&
-      pc < reinterpret_cast<uint64_t>(idroid_guest_cas32_fault_hi)) {
-    uc->uc_mcontext.pc = reinterpret_cast<uint64_t>(idroid_guest_cas32_recover);
+      pc >= reinterpret_cast<uint64_t>(idroid_guest_word_fault_lo) &&
+      pc < reinterpret_cast<uint64_t>(idroid_guest_word_fault_hi)) {
+    uc->uc_mcontext.pc = reinterpret_cast<uint64_t>(idroid_guest_word_recover);
     return;
   }
   if (!vm::in_guest(pc)) {
@@ -1086,6 +1087,7 @@ void probes_enable(bool on) {
   g_probes_on = on;
   g_probe_traps = 0;  // counted from this program's start
 }
+bool probes_configured() { return g_nprobes > 0 || g_npokes > 0; }
 void probe_tick() {
   if (g_probes_on && (g_nprobes || g_npokes) && g_probe_traps.fetch_add(1) == g_probe_after) probes_arm();
 }
@@ -1163,7 +1165,7 @@ int guest_sigaction(int dsig, uint64_t nsa_addr, uint64_t osa_addr) {
             bool caught = (new_act.handler > 1 && new_act.tramp && vm::in_guest(new_act.tramp));
             g_sigchld_autoreap.store(autoreap, std::memory_order_release);
             g_sigchld_caught.store(caught, std::memory_order_release);
-            if (autoreap) g_need_reap_children.store(true, std::memory_order_release);
+            if (autoreap) __atomic_store_n(&g_need_reap_children, 1, __ATOMIC_RELEASE);
             // Never forward SIG_IGN or SA_NOCLDWAIT on SIGCHLD to Linux: kernel auto-reaping
             // would bypass ikernel's waitpid cleanup and leak shared Proc table slots.
             // When SIGCHLD is not caught by the guest (SIG_DFL, SIG_IGN, or SIG_DFL|SA_NOCLDWAIT),
@@ -1245,13 +1247,13 @@ int guest_sigsuspend(ThreadHost* th, uint32_t dmask) {
   apply_darwin_mask_to_sigset(dmask, &lmask);
 
   for (;;) {
-    if (g_need_reap_children.exchange(false, std::memory_order_acq_rel) ||
+    if (__atomic_exchange_n(&g_need_reap_children, 0, __ATOMIC_ACQ_REL) ||
         (g_sigchld_autoreap.load(std::memory_order_acquire) &&
          !g_sigchld_caught.load(std::memory_order_acquire) && proc::take_child_exited())) {
       proc::reap_auto_reaped_children();
     }
     uint32_t th_pend = th ? __atomic_load_n(&th->pending_sigs, __ATOMIC_ACQUIRE) : 0;
-    uint32_t gl_pend = g_pending_guest_sigs.load(std::memory_order_acquire);
+    uint32_t gl_pend = __atomic_load_n(&g_pending_guest_sigs, __ATOMIC_ACQUIRE);
     if (((th_pend | gl_pend) & ~dmask) != 0) {
       if (th) {
         th->sigsuspend_restore_mask = old_dmask;
@@ -1359,7 +1361,7 @@ bool guest_signal_is_caught(int dsig) {
 bool guest_signal_has_pending(ThreadHost* th) {
   uint32_t mask = th ? th->guest_sigmask : 0;
   uint32_t th_pend = th ? __atomic_load_n(&th->pending_sigs, __ATOMIC_ACQUIRE) : 0;
-  uint32_t gl_pend = g_pending_guest_sigs.load(std::memory_order_acquire);
+  uint32_t gl_pend = __atomic_load_n(&g_pending_guest_sigs, __ATOMIC_ACQUIRE);
   return ((th_pend | gl_pend) & ~mask) != 0;
 }
 
@@ -1389,8 +1391,8 @@ void guest_signals_reset_default(uint32_t dmask) {
 
 void guest_signals_on_fork(ThreadHost* th) {
   g_sigact_lock.store(0, std::memory_order_relaxed);
-  g_pending_guest_sigs.store(0, std::memory_order_relaxed);
-  g_need_reap_children.store(false, std::memory_order_relaxed);
+  __atomic_store_n(&g_pending_guest_sigs, 0, __ATOMIC_RELAXED);
+  __atomic_store_n(&g_need_reap_children, 0, __ATOMIC_RELAXED);
   memset(g_pending_sender_pid, 0, sizeof g_pending_sender_pid);
   if (th) {
     th->pending_sigs = 0;
@@ -1416,8 +1418,8 @@ void guest_signals_on_exec(ThreadHost* th) {
       }
     }
   }
-  g_pending_guest_sigs.store(0, std::memory_order_relaxed);
-  g_need_reap_children.store(false, std::memory_order_relaxed);
+  __atomic_store_n(&g_pending_guest_sigs, 0, __ATOMIC_RELAXED);
+  __atomic_store_n(&g_need_reap_children, 0, __ATOMIC_RELAXED);
   memset(g_pending_sender_pid, 0, sizeof g_pending_sender_pid);
   if (th) {
     th->pending_sigs = 0;
@@ -1435,7 +1437,7 @@ void install_seccomp() {
   struct sock_filter f[] = {
       BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, instruction_pointer) + 4),
       BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, static_cast<uint32_t>(vm::kGuestLo >> 32), 0, 2),
-      BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, static_cast<uint32_t>(vm::kGuestHi >> 32), 1, 0),
+      BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, static_cast<uint32_t>(vm::guest_hi() >> 32), 1, 0),
       BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP),
       BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
   };

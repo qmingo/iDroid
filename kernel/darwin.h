@@ -40,6 +40,7 @@ enum : int {
 };
 
 inline constexpr int AT_FDCWD_ = -2;
+inline constexpr int AT_EACCESS_ = 0x10;
 inline constexpr int AT_SYMLINK_NOFOLLOW_ = 0x20;
 inline constexpr int AT_REMOVEDIR_ = 0x80;
 

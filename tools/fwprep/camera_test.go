@@ -115,3 +115,92 @@ func TestCameraInstallAndUpgrade(t *testing.T) {
 		}
 	}
 }
+
+func TestCameraUltraWide(t *testing.T) {
+	presets := func() map[string]any {
+		return map[string]any{"AVCaptureSessionPresets": map[string]any{"Common": map[string]any{}, "Photo": map[string]any{}}}
+	}
+	profile := func(names ...string) []byte {
+		var devices []any
+		for _, name := range names {
+			devices = append(devices, map[string]any{"uniqueName": name, "MultiStream": presets()})
+		}
+		b, err := plist.Marshal(map[string]any{"AVCaptureDevices": devices}, plist.BinaryFormat)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	lens := cameraLens{Width: 4080, Height: 3060}
+	three := map[string]cameraLens{"Back Camera": lens, "Front Camera": lens, ultraWideCamera: lens}
+	out, err := configureCameraProfile(profile("Back Camera", "Back Dual Wide Camera", "Back Ultra Wide Camera", "Front Camera"), three)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got struct{ AVCaptureDevices []map[string]any }
+	if _, err := plist.Unmarshal(out, &got); err != nil {
+		t.Fatal(err)
+	}
+	streams := map[string]uint64{}
+	for _, d := range got.AVCaptureDevices {
+		streams[d["uniqueName"].(string)] = d["iDroidStream"].(uint64)
+	}
+	if len(streams) != 3 || streams["Back Camera"] != 5 || streams["Back Ultra Wide Camera"] != 6 || streams["Front Camera"] != 7 {
+		t.Fatalf("streams = %v", streams)
+	}
+	// A profile without an ultra wide device keeps the other two.
+	if out, err = configureCameraProfile(profile("Back Camera", "Front Camera"), three); err != nil {
+		t.Fatal(err)
+	}
+	var two struct{ AVCaptureDevices []map[string]any }
+	if _, err := plist.Unmarshal(out, &two); err != nil || len(two.AVCaptureDevices) != 2 {
+		t.Fatalf("without the device: %d devices, error %v", len(two.AVCaptureDevices), err)
+	}
+	for name, want := range map[string]string{"Back SuperWide Camera": ultraWideCamera, "Back Dual Wide Camera": "", "Back Triple Camera": "", "Front Camera": "Front Camera"} {
+		if got := profileLensName(name); got != want {
+			t.Errorf("profileLensName(%q) = %q, want %q", name, got, want)
+		}
+	}
+}
+
+// D27 on an S24 Ultra: the ultra wide device has no session presets of its own. It takes the
+// back camera's names.
+func TestCameraUltraWideWithoutPresets(t *testing.T) {
+	device := func(name string, presets bool) map[string]any {
+		multi := map[string]any{}
+		if presets {
+			multi["AVCaptureSessionPresets"] = map[string]any{"Common": map[string]any{}, "Photo": map[string]any{}, "High": map[string]any{}}
+		}
+		return map[string]any{"uniqueName": name, "MultiStream": multi}
+	}
+	lens := cameraLens{Width: 4080, Height: 3060}
+	three := map[string]cameraLens{"Back Camera": lens, "Front Camera": lens, ultraWideCamera: lens}
+	build := func(devices ...any) []map[string]any {
+		b, err := plist.Marshal(map[string]any{"AVCaptureDevices": devices}, plist.BinaryFormat)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := configureCameraProfile(b, three)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got struct{ AVCaptureDevices []map[string]any }
+		if _, err := plist.Unmarshal(out, &got); err != nil {
+			t.Fatal(err)
+		}
+		return got.AVCaptureDevices
+	}
+	got := build(device("Back Camera", true), device("Back Ultra Wide Camera", false), device("Front Camera", true))
+	if len(got) != 3 {
+		t.Fatalf("%d devices, want 3", len(got))
+	}
+	for _, d := range got {
+		if d["uniqueName"] != "Back Ultra Wide Camera" {
+			continue
+		}
+		presets := d["MultiStream"].(map[string]any)["AVCaptureSessionPresets"].(map[string]any)
+		if _, ok := presets["Photo"]; !ok || len(presets) != 3 {
+			t.Fatalf("ultra wide presets = %v", presets)
+		}
+	}
+}

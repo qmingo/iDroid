@@ -259,8 +259,19 @@ uint64_t mach(Ctx& c, int n, const uint64_t* a) {
         put<int32_t>(a[1], proc::self_pid());
         return KERN_SUCCESS;
       }
-      if (ipc::kobject_of(static_cast<uint32_t>(a[0]), &t) != mig::Kobj::kTask) return KERN_FAILURE;
-      int32_t pid = ipc::pid_of_task(static_cast<int>(t));
+      mig::Kobj k = ipc::kobject_of(static_cast<uint32_t>(a[0]), &t);
+      int32_t pid = -1;
+      if (k == mig::Kobj::kTask) {
+        pid = ipc::pid_of_task(static_cast<int>(t));
+      } else if (k == mig::Kobj::kTaskInfo) {
+        int32_t want_pid = static_cast<int32_t>(t >> 32);
+        int want_task = static_cast<int>(static_cast<uint32_t>(t));
+        if (want_pid > 0 && proc::task_of_pid(want_pid) == want_task &&
+            ipc::pid_of_task(want_task) == want_pid)
+          pid = want_pid;
+      } else {
+        return KERN_FAILURE;
+      }
       if (pid < 0) return KERN_FAILURE;
       put<int32_t>(a[1], pid);
       return KERN_SUCCESS;

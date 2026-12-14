@@ -18,10 +18,15 @@ inline constexpr uint32_t kHostPrivName = 0x303;
 inline constexpr uint32_t kClockName = 0x403;
 
 inline constexpr int kMaxTasks = 512;
+void processor_set_counts(uint32_t& tasks, uint32_t& threads);
+bool port_space_basic_info(int t, uint32_t& table_size, uint32_t& inuse);
 
 // Creates the shared IPC tables (in the shared arena) and the first task.
 void init(int32_t pid);
 int current_task();
+// Subscribe the current task to remote fileport releases. Returns its slot or -1.
+int watch_fileports();
+void notify_fileport_drop(int task);
 
 // Processes: a new task for a spawned child (inherits the parent's special ports), the
 // switch to it in the new process, and its teardown when the process ends.
@@ -50,6 +55,8 @@ uint64_t semaphore_destroy(uint32_t name);
 uint64_t semaphore_signal(uint32_t name, bool all);
 // timeout_ns < 0: forever. Returns KERN_SUCCESS or KERN_OPERATION_TIMED_OUT.
 uint64_t semaphore_wait(uint32_t name, int64_t timeout_ns);
+// How many threads are in semaphore_wait on it, asleep or about to be (tests/host); -1: no semaphore.
+int semaphore_waiters(uint32_t name);
 
 // Mach eventlinks: a pair of ends, a send right to each in the caller's space.
 void eventlink_create(uint32_t names[2]);
@@ -147,11 +154,15 @@ bool io_interest_notify(uint64_t key, uint32_t msg_id, const void* body, uint32_
 // Receive readiness for kevent: does the port or port set have a message, and its size.
 bool peek(uint32_t name, uint32_t* size, uint32_t* member_name = nullptr);
 // Receives into buf (kevent's MACH_RCV_MSG); returns a mach_msg return code.
-uint64_t receive_into(uint32_t name, uint64_t options, uint64_t buf, uint32_t size, uint32_t* out_size);
+uint64_t receive_into(uint32_t name, uint64_t options, uint64_t buf, uint32_t size,
+                      uint32_t* out_size, uint32_t* out_member = nullptr,
+                      bool* out_more = nullptr);
 
 // kevent hooks: a knote is told when its port or set gets a message.
 using ReadyHook = void (*)(uint64_t cookie);
+using ReadyBatchHook = void (*)(const uint64_t* cookies, int n);
 void set_ready_hook(uint32_t name, ReadyHook hook, uint64_t cookie);
+void set_ready_batch_hook(ReadyBatchHook hook);
 void clear_ready_hook(uint32_t name);
 
 // --- mk_timer ----------------------------------------------------------------------

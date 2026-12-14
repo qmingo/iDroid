@@ -3,8 +3,10 @@
 package dev.idroid.panel;
 
 import android.os.Build;
+import android.view.Display;
 import android.view.Surface;
 import android.view.SurfaceControl;
+import android.view.SurfaceView;
 
 /**
  * The panel's pictures with no copy (app/jni/display.c, kernel/display_link.h): the buffers the
@@ -31,11 +33,21 @@ final class DisplayLink {
 
     /** The surface the layer lies on, or null when there is none. */
     static synchronized void surface(PanelView view, Surface surface) {
+        surface(view, view, surface);
+    }
+
+    /**
+     * The surface the layer lies on, drawn by target: the panel's own view, or another
+     * SurfaceView that shows the panel elsewhere (an external display). The panel view stays
+     * the owner either way; the layer's parent is the target's, so it lands on that display.
+     */
+    static synchronized void surface(PanelView view, SurfaceView target, Surface surface) {
         if (!LOADED || (surface == null && owner != view)) return;
         owner = surface == null ? null : view;
         // The canvas buffer can still be cropped to the cover screen after unfolding.
-        // Parent the GPU layer to the view alongside the canvas, not inside that crop.
-        SurfaceControl parent = surface != null && Build.VERSION.SDK_INT >= 34 ? view.getSurfaceControl() : null;
+        // Parent the GPU layer to the target view alongside the canvas, not inside that crop.
+        SurfaceControl parent = surface != null && target != null && Build.VERSION.SDK_INT >= 34
+                ? target.getSurfaceControl() : null;
         setSurface(surface, parent != null && parent.isValid() ? parent : null);
     }
 
@@ -76,6 +88,24 @@ final class DisplayLink {
     static synchronized void frameRate(PanelView view, float hz) {
         if (view == owner) setFrameRate(hz);
     }
+
+    /** Renewed as the finger moves. Only wait for a commit when the two clocks match. */
+    static synchronized void drag(PanelView view, int guestHz) {
+        if (view != owner || Build.VERSION.SDK_INT < 31) return;
+        Display d = view.getDisplay();
+        float hz = d == null ? 0 : d.getRefreshRate();
+        setPacing(ScrollPacing.dragWaitNanos(guestHz, hz), ScrollPacing.STOPPED_MS * 1_000_000L);
+    }
+
+    /** No end-of-scroll event on the link. Cover the fast part after a flick. */
+    static synchronized void fling(PanelView view, boolean start) {
+        if (view != owner || Build.VERSION.SDK_INT < 31) return;
+        Display d = start ? view.getDisplay() : null;
+        // Use the screen's rate at lift, not the guest's (which can be higher).
+        setPacing(d == null ? 0 : Math.round(1e9 / Math.max(60, d.getRefreshRate())) / 2, 1_250_000_000L);
+    }
+
+    private static native void setPacing(long waitNanos, long durationNanos);
 
     private static native void setSurface(Surface surface, SurfaceControl parent);
 

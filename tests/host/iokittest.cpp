@@ -25,6 +25,7 @@
 #include "../../kernel/iosurface.h"
 #include "../../kernel/mig.h"
 #include "../../kernel/path.h"
+#include "../../kernel/proc.h"
 #include "../../kernel/shm.h"
 #include "../../kernel/vm.h"
 
@@ -42,11 +43,19 @@ int deallocate(uint64_t, uint64_t) { return 0; }
 
 namespace identity {
 unsigned display_scale() { return 2; }
+bool mac() { return false; }
 const Identity& get() {
   static Identity i;
   return i;
 }
 }  // namespace identity
+
+namespace proc {
+Transfers& transfers() {
+  static Transfers t{};
+  return t;
+}
+}  // namespace proc
 
 namespace commpage {
 uint64_t absolute_time() { return 0; }

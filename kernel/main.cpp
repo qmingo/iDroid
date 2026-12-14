@@ -15,6 +15,7 @@
 
 #include "battery.h"
 #include "darwin.h"
+#include "fileport.h"
 #include "gpu.h"
 #include "hostlink.h"
 #include "identity.h"
@@ -162,7 +163,14 @@ int main(int argc, char** argv) {
   const char* program = argv[i];
   snprintf(g_exe_path, sizeof g_exe_path, "%s", program);
 
+  rlimit was, files;
+  bool have_limits = fileport::raise_open_files(was, files);
   log_init();
+  if (!have_limits) logf("ikernel: cannot read open-file limit");
+  else if (files.rlim_cur != was.rlim_cur || files.rlim_cur <= fileport::kPrivate)
+    logf("ikernel: open files per process: %llu, was %llu%s",
+         static_cast<unsigned long long>(files.rlim_cur), static_cast<unsigned long long>(was.rlim_cur),
+         files.rlim_cur <= fileport::kPrivate ? ": too few for fileports" : "");
   if (scratch) path::set_shm_parent(scratch);
   path::set_root(root);
   if (display) {
@@ -210,6 +218,7 @@ int main(int argc, char** argv) {
   if (first_pid < 0) first_pid = strcmp(program, "/sbin/launchd") == 0 ? 1 : 100;
   ipc::init(first_pid);
   proc::init_first(first_pid);
+  fileport::init();
   memobj::init();
   iosurface::init();
   iokit::init_input();

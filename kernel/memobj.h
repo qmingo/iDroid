@@ -60,18 +60,36 @@ int vm_copy(uint64_t src, uint64_t size, uint64_t dst);
 // yet (8). The pages before it are zeroed, it and those after it are left as they were.
 int zero(uint64_t addr, uint64_t size);
 
-// Async-signal-safe SIGSEGV (SEGV_ACCERR) handler hook: if `addr` lies in a write-protected
-// CoW snapshot range whose logical protection includes PROT_WRITE, restores writable
-// protection (letting Linux MAP_PRIVATE CoW duplicate only touched pages) and returns true.
+// Async-signal-safe SIGSEGV handler hooks: handle_write_fault() checks signal/code/pc
+// eligibility (accepting SEGV_ACCERR as well as SEGV_MAPERR for Linux 4.19 kernels with
+// CONFIG_SPECULATIVE_PAGE_FAULT, while rejecting instruction-fetch and user-sent signals)
+// and delegates to on_write_fault(). If `addr` lies in a write-protected CoW snapshot range
+// whose logical protection includes PROT_WRITE, restores writable protection (letting Linux
+// MAP_PRIVATE CoW duplicate only touched pages) and returns true.
 bool on_write_fault(uint64_t addr);
+bool handle_write_fault(int sig, int si_code, uint64_t pc, uint64_t addr);
 
 // Unprotects any write-protected CoW snapshot range overlapping [addr, addr + len) before
 // host kernel syscalls (read/pread/recv/madvise) write into it. Returns true if any range
 // was unprotected.
 bool prepare_write(uint64_t addr, uint64_t len);
 
+// What mach_vm_region answers: the first region of the guest's that ends above `at`, with its
+// logical protection. False: nothing above.
+struct Region {
+  uint64_t lo, hi, offset;
+  int prot;
+  bool shared;
+};
+bool region(uint64_t at, Region* out);
+
 // Keeps the per-process VMA cache in sync with unmaps, overwrites, mprotect, fork, and exec.
 void on_unmap(uint64_t addr, uint64_t len);
+// [addr, addr + len) is private anonymous memory ikernel has just made for the guest, readable and
+// writable (region_notes.h).
+void note_region(uint64_t addr, uint64_t len);
+// Its mapping becomes another, with the same bytes at the same place (vm::make_shareable).
+void forget_region(uint64_t addr, uint64_t len);
 void on_protect(uint64_t addr, uint64_t len, int new_prot);
 void reset_local();
 void reset_lock_after_fork();

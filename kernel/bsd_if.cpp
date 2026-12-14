@@ -150,6 +150,29 @@ void put_sin(uint8_t* dst, uint32_t ip) {
 
 // NET_RT_IFLIST (op == 3) and NET_RT_IFLIST2 (op == 6): Darwin arm64 interface
 // enumeration for getifaddrs(), if_nameindex(), mDNSResponder, and configd.
+void interface_stats(uint8_t* data, bool wide, bool loopback) {
+  auto& io = proc::transfers();
+  uint64_t ipkts = (loopback ? io.lo_packets_in : io.packets_in).load(std::memory_order_relaxed);
+  uint64_t opkts = (loopback ? io.lo_packets_out : io.packets_out).load(std::memory_order_relaxed);
+  uint64_t ibytes = (loopback ? io.lo_received : io.received).load(std::memory_order_relaxed);
+  uint64_t obytes = (loopback ? io.lo_sent : io.sent).load(std::memory_order_relaxed);
+  if (wide) {
+    memcpy(data + 24, &ipkts, 8);
+    memcpy(data + 40, &opkts, 8);
+    memcpy(data + 64, &ibytes, 8);
+    memcpy(data + 72, &obytes, 8);
+  } else {
+    uint32_t ip32 = static_cast<uint32_t>(ipkts);
+    uint32_t op32 = static_cast<uint32_t>(opkts);
+    uint32_t ib32 = static_cast<uint32_t>(ibytes);
+    uint32_t ob32 = static_cast<uint32_t>(obytes);
+    memcpy(data + 20, &ip32, 4);
+    memcpy(data + 28, &op32, 4);
+    memcpy(data + 40, &ib32, 4);
+    memcpy(data + 44, &ob32, 4);
+  }
+}
+
 Sys net_rt_iflist(int af, int op, int idx_filter, uint64_t oldp, uint64_t oldlenp) {
   if (!oldlenp) return oldp ? Sys::fail(d::EFAULT_) : Sys::ok();
   const NetIfInfo info = net_if_info();
@@ -183,6 +206,7 @@ Sys net_rt_iflist(int af, int op, int idx_filter, uint64_t oldp, uint64_t oldlen
     id[3] = mac_len;                // ifi_addrlen
     id[4] = mac_len ? 14 : 0;       // ifi_hdrlen
     memcpy(id + 8, &mtu, 4);        // ifi_mtu
+    if (index == 1 || index == 4) interface_stats(id, v2, index == 1);
     // sockaddr_dl (AF_LINK = 18), padded to 24 bytes (divisible by both 4 and 8).
     uint8_t* sdl = m + hdr_len;
     size_t nlen = strlen(ifname);
@@ -299,6 +323,7 @@ Sys net_if_mib(const int* name, unsigned n, uint64_t oldp, uint64_t oldlenp) {
     d[4] = (idx == 1) ? 0 : 14;       // ifi_hdrlen
     uint32_t mtu = (idx == 1) ? 16384u : 1500u;
     memcpy(d + 8, &mtu, 4);
+    if (idx == 1 || idx == 4) interface_stats(d, true, idx == 1);
   };
   if (n == 6 && name[3] == 2 && name[5] == 1) {  // IFMIB_IFDATA, idx, IFDATA_GENERAL
     if (name[4] != 1 && name[4] != 4) return Sys::fail(d::ENOENT_);
