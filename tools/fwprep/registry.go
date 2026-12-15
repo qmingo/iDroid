@@ -544,18 +544,14 @@ func buildRegistry(dt *dtNode, camera bool) *regNode {
 	drop(tree, "exdisplaypipe")
 	drop(tree, "exdisplaypipe1")
 	if hasDualDisplay {
-		// Single virtual display pipe for now: drop secondary/external display pipes (and
-		// the IOMMU plumbing that only they use) so IOMobileFramebuffer does not wait 30s
-		// for 2 unbacked framebuffers and the system sees a one-display device: SpringBoard
-		// otherwise builds a second, cover display context, whose FBDisplayManager finds no
-		// main display and leaves the HID event graph half-bound (touches reach SpringBoard
-		// and act on nothing). Drop aop-smart-cover so backboardd does not assume a closed
-		// clamshell either.
-		drop(tree, "dispsec")
+		// Dual built-in display pipes (disp0 = cover, dispsec = inner): keep dispsec so
+		// IOMobileFramebuffer exposes both built-in panels and SpringBoard creates both
+		// Embedded (Cover) and Embedded (Inner) contexts. Drop only external display pipe
+		// (dispext0), aop-smart-cover, and unused IOMMU/secondary touch hardware nodes.
 		drop(tree, "dispext0")
 		drop(tree, "aop-smart-cover")
 		for _, n := range []string{
-			"display1", "multi-touch2", "mogul-display2",
+			"multi-touch2", "mogul-display2",
 			"dart-dispsec", "dart-dispsecgrt", "mapper-dispsec", "mapper-dispsec-piodma",
 			"mapper-dispsec-sca", "mapper-dispsec-scl", "mapper-dispsecgrt",
 			"dart-dispext0", "dart-dispext0-isoc", "mapper-dispext0", "mapper-dispext0-dpa",
@@ -564,14 +560,17 @@ func buildRegistry(dt *dtNode, camera bool) *regNode {
 			drop(tree, n)
 		}
 	}
-	// Display: the framebuffer service sits on the DeviceTree's display pipe (disp0), where
-	// IOMobileFramebuffer.framework looks for device_type and the panel properties.
-	if disp0 := find(tree, "disp0"); disp0 != nil {
-		disp0.children = append(disp0.children, &regNode{name: "disp0", class: "IOMobileFramebufferShim",
-			chain: append([]string{"IOMobileFramebufferShim", "IOMobileFramebuffer"}, base...), planes: 1, id: id.take(),
-			props: vDict{{"IOClass", vStr("IOMobileFramebufferShim")}, {"IOProviderClass", vStr("AppleARMIODevice")},
-				{"IOUserClientClass", vStr("IOMobileFramebufferUserClient")}, {"IOMFBDisplayExternal", vBool(false)},
-				{"IOMFBNumLayers", framebufferLayers()}}})
+	// Display: the framebuffer service sits on each built-in display pipe (disp0, and
+	// dispsec on foldables), where IOMobileFramebuffer.framework looks for device_type
+	// and the panel properties.
+	for _, pipe := range []string{"disp0", "dispsec"} {
+		if disp := find(tree, pipe); disp != nil {
+			disp.children = append(disp.children, &regNode{name: pipe, class: "IOMobileFramebufferShim",
+				chain: append([]string{"IOMobileFramebufferShim", "IOMobileFramebuffer"}, base...), planes: 1, id: id.take(),
+				props: vDict{{"IOClass", vStr("IOMobileFramebufferShim")}, {"IOProviderClass", vStr("AppleARMIODevice")},
+					{"IOUserClientClass", vStr("IOMobileFramebufferUserClient")}, {"IOMFBDisplayExternal", vBool(false)},
+					{"IOMFBNumLayers", framebufferLayers()}}})
+		}
 	}
 	if node := find(tree, "backlight"); node != nil && lcd(dt) {
 		node.children = append(node.children, backlightService(node, id))
@@ -828,7 +827,7 @@ func makeRegistry(devicetree, out string, camera bool) error {
 const registryVersion = "7\n"
 
 // And of the foldable iPhone's tree (iPhone19,4), bumped independently of the standard iPhone.
-const duoRegistryVersion = "duo-3\n"
+const duoRegistryVersion = "duo-4\n"
 
 // The same for what buildRegistry makes of a watch's tree alone, so that a change there makes
 // the watches' registries again and leaves the phones' (which keep no tree to make one from

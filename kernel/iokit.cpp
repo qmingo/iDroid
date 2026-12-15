@@ -51,11 +51,14 @@ int g_touch_rotate = 0;
 
 namespace {
 std::atomic<bool>* g_panel_on;
+std::atomic<bool>* g_inner_panel_on;
+bool g_has_inner_panel = false;
 }
 
 void init_panel_power() {
-  // As iBoot leaves the display. All IOMobileFramebuffer clients see the same panel.
+  // As iBoot leaves the display. All IOMobileFramebuffer clients see the same panel(s).
   g_panel_on = new (shm::alloc(sizeof(*g_panel_on))) std::atomic<bool>(true);
+  g_inner_panel_on = new (shm::alloc(sizeof(*g_inner_panel_on))) std::atomic<bool>(true);
 }
 
 namespace {
@@ -843,24 +846,42 @@ void set_prop(Value& dict, const char* key, Value val) {
   dict.dict.emplace_back(key, std::move(val));
 }
 
+bool fb_is_inner(int node) {
+  return g_has_inner_panel && node >= 0 && static_cast<size_t>(node) < g_nodes.size() &&
+         g_nodes[node].name == "dispsec";
+}
+
+void fb_geometry(int node, uint32_t* w, uint32_t* h, uint32_t* ppi) {
+  if (g_has_inner_panel && identity::duo() && !fb_is_inner(node)) {
+    // Cover display (disp0) on iPhone Duo: 466x678 pt @3x = 1398x2034 (SBHScreenType 0x1f).
+    *w = 1398;
+    *h = 2034;
+    *ppi = 460;
+    return;
+  }
+  *w = kPanelWidth;
+  *h = kPanelHeight;
+  *ppi = kPanelPpi ? kPanelPpi : 227;
+}
+
 void sync_display_timing() {
-  if (!g_panel_width && !g_panel_height && hostlink::g_refresh_hz <= 0) return;
+  if (!g_panel_width && !g_panel_height && hostlink::g_refresh_hz <= 0 && !g_has_inner_panel) return;
   auto find_mut = [](Value& dict, const char* key) -> Value* {
     if (dict.t != Value::kDict) return nullptr;
     for (auto& kv : dict.dict)
       if (kv.first == key) return &kv.second;
     return nullptr;
   };
-  const uint32_t w = kPanelWidth;
-  const uint32_t h = kPanelHeight;
-  const uint32_t ppi = kPanelPpi ? kPanelPpi : 227;
   const uint32_t hz = hostlink::g_refresh_hz > 0 ? static_cast<uint32_t>(hostlink::g_refresh_hz) : 0;
-  for (auto& n : g_nodes) {
+  for (size_t idx = 0; idx < g_nodes.size(); ++idx) {
+    auto& n = g_nodes[idx];
     if (n.cls != "IOMobileFramebufferShim") continue;
+    uint32_t w = 0, h = 0, ppi = 0;
+    fb_geometry(static_cast<int>(idx), &w, &h, &ppi);
     Value* timings = find_mut(n.props, "TimingElements");
     if (!timings || timings->t != Value::kArray || timings->arr.empty()) continue;
     Value& elem = timings->arr[0];
-    if (g_panel_width && g_panel_height) {
+    if ((g_panel_width && g_panel_height) || g_has_inner_panel) {
       if (Value* ha = find_mut(elem, "HorizontalAttributes")) {
         set_prop(*ha, "Active", make_num(w, 32));
         set_prop(*ha, "Total", make_num(w + 80, 32));
@@ -942,6 +963,12 @@ void load() {
       for (auto& [key, v] : n.props.dict)
         if (key == "display-scale" && v.t == Value::kData && v.s.size() == 4)
           v.s[0] = static_cast<char>(identity::display_scale());
+    }
+  }
+  for (const auto& n : g_nodes) {
+    if (n.cls == "IOMobileFramebufferShim" && n.name == "dispsec") {
+      g_has_inner_panel = true;
+      break;
     }
   }
   sync_display_timing();
@@ -1541,8 +1568,14 @@ void* show_swaps(void*) {
       if (!gpu::event_wait(e.name, e.value, kSwapWaitMs))
         ILOG(kMissing, "framebuffer: swap %u is shown before its event %llu reached %llu", swap.id,
              (unsigned long long)e.name, (unsigned long long)e.value);
+    if (!swap.surface) {
+      // Inactive panel swap (e.g. cover display while inner display is shown): complete its
+      // signal events without disturbing the active panel's scanout or `shown` state.
+      for (const SwapEvent& e : swap.signals) gpu::event_signal(e.name, e.value);
+      continue;
+    }
     bool copied = false;
-    if (swap.surface) present(swap.id, swap.surface, true, &copied, swap.queued_ns);
+    present(swap.id, swap.surface, true, &copied, swap.queued_ns);
     if (swap.held) iosurface::unhold(swap.surface);
     if (trace_frames) frames_note(taken_ms, swap.queued_ns / 1000000);
     // The surfaces of the swap before are off the glass.
@@ -3294,26 +3327,42 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           inband_out = static_cast<uint32_t>(so.size());
         }
       } else if (cls == "IOMobileFramebufferShim") {
-        // The panel geometry (CLI --panel override or identity::get()). Everything else answers
-        // success with zeros.
+        // Per-pipe panel geometry (disp0 = cover 1398x2034 and dispsec = inner kPanelWidth x kPanelHeight
+        // on dual-display foldables; sole panel otherwise). Everything else answers success with zeros.
+        uint32_t fw = 0, fh = 0, fppi = 0;
+        fb_geometry(cn.node, &fw, &fh, &fppi);
+        const bool is_inner = fb_is_inner(cn.node);
         if (selector == 8 && scalar_out >= 2) {  // GetDisplaySize
-          oscal[0] = kPanelWidth;
-          oscal[1] = kPanelHeight;
+          oscal[0] = fw;
+          oscal[1] = fh;
+          if (g_has_inner_panel && !said_before(0xD1580000ull | (is_inner ? 1u : 0u)))
+            logf("iomfb %s: GetDisplaySize -> %ux%u (main=%d)", g_nodes[cn.node].name.c_str(), fw, fh,
+                 is_inner ? 0 : 1);
         } else if (selector == 28 && scalar_out >= 1) {  // GetDotPitch
-          oscal[0] = kPanelPpi;
+          oscal[0] = fppi;
         } else if (selector == 29 && inband_out >= 8) {  // GetDisplayArea: mm, two floats
-          float mm[2] = {kPanelWidth * 25.4f / kPanelPpi, kPanelHeight * 25.4f / kPanelPpi};
+          float mm[2] = {fw * 25.4f / fppi, fh * 25.4f / fppi};
           memcpy(obytes.data(), mm, 8);
         } else if (selector == 12 && !scalars.empty()) {  // RequestPowerChange(on)
           const bool on = scalars[0] != 0;
-          g_panel_on->store(on, std::memory_order_release);
-          hostlink::power(on);
-          if (!on) swaps_blank();
+          if (g_has_inner_panel) {
+            (is_inner ? g_inner_panel_on : g_panel_on)->store(on, std::memory_order_release);
+            const bool any_on = g_panel_on->load(std::memory_order_acquire) ||
+                                g_inner_panel_on->load(std::memory_order_acquire);
+            logf("iomfb %s: power -> %d (cover=%d inner=%d)", g_nodes[cn.node].name.c_str(),
+                 on ? 1 : 0, g_panel_on->load(std::memory_order_relaxed) ? 1 : 0,
+                 g_inner_panel_on->load(std::memory_order_relaxed) ? 1 : 0);
+            hostlink::power(any_on);
+            if (!any_on) swaps_blank();
+          } else {
+            g_panel_on->store(on, std::memory_order_release);
+            hostlink::power(on);
+            if (!on) swaps_blank();
+          }
         } else if (selector == 18 && scalar_out >= 1) {  // IsMainDisplay
-          // The virtual framebuffer drives the sole built-in panel.
-          oscal[0] = 1;
+          oscal[0] = is_inner ? 0 : 1;
         } else if (selector == 25 && scalar_out >= 1) {  // GetPowerState
-          oscal[0] = g_panel_on->load(std::memory_order_acquire);
+          oscal[0] = (is_inner ? g_inner_panel_on : g_panel_on)->load(std::memory_order_acquire);
         } else if (selector == 4 && scalar_out >= 1) {  // SwapBegin -> swap id
           static uint32_t swap_id = 0;
           oscal[0] = ++swap_id;
@@ -3338,24 +3387,28 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           memcpy(ids, inband.data() + 0x98, sizeof ids);
           Swap swap;
           swap.id = ids[0];
-          for (int l = 1; l <= 4 && !swap.surface; ++l) {
-            if (!ids[l]) continue;
-            if (l > 1) {
-              // Skip small overlay/cursor layers (e.g. 128x128 HW cursor on layer 2) on
-              // cursor-only swaps so they do not replace the primary scanout surface.
-              iosurface::Props lay;
-              void* base = nullptr;
-              if (!iosurface::hold(ids[l], &lay, &base)) continue;
-              const bool full = lay.width >= g_panel_width / 2 && lay.height >= g_panel_height / 2;
-              if (!full && !said_before(0xC0500000ull | (static_cast<uint64_t>(l) << 16) | lay.width)) {
-                logf("iokit: SwapEnd skipped overlay layer %d surf=%u (%lux%lu bpr=%lu)",
-                     l, ids[l], (unsigned long)lay.width, (unsigned long)lay.height,
-                     (unsigned long)lay.bytes_per_row);
+          const bool inner_active = g_has_inner_panel && g_inner_panel_on->load(std::memory_order_acquire);
+          const bool active = !g_has_inner_panel || (inner_active ? is_inner : !is_inner);
+          if (active) {
+            for (int l = 1; l <= 4 && !swap.surface; ++l) {
+              if (!ids[l]) continue;
+              if (l > 1) {
+                // Skip small overlay/cursor layers (e.g. 128x128 HW cursor on layer 2) on
+                // cursor-only swaps so they do not replace the primary scanout surface.
+                iosurface::Props lay;
+                void* base = nullptr;
+                if (!iosurface::hold(ids[l], &lay, &base)) continue;
+                const bool full = lay.width >= fw / 2 && lay.height >= fh / 2;
+                if (!full && !said_before(0xC0500000ull | (static_cast<uint64_t>(l) << 16) | lay.width)) {
+                  logf("iokit: SwapEnd skipped overlay layer %d surf=%u (%lux%lu bpr=%lu)",
+                       l, ids[l], (unsigned long)lay.width, (unsigned long)lay.height,
+                       (unsigned long)lay.bytes_per_row);
+                }
+                iosurface::unhold(ids[l]);
+                if (!full) continue;
               }
-              iosurface::unhold(ids[l]);
-              if (!full) continue;
+              swap.surface = ids[l];
             }
-            swap.surface = ids[l];
           }
           if (inband.size() >= 0x2d0) {
             for (int slot = 0; slot < 5; ++slot) {
