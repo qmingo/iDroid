@@ -76,6 +76,16 @@ public final class MainActivity extends Activity {
         return all;
     }
 
+    private boolean isDuoLandscape() {
+        android.content.SharedPreferences prefs = getSharedPreferences(PhoneDisplay.prefsName(true), MODE_PRIVATE);
+        int[] screen = Device.screenPixels(this);
+        PhoneDisplay display = PhoneDisplay.resolve(true,
+                prefs.getInt(PhoneDisplay.WIDTH, PhoneDisplay.defaultWidth(true)),
+                prefs.getInt(PhoneDisplay.SCALE, PhoneDisplay.defaultScale(true)),
+                screen[0], screen[1]);
+        return display.landscape();
+    }
+
     private void syncMacDisplay() {
         if (!mac) return;
         int displayId = MacExternalDisplay.activityDisplayId(this);
@@ -162,6 +172,8 @@ public final class MainActivity extends Activity {
         lastDensityDpi = getResources().getConfiguration().densityDpi;
         if (mac) {
             syncMacDisplay();
+        } else if (device == Device.DUO && isDuoLandscape()) {
+            setRequestedOrientation(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
         } else {
             setRequestedOrientation(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
         }

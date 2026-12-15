@@ -7,14 +7,15 @@ final class PhoneDisplay {
     static final int AUTO = -1;
     static final int MATCH_SCREEN = 0;
     static final int[] WIDTHS = {320, 346, 390, 460, 520};
-    static final int[] DUO_WIDTHS = {626, 466, 744, 928, 390, 520};
+    static final int[] DUO_WIDTHS = {890, 626, 466, 744, 390, 520};
     final int points, heightPoints, quality, scale, width, height;
     final boolean matched;
 
     static String prefsName(boolean duo) { return duo ? DUO_PREFS : PREFS; }
-    static int defaultWidth(boolean duo) { return duo ? MATCH_SCREEN : 390; }
-    static int defaultScale(boolean duo) { return 3; }
+    static int defaultWidth(boolean duo) { return duo ? 890 : 390; }
+    static int defaultScale(boolean duo) { return duo ? 2 : 3; }
     static int[] widthsFor(boolean duo) { return duo ? DUO_WIDTHS : WIDTHS; }
+    boolean landscape() { return width > height; }
 
     PhoneDisplay(int requested, int quality) {
         this(requested, quality, false);
@@ -59,8 +60,9 @@ final class PhoneDisplay {
     static PhoneDisplay resolve(boolean duo, int requested, int quality, int pw, int ph, boolean saving) {
         if (!duo) return resolve(requested, quality, pw, ph, saving);
         if (requested == MATCH_SCREEN) return forScreen(pw, ph, quality, saving);
-        // Native iPhone Duo (iPhone19,4 / V68AP) inner (626x890 pt) and outer (466x678 pt) displays
-        // match SpringBoardHome's exact SBHScreenType table for native Duo layout and @3x icons.
+        // Native iPhone Duo (iPhone19,4 / V68AP) landscape unfolded (890x626 pt),
+        // portrait unfolded (626x890 pt), and cover (466x678 pt) displays.
+        if (requested == 890) return new PhoneDisplay(890, 626, quality, false, saving);
         if (requested == 626) return new PhoneDisplay(626, 890, quality, false, saving);
         if (requested == 466) return new PhoneDisplay(466, 678, quality, false, saving);
         if (requested > 520) return forWidth(requested, quality, pw, ph, saving);
