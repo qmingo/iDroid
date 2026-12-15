@@ -84,15 +84,8 @@ final class PhoneDisplay {
     static PhoneDisplay forScreen(int pw, int ph, int quality, boolean saving) {
         if (pw <= 0 || ph <= 0) return new PhoneDisplay(390, quality, saving);
         if (pw > ph) { int t = pw; pw = ph; ph = t; }
-        int resolvedScale = quality == AUTO ? (saving ? 2 : 3) : (quality == 2 ? 2 : 3);
         int ptsW = Math.max(320, Math.min(1024, 2 * Math.round(pw / 6f)));
         int ptsH = Math.max(480, Math.min(1200, 2 * Math.round((ptsW * (float) ph / pw) / 2f)));
-        // On square-ish foldable inner screens (aspect > 0.7), @2x has room to keep height >= 866 pt
-        // so iOS sheets, Control Center, and apps are not vertically clipped (e.g. Fold6 -> 744x866 pt).
-        if (resolvedScale == 2 && (float) pw / ph > 0.7f && ptsH < 866) {
-            ptsH = 866;
-            ptsW = Math.max(320, Math.min(1024, 2 * Math.round((ptsH * (float) pw / ph) / 2f)));
-        }
         return new PhoneDisplay(ptsW, ptsH, quality, true, saving);
     }
 

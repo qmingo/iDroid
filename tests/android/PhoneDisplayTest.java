@@ -36,7 +36,7 @@ public final class PhoneDisplayTest {
         PhoneDisplay foldInner = PhoneDisplay.forScreen(1856, 2160, 3);
         if (!foldInner.spec().equals("1854x2160@3")) throw new AssertionError(foldInner.spec());
         PhoneDisplay foldInner2x = PhoneDisplay.forScreen(1856, 2160, 2);
-        if (!foldInner2x.spec().equals("1488x1732@2")) throw new AssertionError(foldInner2x.spec());
+        if (!foldInner2x.spec().equals("1236x1440@2")) throw new AssertionError(foldInner2x.spec());
         PhoneDisplay duoInner = PhoneDisplay.resolve(true, 626, 3, 1856, 2160);
         if (!duoInner.spec().equals("1878x2670@3")) throw new AssertionError(duoInner.spec());
         PhoneDisplay duoOuter = PhoneDisplay.resolve(true, 466, 3, 1856, 2160);
