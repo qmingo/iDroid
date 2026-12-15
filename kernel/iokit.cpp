@@ -2084,6 +2084,94 @@ void orientation_from_host(HidService& d, uint32_t orientation, uint64_t time_ns
   hid_enqueue(d, &q, sizeof q);
 }
 
+// Duo's CMMagicPoseManager / CLDeviceStateNotifier (in SpringBoard) reads device orientation
+// and hinge state from the 8-byte DeviceState vendor-defined report on usage pair (0xFF0C, 0x1D):
+//   [0] report type (2 = 8-byte DeviceState)
+//   [1..3] orientation, orientation0, orientation1 (1..6 matching UIDeviceOrientation)
+//   [4] hingeState (3 = OpenFlat)
+//   [5] tabletopPose (0 = Ambiguous)
+//   [6] stableOrientationState (1 when upright/landscape 1..4)
+//   [7] reserved
+void fill_device_state_report(uint8_t data[8], uint32_t orientation) {
+  const uint8_t orient = (orientation >= 1 && orientation <= 6) ? static_cast<uint8_t>(orientation) : 1;
+  data[0] = 2;
+  data[1] = orient;
+  data[2] = orient;
+  data[3] = orient;
+  data[4] = 3;  // OpenFlat (180 degrees)
+  data[5] = 0;  // tabletopPose: Ambiguous
+  data[6] = (orient >= 1 && orient <= 4) ? 1 : 0;
+  data[7] = 0;
+}
+
+void device_state_from_host(HidService& d, uint32_t orientation, uint64_t time_ns) {
+  if (orientation < 1 || orientation > 6) return;
+  struct {
+    HidEventHeader h;
+    HidVendorDefinedEventData e;
+  } __attribute__((packed)) q{};
+  q.h.timestamp = mach_time_of(d.input_time, time_ns);
+  q.h.sender = g_nodes[d.node].id;
+  q.h.options = kHidOptAbsolute;
+  q.h.event_count = 1;
+  q.e.size = sizeof q.e;
+  q.e.type = 1;  // vendor defined
+  q.e.usage_page = kUsagePageDeviceState;
+  q.e.usage = kUsageDeviceState;
+  q.e.length = 8;
+  fill_device_state_report(q.e.data, orientation);
+  hid_enqueue(d, &q, sizeof q);
+}
+
+struct DeviceStateUpdate { uint64_t time_ns; uint32_t orientation; };
+struct DeviceStateReports {
+  shm::Lock lock;
+  std::atomic<uint32_t> changed;
+  uint32_t current_orientation;  // latest UIDeviceOrientation (1..6), 1 = portrait
+  uint32_t head, count;
+  DeviceStateUpdate pending[16];
+};
+DeviceStateReports* g_device_state;
+pid_t g_device_state_reader;
+
+void submit_device_state(uint32_t orientation, uint64_t time_ns) {
+  if (!g_device_state || orientation < 1 || orientation > 6) return;
+  shm::Hold hold(g_device_state->lock);
+  g_device_state->current_orientation = orientation;
+  constexpr size_t capacity = std::size(g_device_state->pending);
+  if (g_device_state->count == capacity) {
+    g_device_state->head = (g_device_state->head + 1) % capacity;
+    --g_device_state->count;
+  }
+  g_device_state->pending[(g_device_state->head + g_device_state->count) % capacity] = {time_ns, orientation};
+  ++g_device_state->count;
+  shm::wake_all(&g_device_state->changed);
+}
+
+void* deliver_device_state(void*) {
+  for (;;) {
+    DeviceStateUpdate upd{};
+    const uint32_t seen = g_device_state->changed.load();
+    bool have = false;
+    {
+      shm::Hold hold(g_device_state->lock);
+      have = g_device_state->count != 0;
+      if (have) {
+        upd = g_device_state->pending[g_device_state->head];
+        g_device_state->head = (g_device_state->head + 1) % std::size(g_device_state->pending);
+        --g_device_state->count;
+      }
+    }
+    if (!have) {
+      shm::wait(&g_device_state->changed, seen, -1);
+      continue;
+    }
+    std::lock_guard<std::mutex> hold(g_hid_lock);
+    if (auto* d = hid_service_for(kUsagePageDeviceState, kUsageDeviceState))
+      device_state_from_host(*d, upd.orientation, upd.time_ns);
+  }
+}
+
 // Device motion as the AOP reports it: CoreMotion's report, version 3, in a vendor-defined
 // event of the motion page.
 struct DeviceMotionReport {
@@ -2438,11 +2526,13 @@ void input_from_host(const hostlink::Input& in) {
     for (const auto& m : kMotionSensors) {
       if (m.sensor != static_cast<int>(in.a)) continue;
       HidService* d = hid_service_for(m.page, m.usage);
-      if (!d) return;
       if (m.sensor == hostlink::kOrientation) {
-        orientation_from_host(*d, static_cast<uint32_t>(in.x), in.time_ns);
+        const uint32_t orient = static_cast<uint32_t>(in.x);
+        if (d) orientation_from_host(*d, orient, in.time_ns);
+        submit_device_state(orient, in.time_ns);
         return;
       }
+      if (!d) return;
       const double k = m.sensor == hostlink::kGyro ? 180 / M_PI : 1;
       motion_from_host(*d, m.event_type, in.x * k, in.y * k, in.z * k, in.time_ns);
     }
@@ -2578,6 +2668,8 @@ bool surface_props(const std::string& ser, iosurface::Props* p) {
 
 void init_input() {
   g_buttons = shm::make<ButtonReports>();
+  g_device_state = shm::make<DeviceStateReports>();
+  g_device_state->current_orientation = 1;  // portrait
 }
 
 bool disk_node(const char* name, bool* raw, uint32_t* rdev) {
@@ -3034,6 +3126,14 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
             g_button_reader = getpid();
           }
         }
+        if (h->usage_page == kUsagePageDeviceState && h->usage == kUsageDeviceState &&
+            g_device_state_reader != getpid()) {
+          pthread_t reader;
+          if (create_host_thread(&reader, nullptr, deliver_device_state, nullptr) == 0) {
+            pthread_detach(reader);
+            g_device_state_reader = getpid();
+          }
+        }
         hostlink::set_input_sink(input_from_host);
         hostlink::start();
       }
@@ -3418,7 +3518,13 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
             q.e.usage_page = kUsagePageDeviceState;
             q.e.usage = kUsageDeviceState;
             q.e.length = 8;
-            q.e.data[0] = 2;  // open
+            uint32_t orient = 1;
+            if (g_device_state) {
+              shm::Hold hold(g_device_state->lock);
+              if (g_device_state->current_orientation >= 1 && g_device_state->current_orientation <= 6)
+                orient = g_device_state->current_orientation;
+            }
+            fill_device_state_report(q.e.data, orient);
             static int state_asks = 0;
             if (state_asks < 3)
               logf("device-state copyEvent: answered open (ask type %llu, in %zu bytes, out %u)",
