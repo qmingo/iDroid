@@ -15,7 +15,7 @@ import (
 // Bump whenever launchdDisabledLabels, launchdDisabledAppExtensions, or
 // launchdCoreKeepLabels changes so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v18\n"
+const launchdPruneVersion = "p1-2-v19\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -465,6 +465,15 @@ func pruneLaunchdCache(root string) error {
 	duo := isDuo(root)
 	pruneLaunchdDocFor(doc, watch)
 	if duo {
+		if lds, ok := doc["LaunchDaemons"].(map[string]any); ok {
+			for key, rawJob := range lds {
+				if job, ok := rawJob.(map[string]any); ok {
+					if label, _ := job["Label"].(string); duoDisabledLabels[label] {
+						delete(lds, key)
+					}
+				}
+			}
+		}
 		if appex, ok := doc["AppExtensions"].(map[string]any); ok {
 			for _, key := range duoDisabledAppExtensions {
 				delete(appex, key)
@@ -541,6 +550,14 @@ func isDuo(root string) bool {
 		}
 	}
 	return false
+}
+
+// LaunchDaemons disabled on iPhone Duo only:
+// - com.apple.chronod: spawns dozens of WidgetKit extensions in continuous waves after boot
+//   (each burning ~100% CPU and 160-250 MB RAM under RB_DISABLE_GPU=1), exhausting 12 GB RAM
+//   and starving foreground apps such as Preferences.
+var duoDisabledLabels = map[string]bool{
+	"com.apple.chronod": true,
 }
 
 // AppExtensions that crash-loop or burn CPU on iPhone Duo:
