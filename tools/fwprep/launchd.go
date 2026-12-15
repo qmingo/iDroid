@@ -15,7 +15,7 @@ import (
 // Bump whenever launchdDisabledLabels, launchdDisabledAppExtensions, or
 // launchdCoreKeepLabels changes so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v19\n"
+const launchdPruneVersion = "p1-2-v20\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -556,18 +556,35 @@ func isDuo(root string) bool {
 // - com.apple.chronod: spawns dozens of WidgetKit extensions in continuous waves after boot
 //   (each burning ~100% CPU and 160-250 MB RAM under RB_DISABLE_GPU=1), exhausting 12 GB RAM
 //   and starving foreground apps such as Preferences.
+// - com.apple.itunescloudd: iTunes cloud library sync (~176 MB RAM, unusable without Apple ID).
 var duoDisabledLabels = map[string]bool{
-	"com.apple.chronod": true,
+	"com.apple.chronod":      true,
+	"com.apple.itunescloudd": true,
 }
 
-// AppExtensions that crash-loop or burn CPU on iPhone Duo:
+// AppExtensions that crash-loop or burn CPU/RAM on iPhone Duo:
 // - CollectionsPoster.appex: crash-loops with SIGKILL on Duo.
 // - MercuryPosterExtension.appex: V68::Sky::frag requires ProgramScopeResource (not yet
 //   implemented in metal2vulkan) so it crash-loops under GPU and burns 100%+ CPU with a
 //   black backdrop under CPU rendering. Static photo/color wallpapers work without it.
+// - StandBy / Ambient clock & watch-face poster extensions: PosterBoard spawns multiple
+//   instances of these at boot (~3.2 GB RAM + 600% CPU combined), none of which are usable
+//   on Android; LegacyPoster, PhotosPosterProvider, and Gradient/Dynamic backgrounds stay.
 var duoDisabledAppExtensions = []string{
 	"/System/Library/ExtensionKit/Extensions/CollectionsPoster.appex",
 	"/System/Library/ExtensionKit/Extensions/MercuryPosterExtension.appex",
+	"/System/Library/ExtensionKit/Extensions/AmbientPhotoFramePosterProvider.appex",
+	"/System/Library/ExtensionKit/Extensions/CalendarPosterExtension.appex",
+	"/System/Library/ExtensionKit/Extensions/ClockPosterExtension.appex",
+	"/System/Library/ExtensionKit/Extensions/PhotosClockPoster.appex",
+	"/System/Library/ExtensionKit/Extensions/PhotosMemoriesPoster.appex",
+	"/System/Library/ExtensionKit/Extensions/WidgetFaceExtension.appex",
+	"/System/Library/PrivateFrameworks/AmbientUI.framework/PlugIns/InfographPoster.appex",
+	"/System/Library/PrivateFrameworks/ClockFacePosters.framework/PlugIns/SimpleClockPosterExtension.appex",
+	"/System/Library/PrivateFrameworks/ClockFacePosters.framework/PlugIns/SimpleDigitalPosterExtension.appex",
+	"/System/Library/PrivateFrameworks/ClockPoster.framework/PlugIns/ClockPosterExtension.appex",
+	"/Applications/ImagePlaygroundPosterApp.app/Extensions/ImagePlaygroundPosterExtension.appex",
+	"/System/Library/PrivateFrameworks/NanoTimeKit.framework/PlugIns/com.apple.NanoTimeKit.CreateWatchFace.appex",
 }
 
 // disabledLabels are the labels disabled on the root's kind of device.
