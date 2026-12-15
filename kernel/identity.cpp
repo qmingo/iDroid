@@ -83,6 +83,15 @@ bool configure_display(const char* spec) {
       return true;
     }
   }
+  // Native iPhone Duo (iPhone19,4 / V68AP) unfolded inner display is 669x951 pt @3x = 2007x2853
+  // (odd pixel dimensions required for exact SBHScreenType 0x20 match in SpringBoardHome).
+  if (duo() && strcmp(spec, "2007x2853@3") == 0) {
+    g_id.panel_width = 2007;
+    g_id.panel_height = 2853;
+    g_id.panel_ppi = 460;
+    g_scale = 3;
+    return true;
+  }
   // Custom screen-matched phone layouts: even WxH divisible by scale (2 or 3),
   // within safe logical point bounds [320..800] x [480..1200].
   unsigned w = 0, h = 0, scale = 0;

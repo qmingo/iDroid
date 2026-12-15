@@ -2116,10 +2116,17 @@ void device_state_from_host(HidService& d, uint32_t orientation, uint64_t time_n
   q.h.event_count = 1;
   q.e.size = sizeof q.e;
   q.e.type = 1;  // vendor defined
+  q.e.options = kHidOptAbsolute;
   q.e.usage_page = kUsagePageDeviceState;
   q.e.usage = kUsageDeviceState;
   q.e.length = 8;
   fill_device_state_report(q.e.data, orientation);
+  static int ds_sent = 0;
+  if (ds_sent < 5) {
+    logf("device-state enqueue: orient=%u queue=%p port=%#x", orientation,
+         static_cast<void*>(d.queue), d.notify_port);
+    ++ds_sent;
+  }
   hid_enqueue(d, &q, sizeof q);
 }
 

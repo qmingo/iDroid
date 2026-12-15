@@ -13,7 +13,7 @@ final class PhoneDisplay {
 
     static String prefsName(boolean duo) { return duo ? DUO_PREFS : PREFS; }
     static int defaultWidth(boolean duo) { return duo ? 669 : 390; }
-    static int defaultScale(boolean duo) { return duo ? 2 : 3; }
+    static int defaultScale(boolean duo) { return 3; }
     static int[] widthsFor(boolean duo) { return duo ? DUO_WIDTHS : WIDTHS; }
 
     PhoneDisplay(int requested, int quality) {
@@ -59,12 +59,10 @@ final class PhoneDisplay {
     static PhoneDisplay resolve(boolean duo, int requested, int quality, int pw, int ph, boolean saving) {
         if (!duo) return resolve(requested, quality, pw, ph, saving);
         if (requested == MATCH_SCREEN) return forScreen(pw, ph, quality, saving);
-        // Native iPhone Duo (iPhone19,4 / V68AP) unfolded inner display is 669x951 pt
-        // (SBHScreenType 0x20 in SpringBoardHome, portrait physical dimensions; landscape
-        // dual-page + vertical dock activates automatically via DeviceState orientation 3/4)
-        // and cover display is 466x678 pt (SBHScreenType 0x1f). Use @2x for 669x951 so backing
-        // dimensions (1338x1902) stay even while matching exact points. Map legacy 951 -> 669x951.
-        if (requested == 669 || requested == 951) return new PhoneDisplay(669, 951, 2, false, saving);
+        // Native iPhone Duo (iPhone19,4 / V68AP) MobileGestalt fixes ArtworkDeviceScaleFactor = 3,
+        // so unfolded inner display (SBHScreenType 0x20, 669x951 pt) requires 2007x2853@3; cover
+        // display (SBHScreenType 0x1f, 466x678 pt) is 1398x2034@3. Map legacy 951 -> 669x951@3.
+        if (requested == 669 || requested == 951) return new PhoneDisplay(669, 951, 3, false, saving);
         if (requested == 466) return new PhoneDisplay(466, 678, quality, false, saving);
         if (requested > 520) return forWidth(requested, quality, pw, ph, saving);
         return new PhoneDisplay(requested, quality, saving);
@@ -121,7 +119,8 @@ final class PhoneDisplay {
             int w = Integer.parseInt(spec.substring(0, x));
             int h = Integer.parseInt(spec.substring(x + 1, at));
             int s = Integer.parseInt(spec.substring(at + 1));
-            if ((s != 2 && s != 3) || w % 2 != 0 || h % 2 != 0 || w % s != 0 || h % s != 0) return null;
+            boolean duoNative = (w == 2007 && h == 2853 && s == 3);
+            if ((s != 2 && s != 3) || (!duoNative && (w % 2 != 0 || h % 2 != 0)) || w % s != 0 || h % s != 0) return null;
             int pw = w / s, ph = h / s;
             if (pw < 320 || pw > 1024 || ph < 480 || ph > 1200) return null;
             return new PhoneDisplay(pw, ph, s, true, false);
