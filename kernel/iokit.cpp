@@ -2138,7 +2138,7 @@ void submit_device_state(uint32_t orientation, uint64_t time_ns) {
   if (!g_device_state || orientation < 1 || orientation > 6) return;
   shm::Hold hold(g_device_state->lock);
   g_device_state->current_orientation = orientation;
-  constexpr size_t capacity = std::size(g_device_state->pending);
+  const size_t capacity = std::size(g_device_state->pending);
   if (g_device_state->count == capacity) {
     g_device_state->head = (g_device_state->head + 1) % capacity;
     --g_device_state->count;
