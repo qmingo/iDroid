@@ -293,7 +293,9 @@ constexpr char kIfCountName[] = "net.link.generic.system.ifcount";
 constexpr int kIfCountOid[] = {4, 18, 0, 1, 1};  // Darwin net/if_mib.h
 constexpr int kResolve4Oid = 0x1fff;  // net.idroid.resolve4 (bypassing g_dyn)
 constexpr int kProcCpuType = 0x1ffe;  // sysctl.proc_cputype, optionally followed by a guest PID
+constexpr int kGradeCpuType = 0x1ffd;  // kern.grade_cputype
 constexpr char kProcCpuTypeName[] = "sysctl.proc_cputype";
+constexpr char kGradeCpuTypeName[] = "kern.grade_cputype";
 constexpr char kResolve4Name[] = "net.idroid.resolve4";
 
 Sys read_proc_cputype(int32_t target, uint64_t oldp, uint64_t oldlenp, uint64_t newp) {
@@ -346,6 +348,34 @@ bool copy_out(uint64_t dst, const void* src, size_t n) {
 }
 
 namespace {
+
+// kern.grade_cputype: rates a {cputype, cpusubtype[, flags]} slice for the current host
+// (0 = unsupported, >0 = runnable preference). Used by libmacho / InstalledContentLibrary
+// to decide whether arm64e.x1 (subtype 12) slices are runnable; without it, every Duo
+// system app is marked CompatibilityState=2 (32-bit deprecated).
+Sys grade_cputype(uint64_t oldp, uint64_t oldlenp, uint64_t newp, uint64_t newlen) {
+  if (!newp || (newlen != 8 && newlen != 12)) return Sys::fail(d::EINVAL_);
+  int32_t in[3] = {};
+  if (!copy_in(in, newp, newlen)) return Sys::fail(d::EFAULT_);
+  int32_t grade = 0;
+  constexpr int32_t kCpuTypeArm64 = 0x0100000c;
+  if (in[0] == kCpuTypeArm64) {
+    const int32_t sub = in[1] & 0x00ffffff;
+    const int32_t host_sub = identity::cpu_subtype();
+    if (sub == host_sub) grade = (host_sub == 12) ? 4 : 2;
+    else if (sub == 2 && host_sub == 12) grade = 3;
+    else if (sub == 0 || sub == 1) grade = 1;
+  }
+  if (!oldlenp) return oldp ? Sys::fail(d::EFAULT_) : Sys::ok();
+  uint64_t len = sizeof grade;
+  if (oldp) {
+    uint64_t cap = 0;
+    if (!copy_in(&cap, oldlenp, sizeof cap)) return Sys::fail(d::EFAULT_);
+    if (cap < len) return Sys::fail(d::ENOMEM_);
+    if (!copy_out(oldp, &grade, len)) return Sys::fail(d::EFAULT_);
+  }
+  return copy_out(oldlenp, &len, sizeof len) ? Sys::ok() : Sys::fail(d::EFAULT_);
+}
 
 // KERN_PROC_PID: struct kinfo_proc (LP64, 648 bytes on arm64).
 // Layout: XNU bsd/sys/sysctl.h (kinfo_proc, eproc) and bsd/sys/proc.h (extern_proc),
@@ -429,6 +459,15 @@ Sys sysctl(Ctx&, const uint64_t* a) {
     const char* nm = reinterpret_cast<const char*>(a[4]);
     size_t nl = a[5];
     while (nl && nm[nl - 1] == 0) --nl;
+    if (nl == sizeof(kGradeCpuTypeName) - 1 && !memcmp(nm, kGradeCpuTypeName, nl)) {
+      if (!a[3]) return a[2] ? Sys::fail(d::EFAULT_) : Sys::ok();
+      uint64_t len = sizeof kGradeCpuType, cap = 0;
+      if (a[2] && !copy_in(&cap, a[3], 8)) return Sys::fail(d::EFAULT_);
+      if (!copy_out(a[3], &len, 8)) return Sys::fail(d::EFAULT_);
+      if (!a[2]) return Sys::ok();
+      if (cap < len) return Sys::fail(d::ENOMEM_);
+      return copy_out(a[2], &kGradeCpuType, len) ? Sys::ok() : Sys::fail(d::EFAULT_);
+    }
     if (nl == sizeof(kProcCpuTypeName) - 1 && !memcmp(nm, kProcCpuTypeName, nl)) {
       if (!a[3]) return a[2] ? Sys::fail(d::EFAULT_) : Sys::ok();
       uint64_t len = sizeof kProcCpuType, cap = 0;
@@ -486,6 +525,7 @@ Sys sysctl(Ctx&, const uint64_t* a) {
     return Sys::ok();
   }
   if (n == 1 && name[0] == kResolve4Oid) return resolve4(a);
+  if (n == 1 && name[0] == kGradeCpuType) return grade_cputype(a[2], a[3], a[4], a[5]);
   if ((n == 1 || n == 2) && name[0] == kProcCpuType)
     return read_proc_cputype(n == 2 ? name[1] : proc::self_pid(), a[2], a[3], a[4]);
   if (n == 1 && name[0] >= kDynBase && name[0] < kDynBase + g_ndyn) {
@@ -526,6 +566,8 @@ Sys sysctlbyname(Ctx&, const uint64_t* a) {
   if (a[1] == sizeof(kIfCountName) - 1 && !memcmp(nm, kIfCountName, a[1]))
     return net_mib(kIfCountOid, 5, a[2], a[3]);
   if (a[1] == sizeof(kResolve4Name) - 1 && !memcmp(nm, kResolve4Name, a[1])) return resolve4(a);
+  if (a[1] == sizeof(kGradeCpuTypeName) - 1 && !memcmp(nm, kGradeCpuTypeName, a[1]))
+    return grade_cputype(a[2], a[3], a[4], a[5]);
   if (a[1] == sizeof(kProcCpuTypeName) - 1 && !memcmp(nm, kProcCpuTypeName, a[1]))
     return read_proc_cputype(proc::self_pid(), a[2], a[3], a[4]);
   const Entry* e = by_name(nm, a[1]);

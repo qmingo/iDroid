@@ -12,7 +12,7 @@ final class PhoneDisplay {
     final boolean matched;
 
     static String prefsName(boolean duo) { return duo ? DUO_PREFS : PREFS; }
-    static int defaultWidth(boolean duo) { return duo ? 626 : 390; }
+    static int defaultWidth(boolean duo) { return duo ? MATCH_SCREEN : 390; }
     static int defaultScale(boolean duo) { return 3; }
     static int[] widthsFor(boolean duo) { return duo ? DUO_WIDTHS : WIDTHS; }
 

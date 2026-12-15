@@ -1326,7 +1326,7 @@ func imageAddresses(main string, names []string) ([]uint64, error) {
 	return at, err
 }
 
-const duoCachePatchVersion = "duo-1\n" // duo-1: SBWindowSceneAuxiliaryContentWindow touch passthrough
+const duoCachePatchVersion = "duo-2\n" // duo-1: SBWindowSceneAuxiliaryContentWindow touch passthrough; duo-2: rebuild LS cache after kern.grade_cputype
 
 func refreshDuoCachePatches(root string) error {
 	var dir string
@@ -1349,6 +1349,20 @@ func refreshDuoCachePatches(root string) error {
 	}
 	if err := patchCache(dir); err != nil {
 		return err
+	}
+	// Earlier ikernel builds lacked kern.grade_cputype, causing InstalledContentLibrary
+	// to mark every arm64e.x1 system app as CompatibilityState=2 (32-bit deprecated) in
+	// the LaunchServices store. Drop the stale caches once so installd/lsd re-scan them.
+	for _, pat := range []string{
+		filepath.Join(root, "private/var/mobile/Containers/Data/InternalDaemon/*/Library/Caches/*.csstore"),
+		filepath.Join(root, "private/var/containers/Data/System/*/Library/Caches/*.csstore"),
+		filepath.Join(root, "private/var/installd/Library/MobileInstallation/LastBuildInfo.plist"),
+	} {
+		if matches, _ := filepath.Glob(pat); len(matches) > 0 {
+			for _, m := range matches {
+				_ = os.Remove(m)
+			}
+		}
 	}
 	if err := os.MkdirAll(filepath.Dir(stamp), 0o755); err != nil {
 		return err
