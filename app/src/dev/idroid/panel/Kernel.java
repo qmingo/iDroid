@@ -92,15 +92,16 @@ final class Kernel {
         // Hardware rendering, where the GPU's host starts.
         PhoneDisplay display = null;
         String macPanelSpec = null;
-        if (device == Device.PHONE) {
-            android.content.SharedPreferences prefs = c.getSharedPreferences(PhoneDisplay.PREFS, Context.MODE_PRIVATE);
-            int quality = prefs.getInt(PhoneDisplay.SCALE, 3);
+        if (device.phone()) {
+            boolean duo = device == Device.DUO;
+            android.content.SharedPreferences prefs = c.getSharedPreferences(PhoneDisplay.prefsName(duo), Context.MODE_PRIVATE);
+            int quality = prefs.getInt(PhoneDisplay.SCALE, PhoneDisplay.defaultScale(duo));
             // 只在启动时读取一次，保证内核与 GPU 使用同一个分辨率。
             PowerManager power = quality == PhoneDisplay.AUTO ? c.getSystemService(PowerManager.class) : null;
             int[] screen = Device.screenPixels(c);
             try {
-                display = PhoneDisplay.resolve(prefs.getInt(PhoneDisplay.WIDTH, 390),
-                        quality, screen[0], screen[1], power != null && power.isPowerSaveMode()).effective(extra);
+                display = PhoneDisplay.resolve(duo, prefs.getInt(PhoneDisplay.WIDTH, PhoneDisplay.defaultWidth(duo)),
+                        quality, screen[0], screen[1], power != null && power.isPowerSaveMode()).effective(extra, duo);
             } catch (IllegalArgumentException e) {
                 return launchFailed(c, boot, "Invalid phone display option", e);
             }

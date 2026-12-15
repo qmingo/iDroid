@@ -91,7 +91,7 @@ bool configure_display(const char* spec) {
       (scale == 2 || scale == 3) && (w % 2 == 0) && (h % 2 == 0) &&
       (w % scale == 0) && (h % scale == 0)) {
     unsigned pw = w / scale, ph = h / scale;
-    if (pw >= 320 && pw <= 800 && ph >= 480 && ph <= 1200) {
+    if (pw >= 320 && pw <= 1024 && ph >= 480 && ph <= 1200) {
       g_id.panel_width = w;
       g_id.panel_height = h;
       g_id.panel_ppi = scale == 3 ? 460 : 307;

@@ -35,6 +35,14 @@ public final class PhoneDisplayTest {
             throw new AssertionError();
         PhoneDisplay foldInner = PhoneDisplay.forScreen(1856, 2160, 3);
         if (!foldInner.spec().equals("1854x2160@3")) throw new AssertionError(foldInner.spec());
+        PhoneDisplay foldInner2x = PhoneDisplay.forScreen(1856, 2160, 2);
+        if (!foldInner2x.spec().equals("1488x1732@2")) throw new AssertionError(foldInner2x.spec());
+        PhoneDisplay duoFull = PhoneDisplay.resolve(true, 928, 2, 1856, 2160);
+        if (!duoFull.spec().equals("1856x2160@2")) throw new AssertionError(duoFull.spec());
+        if (!stock.effective(java.util.Arrays.asList("--phone-display", "1856x2160@2"), true).spec().equals("1856x2160@2"))
+            throw new AssertionError();
+        if (new PhoneDisplay(390, 3).effective(java.util.Collections.emptyList(), true) == null)
+            throw new AssertionError("duo 390@3 is not duo default");
         for (int w : PhoneDisplay.WIDTHS) {
             PhoneDisplay fast = new PhoneDisplay(w, 2), full = new PhoneDisplay(w, 3);
             if (fast.height * 3 != full.height * 2 || fast.width * 3 != full.width * 2

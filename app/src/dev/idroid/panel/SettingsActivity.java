@@ -286,19 +286,21 @@ public final class SettingsActivity extends Activity {
                         button.post(this::render);
                     });
         }
-        if (Device.current(this) == Device.PHONE) {
-            android.content.SharedPreferences prefs = getSharedPreferences(PhoneDisplay.PREFS, MODE_PRIVATE);
+        if (current.phone()) {
+            boolean duo = current == Device.DUO;
+            android.content.SharedPreferences prefs = getSharedPreferences(PhoneDisplay.prefsName(duo), MODE_PRIVATE);
             int[] screenPx = Device.screenPixels(this);
-            PhoneDisplay display = PhoneDisplay.resolve(prefs.getInt(PhoneDisplay.WIDTH, 390),
-                    prefs.getInt(PhoneDisplay.SCALE, 3), screenPx[0], screenPx[1]);
+            PhoneDisplay display = PhoneDisplay.resolve(duo,
+                    prefs.getInt(PhoneDisplay.WIDTH, PhoneDisplay.defaultWidth(duo)),
+                    prefs.getInt(PhoneDisplay.SCALE, PhoneDisplay.defaultScale(duo)), screenPx[0], screenPx[1]);
             LinearLayout screen = group(getString(R.string.phone_display));
             String zoomDetail = display.matched
                     ? getString(R.string.phone_match_screen, display.points, display.mode())
-                    : getString(R.string.phone_points, display.points);
+                    : (duo ? display.points + " pt · " + display.mode() : getString(R.string.phone_points, display.points));
             row(screen, getString(R.string.phone_zoom), zoomDetail,
-                    v -> chooseDisplay(prefs, display, true));
+                    v -> chooseDisplay(duo, prefs, display, true));
             row(screen, getString(R.string.phone_quality), qualityLabel(display),
-                    v -> chooseDisplay(prefs, display, false));
+                    v -> chooseDisplay(duo, prefs, display, false));
             // The default is worth knowing only while these still are; a choice just made says what it takes.
             ui.footer(screen, hint != null ? hint : getString(R.string.display_next_boot));
         }
@@ -519,12 +521,13 @@ public final class SettingsActivity extends Activity {
                 : mode.scale + "× · " + mode.mode();
     }
 
-    private void chooseDisplay(android.content.SharedPreferences prefs, PhoneDisplay current, boolean zoom) {
+    private void chooseDisplay(boolean duo, android.content.SharedPreferences prefs, PhoneDisplay current, boolean zoom) {
+        int[] widths = PhoneDisplay.widthsFor(duo);
         int[] choices;
         if (zoom) {
-            choices = new int[PhoneDisplay.WIDTHS.length + 1];
+            choices = new int[widths.length + 1];
             choices[0] = PhoneDisplay.MATCH_SCREEN;
-            System.arraycopy(PhoneDisplay.WIDTHS, 0, choices, 1, PhoneDisplay.WIDTHS.length);
+            System.arraycopy(widths, 0, choices, 1, widths.length);
         } else {
             choices = new int[]{2, 3, PhoneDisplay.AUTO};
         }
@@ -540,12 +543,14 @@ public final class SettingsActivity extends Activity {
                     PhoneDisplay m = PhoneDisplay.forScreen(screenPx[0], screenPx[1], current.scale);
                     labels[i] = getString(R.string.phone_match_screen, m.points, m.mode());
                 } else {
-                    labels[i] = getString(R.string.phone_points, n);
+                    PhoneDisplay m = PhoneDisplay.resolve(duo, n, current.scale, screenPx[0], screenPx[1]);
+                    labels[i] = duo
+                            ? m.points + " pt · " + m.mode()
+                            : getString(R.string.phone_points, n);
                 }
             } else {
-                PhoneDisplay mode = current.matched
-                        ? PhoneDisplay.forScreen(screenPx[0], screenPx[1], n)
-                        : new PhoneDisplay(current.points, n);
+                PhoneDisplay mode = PhoneDisplay.resolve(duo,
+                        current.matched ? PhoneDisplay.MATCH_SCREEN : current.points, n, screenPx[0], screenPx[1]);
                 labels[i] = qualityLabel(mode);
             }
         }

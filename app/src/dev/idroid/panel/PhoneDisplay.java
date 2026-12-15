@@ -3,12 +3,18 @@ package dev.idroid.panel;
 
 /** The phone's logical size and the pixels drawn per point, fixed for one boot. */
 final class PhoneDisplay {
-    static final String PREFS = "phone-display", WIDTH = "points", SCALE = "scale";
+    static final String PREFS = "phone-display", DUO_PREFS = "duo-display", WIDTH = "points", SCALE = "scale";
     static final int AUTO = -1;
     static final int MATCH_SCREEN = 0;
     static final int[] WIDTHS = {320, 346, 390, 460, 520};
+    static final int[] DUO_WIDTHS = {390, 460, 520, 618, 744, 928};
     final int points, heightPoints, quality, scale, width, height;
     final boolean matched;
+
+    static String prefsName(boolean duo) { return duo ? DUO_PREFS : PREFS; }
+    static int defaultWidth(boolean duo) { return duo ? MATCH_SCREEN : 390; }
+    static int defaultScale(boolean duo) { return duo ? 2 : 3; }
+    static int[] widthsFor(boolean duo) { return duo ? DUO_WIDTHS : WIDTHS; }
 
     PhoneDisplay(int requested, int quality) {
         this(requested, quality, false);
@@ -46,7 +52,27 @@ final class PhoneDisplay {
         return requested == MATCH_SCREEN ? forScreen(pw, ph, quality, saving) : new PhoneDisplay(requested, quality, saving);
     }
 
-    /** Matches an Android display's portrait aspect ratio at even logical points (3x pixel-aligned). */
+    static PhoneDisplay resolve(boolean duo, int requested, int quality, int pw, int ph) {
+        return resolve(duo, requested, quality, pw, ph, false);
+    }
+
+    static PhoneDisplay resolve(boolean duo, int requested, int quality, int pw, int ph, boolean saving) {
+        if (!duo) return resolve(requested, quality, pw, ph, saving);
+        if (requested == MATCH_SCREEN) return forScreen(pw, ph, quality, saving);
+        if (requested > 520) return forWidth(requested, quality, pw, ph, saving);
+        return new PhoneDisplay(requested, quality, saving);
+    }
+
+    /** Fold-screen preset width matching the Android display's portrait aspect ratio. */
+    static PhoneDisplay forWidth(int ptsW, int quality, int pw, int ph, boolean saving) {
+        if (pw <= 0 || ph <= 0) { pw = 1856; ph = 2160; }
+        if (pw > ph) { int t = pw; pw = ph; ph = t; }
+        ptsW = Math.max(320, Math.min(1024, 2 * Math.round(ptsW / 2f)));
+        int ptsH = Math.max(480, Math.min(1200, 2 * Math.round((ptsW * (float) ph / pw) / 2f)));
+        return new PhoneDisplay(ptsW, ptsH, quality, false, saving);
+    }
+
+    /** Matches an Android display's portrait aspect ratio at even logical points. */
     static PhoneDisplay forScreen(int pw, int ph, int quality) {
         return forScreen(pw, ph, quality, false);
     }
@@ -54,17 +80,28 @@ final class PhoneDisplay {
     static PhoneDisplay forScreen(int pw, int ph, int quality, boolean saving) {
         if (pw <= 0 || ph <= 0) return new PhoneDisplay(390, quality, saving);
         if (pw > ph) { int t = pw; pw = ph; ph = t; }
-        int ptsW = Math.max(320, Math.min(800, 2 * Math.round(pw / 6f)));
+        int resolvedScale = quality == AUTO ? (saving ? 2 : 3) : (quality == 2 ? 2 : 3);
+        int ptsW = Math.max(320, Math.min(1024, 2 * Math.round(pw / 6f)));
         int ptsH = Math.max(480, Math.min(1200, 2 * Math.round((ptsW * (float) ph / pw) / 2f)));
+        // On square-ish foldable inner screens (aspect > 0.7), @2x has room to keep height >= 866 pt
+        // so iOS sheets, Control Center, and apps are not vertically clipped (e.g. Fold6 -> 744x866 pt).
+        if (resolvedScale == 2 && (float) pw / ph > 0.7f && ptsH < 866) {
+            ptsH = 866;
+            ptsW = Math.max(320, Math.min(1024, 2 * Math.round((ptsH * (float) pw / ph) / 2f)));
+        }
         return new PhoneDisplay(ptsW, ptsH, quality, true, saving);
     }
 
     String spec() { return mode() + "@" + scale; }
 
     PhoneDisplay effective(java.util.List<String> args) {
+        return effective(args, false);
+    }
+
+    PhoneDisplay effective(java.util.List<String> args, boolean duo) {
         int i = args.lastIndexOf("--phone-display");
         if (i < 0 && quality == AUTO && args.contains("--panel")) return null;
-        if (i < 0) return standard() ? null : this;
+        if (i < 0) return (duo ? (width == 1854 && height == 2160 && scale == 3) : standard()) ? null : this;
         if (i + 1 < args.size()) {
             String spec = args.get(i + 1);
             for (int w : WIDTHS) for (int s = 2; s <= 3; s++) {
@@ -86,7 +123,7 @@ final class PhoneDisplay {
             int s = Integer.parseInt(spec.substring(at + 1));
             if ((s != 2 && s != 3) || w % 2 != 0 || h % 2 != 0 || w % s != 0 || h % s != 0) return null;
             int pw = w / s, ph = h / s;
-            if (pw < 320 || pw > 800 || ph < 480 || ph > 1200) return null;
+            if (pw < 320 || pw > 1024 || ph < 480 || ph > 1200) return null;
             return new PhoneDisplay(pw, ph, s, true, false);
         } catch (NumberFormatException e) {
             return null;
