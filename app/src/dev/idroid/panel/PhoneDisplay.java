@@ -7,12 +7,12 @@ final class PhoneDisplay {
     static final int AUTO = -1;
     static final int MATCH_SCREEN = 0;
     static final int[] WIDTHS = {320, 346, 390, 460, 520};
-    static final int[] DUO_WIDTHS = {890, 626, 466, 744, 390, 520};
+    static final int[] DUO_WIDTHS = {951, 669, 466, 744, 390, 520};
     final int points, heightPoints, quality, scale, width, height;
     final boolean matched;
 
     static String prefsName(boolean duo) { return duo ? DUO_PREFS : PREFS; }
-    static int defaultWidth(boolean duo) { return duo ? 890 : 390; }
+    static int defaultWidth(boolean duo) { return duo ? 951 : 390; }
     static int defaultScale(boolean duo) { return duo ? 2 : 3; }
     static int[] widthsFor(boolean duo) { return duo ? DUO_WIDTHS : WIDTHS; }
     boolean landscape() { return width > height; }
@@ -60,10 +60,12 @@ final class PhoneDisplay {
     static PhoneDisplay resolve(boolean duo, int requested, int quality, int pw, int ph, boolean saving) {
         if (!duo) return resolve(requested, quality, pw, ph, saving);
         if (requested == MATCH_SCREEN) return forScreen(pw, ph, quality, saving);
-        // Native iPhone Duo (iPhone19,4 / V68AP) landscape unfolded (890x626 pt),
-        // portrait unfolded (626x890 pt), and cover (466x678 pt) displays.
-        if (requested == 890) return new PhoneDisplay(890, 626, quality, false, saving);
-        if (requested == 626) return new PhoneDisplay(626, 890, quality, false, saving);
+        // Native iPhone Duo (iPhone19,4 / V68AP) unfolded inner display is 669x951 pt
+        // (SBHScreenType 0x20 in SpringBoardHome; landscape 951x669 pt, portrait 669x951 pt)
+        // and cover display is 466x678 pt (SBHScreenType 0x1f). Use @2x for 951x669 / 669x951
+        // so backing dimensions (1902x1338 / 1338x1902) stay even while matching exact points.
+        if (requested == 951) return new PhoneDisplay(951, 669, 2, false, saving);
+        if (requested == 669) return new PhoneDisplay(669, 951, 2, false, saving);
         if (requested == 466) return new PhoneDisplay(466, 678, quality, false, saving);
         if (requested > 520) return forWidth(requested, quality, pw, ph, saving);
         return new PhoneDisplay(requested, quality, saving);
