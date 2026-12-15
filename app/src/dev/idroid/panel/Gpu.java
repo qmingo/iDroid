@@ -193,6 +193,7 @@ final class Gpu {
                     }
                     List<String> o = options(c, home, small, enableCamera);
                     if (small && watch) Collections.addAll(o, "--gpu-not", "backboardd");
+                    if (device == Device.DUO) Collections.addAll(o, "--gpu-not", "MercuryPosterExtension");
                     return o;
                 }
                 boolean ended = end(p);

@@ -15,7 +15,7 @@ import (
 // Bump whenever launchdDisabledLabels, launchdDisabledAppExtensions, or
 // launchdCoreKeepLabels changes so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v17\n"
+const launchdPruneVersion = "p1-2-v18\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -543,9 +543,14 @@ func isDuo(root string) bool {
 	return false
 }
 
-// AppExtensions that crash-loop on iPhone Duo and starve the CPU.
+// AppExtensions that crash-loop or burn CPU on iPhone Duo:
+// - CollectionsPoster.appex: crash-loops with SIGKILL on Duo.
+// - MercuryPosterExtension.appex: V68::Sky::frag requires ProgramScopeResource (not yet
+//   implemented in metal2vulkan) so it crash-loops under GPU and burns 100%+ CPU with a
+//   black backdrop under CPU rendering. Static photo/color wallpapers work without it.
 var duoDisabledAppExtensions = []string{
 	"/System/Library/ExtensionKit/Extensions/CollectionsPoster.appex",
+	"/System/Library/ExtensionKit/Extensions/MercuryPosterExtension.appex",
 }
 
 // disabledLabels are the labels disabled on the root's kind of device.
