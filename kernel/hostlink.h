@@ -16,7 +16,7 @@
 //     whatever the last frame was; the rate, in Hz, is how often iOS draws at most, which
 //     is what the client's screen should refresh at: 0 from a server that does not say);
 //   a motion sensor's rate: u32 'IDSR', u32 sensor (1 accelerometer, 2 gyro, 3 magnetometer,
-//     4 device motion, 5 orientation), u32 microseconds between the samples iOS wants of it,
+//     4 device motion, 5 orientation, 6 hinge), u32 microseconds between the samples iOS wants of it,
 //     0: none (sensor off), u32 0. Sent when it changes and, for the sensors that are on, to
 //     a client that connects.
 //   a hardware cursor image: u32 'IDCB', u32 width, u32 height, u32 sequence, then
@@ -48,7 +48,10 @@
 //     it), and g (the phone lying face up reads z -1), radians a second (counterclockwise
 //     about the axis seen from its end), microtesla. Orientation: x is which way up the phone
 //     is held, as UIDeviceOrientation numbers it (1 portrait, 2 upside down, 3 landscape with
-//     the top to the left, 4 to the right, 5 face up, 6 face down), sent when it changes;
+//     the top to the left, 4 to the right, 5 face up, 6 face down), sent when it changes.
+//     Hinge (a foldable's, for an iPhone Duo's angle service): x is how far it is open, in
+//     degrees (0 shut, 180 flat), y the screen in use (1 the folded one, 2 the unfolded one,
+//     0 not said), sent when either changes whether iOS asked or not;
 //   a device motion sample, 48 bytes: u32 'IDDM', f32 attitude (a quaternion x, y, z, w, from
 //     a reference frame with z vertical to the device's axes), f32 rotation rate x, y, z
 //     (radians a second, without the gyro's bias), f32 user acceleration x, y, z (g, without
@@ -107,8 +110,8 @@ extern const char* g_audio_socket;  // --audio-socket: the speaker's Unix socket
 extern int g_refresh_hz;  // --refresh: the panel's refresh rate
 
 // The motion sensors, by their number in 'IDSR' and 'IDSN'.
-enum Sensor : int { kAccelerometer = 1, kGyro = 2, kMagnetometer = 3, kDeviceMotion = 4, kOrientation = 5 };
-inline constexpr int kSensors = 5;
+enum Sensor : int { kAccelerometer = 1, kGyro = 2, kMagnetometer = 3, kDeviceMotion = 4, kOrientation = 5, kHinge = 6 };
+inline constexpr int kSensors = 6;
 
 struct Input {
   enum Kind : uint32_t { kTouch, kTrackpad, kKey, kStylus, kDisconnected, kWheel, kSensor, kDeviceMotion, kPointer } kind;
@@ -189,6 +192,7 @@ struct Picture {
   uint32_t width, height;
   uint64_t bytes_per_row;
   bool rgba16f;
+  bool bgr10xr = false;  // 10-bit extended-range BGR in 32 bits (MTLPixelFormatBGR10_XR)
 };
 inline constexpr int kMaxFps = 30;
 void set_scanout(bool (*lock)(Picture*), void (*unlock)());

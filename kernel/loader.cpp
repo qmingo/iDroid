@@ -56,6 +56,11 @@ struct WrMap {
 };
 
 char g_cache_dir[256];
+// The main file's name: an arm64e_x1 firmware's (an iPhone Duo's, whose code has Armv9.5's
+// PAuth_LR, CPA and CSSC) has dyld_shared_cache_arm64e_x1 and no arm64e cache.
+constexpr char kCacheName[] = "dyld_shared_cache_arm64e";
+constexpr char kCacheNameX1[] = "dyld_shared_cache_arm64e_x1";
+const char* g_cache_name = kCacheName;
 
 // The cache's executable mappings, and the regions next to them that hold PACGA stubs
 // (reserve_pacga_regions). Inherited across fork and kept across exec with the cache.
@@ -72,7 +77,7 @@ std::atomic_flag g_pacga_lock = ATOMIC_FLAG_INIT;
 // The cache's main file as the guest names it: in g_cache_dir, wherever that is.
 const char* cache_guest_path() {
   static char p[320];
-  snprintf(p, sizeof p, "%s/dyld_shared_cache_arm64e", g_cache_dir);
+  snprintf(p, sizeof p, "%s/%s", g_cache_dir, g_cache_name);
   return p;
 }
 char g_wr_files[kMaxWrFiles][path::kMax];
@@ -233,8 +238,8 @@ void make_dynamic_region(const char* guest_dir) {
 // the two functions of QuartzCore that fwprep turned to the CPU renderer in the cache's
 // file (codePatches in tools/fwprep/cache.go) get their first instructions back, in this
 // process's copy of the pages. A word that is neither the patch's nor the original's is
-// another cache: left alone.
-void restore_metal_compositor() {
+// another cache (an iPhone Duo's, which has a list of its own): left alone, and false.
+bool restore_metal_compositor() {
   struct Word { uint64_t addr; uint32_t patched, original; };
   static const Word kWords[] = {
       {0x184301BB4, 0x140DBE09, 0xD503237F},  // AccelServer::renderer: b sw_renderer / pacibsp
@@ -243,14 +248,12 @@ void restore_metal_compositor() {
   };
   for (const Word& w : kWords) {
     auto* p = reinterpret_cast<uint32_t*>(w.addr);
-    if (!vm::range_in_guest(w.addr, 4) || (*p != w.patched && *p != w.original)) {
-      logf("ikernel: the cache's QuartzCore is not the one known: the window server stays on the CPU");
-      return;
-    }
+    if (!vm::range_in_guest(w.addr, 4) || (*p != w.patched && *p != w.original)) return false;
   }
   for (const Word& w : kWords)
     if (*reinterpret_cast<uint32_t*>(w.addr) != w.original && !vm::write_code(w.addr, &w.original, 4))
       fatal("cache code at %#llx: %s", (unsigned long long)w.addr, strerror(errno));
+  return true;
 }
 
 // The same for a cache whose patches fwprep keeps a list of its own for (a watch's: the
@@ -335,39 +338,57 @@ void set_counter_rate() {
   constexpr double kPhoneRate = 24000000.0;
   const double rate = static_cast<double>(commpage::frequency());
   if (rate == kPhoneRate) return;
-  static const uint64_t kSecondsPerTick[] = {
-      0x19F1C62F0,  // AudioToolboxCore
-      0x1B2551B70,  // AudioToolbox (the haptic server and its synthesizer)
-      0x1C1260F88,  // AVFAudio
-      0x206EEF170,  // libAudioDSP
-      0x20DB734B0,  // PHASE
-      0x2265294A8,  // libEmbeddedSystemAUs
-      0x22BEA84B8,  // CoreAudio
-      0x22C2318F8,  // VoiceProcessor
-      0x22C306EC0,  // CoreHaptics
-      0x24BC61C90,  // CoreMIDI
-      0x2833A3D10,  // GameControllerServer
-      0x2C69B7320,  // libAudioDSPCore
+  struct Literals {
+    uint64_t seconds_per_tick[12], ticks_per_second[10];
   };
-  static const uint64_t kTicksPerSecond[] = {
-      0x19F1C5EF0,  // AudioToolboxCore
-      0x1B2551A20,  // AudioToolbox
-      0x1C1260F90,  // AVFAudio
-      0x206EEFDD0,  // libAudioDSP
-      0x2070822E8,  // AudioDSPGraph
-      0x20DB73500,  // PHASE
-      0x226528FE8,  // libEmbeddedSystemAUs
-      0x22BEA82F8,  // CoreAudio
-      0x22C231B98,  // VoiceProcessor
-      0x2C0DB7CD8,  // caulk
+  static const Literals kCaches[] = {
+      {// The phone's and the iPad's cache (24B156)
+       {
+           0x19F1C62F0,  // AudioToolboxCore
+           0x1B2551B70,  // AudioToolbox (the haptic server and its synthesizer)
+           0x1C1260F88,  // AVFAudio
+           0x206EEF170,  // libAudioDSP
+           0x20DB734B0,  // PHASE
+           0x2265294A8,  // libEmbeddedSystemAUs
+           0x22BEA84B8,  // CoreAudio
+           0x22C2318F8,  // VoiceProcessor
+           0x22C306EC0,  // CoreHaptics
+           0x24BC61C90,  // CoreMIDI
+           0x2833A3D10,  // GameControllerServer
+           0x2C69B7320,  // libAudioDSPCore
+       },
+       {
+           0x19F1C5EF0,  // AudioToolboxCore
+           0x1B2551A20,  // AudioToolbox
+           0x1C1260F90,  // AVFAudio
+           0x206EEFDD0,  // libAudioDSP
+           0x2070822E8,  // AudioDSPGraph
+           0x20DB73500,  // PHASE
+           0x226528FE8,  // libEmbeddedSystemAUs
+           0x22BEA82F8,  // CoreAudio
+           0x22C231B98,  // VoiceProcessor
+           0x2C0DB7CD8,  // caulk
+       }},
+      {// The iPhone Duo's (24B91034, arm64e_x1): the same literals of the same libraries
+       {0x19EBBDFC0, 0x1B1DBCC40, 0x1BFD8E548, 0x205AC1410, 0x20C5CA300, 0x2249F66D8, 0x22A348368,
+        0x22A6CE2C8, 0x22A7A4540, 0x249DD75E0, 0x26793B8A0, 0x2C484B720},
+       {0x19EBBDBC0, 0x1B1DBCAF0, 0x1BFD8E550, 0x205AC2070, 0x205C530C8, 0x20C5CA350, 0x2249F6218,
+        0x22A3481A8, 0x22A6CE568, 0x2BE8594C8}},
   };
   auto holds = [](uint64_t addr, double v) {
     return vm::range_in_guest(addr, sizeof v) && !vm::is_free(addr, sizeof v) &&
            memcmp(reinterpret_cast<void*>(addr), &v, sizeof v) == 0;
   };
-  bool known = true;
-  for (uint64_t a : kSecondsPerTick) known = known && holds(a, 1 / kPhoneRate);
-  for (uint64_t a : kTicksPerSecond) known = known && holds(a, kPhoneRate);
+  const Literals* known = nullptr;
+  for (const Literals& c : kCaches) {
+    bool all = true;
+    for (uint64_t a : c.seconds_per_tick) all = all && holds(a, 1 / kPhoneRate);
+    for (uint64_t a : c.ticks_per_second) all = all && holds(a, kPhoneRate);
+    if (all) {
+      known = &c;
+      break;
+    }
+  }
   if (!known) {
     logf("ikernel: the cache's audio libraries are not the ones known: their clock stays at 24 MHz");
     return;
@@ -376,8 +397,8 @@ void set_counter_rate() {
     if (!vm::write_code(addr, &v, sizeof v))
       fatal("cache constant at %#llx: %s", (unsigned long long)addr, strerror(errno));
   };
-  for (uint64_t a : kSecondsPerTick) put(a, 1 / rate);
-  for (uint64_t a : kTicksPerSecond) put(a, rate);
+  for (uint64_t a : known->seconds_per_tick) put(a, 1 / rate);
+  for (uint64_t a : known->ticks_per_second) put(a, rate);
 }
 
 constexpr uint32_t kSvcInsn = 0xD4001001u;           // svc #0x80
@@ -699,9 +720,11 @@ const char* shared_cache_dir() {
   static const char* found = nullptr;
   if (found) return found;
   for (const char* d : kDirs) {
-    char guest[path::kMax], host[path::kMax];
-    snprintf(guest, sizeof guest, "%s/dyld_shared_cache_arm64e", d);
-    if (path::resolve(guest, true, host) == 0 && access(host, R_OK) == 0) return found = d;
+    for (const char* name : {kCacheName, kCacheNameX1}) {
+      char guest[path::kMax], host[path::kMax];
+      snprintf(guest, sizeof guest, "%s/%s", d, name);
+      if (path::resolve(guest, true, host) == 0 && access(host, R_OK) == 0) return found = d;
+    }
   }
   return found = kDirs[0];
 }
@@ -721,11 +744,21 @@ void map_shared_cache(const char* guest_dir) {
   DIR* d = opendir(host);
   if (!d) fatal("cache dir %s: %s", host, strerror(errno));
   char main_path[path::kMax];
-  snprintf(main_path, sizeof main_path, "%s/dyld_shared_cache_arm64e", host);
+  g_cache_name = kCacheName;
+  snprintf(main_path, sizeof main_path, "%s/%s", host, kCacheName);
+  if (access(main_path, R_OK) != 0) {
+    char x1[path::kMax];
+    snprintf(x1, sizeof x1, "%s/%s", host, kCacheNameX1);
+    if (access(x1, R_OK) == 0) {
+      g_cache_name = kCacheNameX1;
+      snprintf(main_path, sizeof main_path, "%s", x1);
+    }
+  }
+  isa_compat::set_x1(g_cache_name == kCacheNameX1);
   map_cache_file(main_path, true);
   if (!g_cache.base) fatal("no shared cache at %s", main_path);
   while (dirent* e = readdir(d)) {
-    if (!is_cache_file(e->d_name) || strcmp(e->d_name, "dyld_shared_cache_arm64e") == 0) continue;
+    if (!is_cache_file(e->d_name) || strcmp(e->d_name, g_cache_name) == 0) continue;
     char p[path::kMax];
     snprintf(p, sizeof p, "%s/%s", host, e->d_name);
     map_cache_file(p, false);
@@ -734,9 +767,10 @@ void map_shared_cache(const char* guest_dir) {
   g_cache_metal = needs_metal();
   if (g_cache_metal) {
     // An iPad's QuartzCore is the phone's, at the phone's addresses (restore_metal_compositor
-    // looks before it writes). macOS has no CPU-only QuartzCore patches to undo.
-    if (identity::ios()) restore_metal_compositor();
-    else if (!identity::mac())
+    // looks before it writes); an iPhone Duo's cache is its own build, and its words are
+    // fwprep's list beside the cache, as a watch's are. macOS has no CPU-only QuartzCore
+    // patches to undo.
+    if (!identity::mac() && !(identity::ios() && restore_metal_compositor()))
       apply_cache_words(host, gpu::kept_from("backboardd") ? "idroid-restore-apps" : "idroid-restore");
   }
   // Even GPU-backed extensions send their snapshots to the CPU window server.

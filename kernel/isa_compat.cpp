@@ -4,6 +4,7 @@
 
 #include <asm/sigcontext.h>
 #include <sys/auxv.h>
+#include <sys/mman.h>
 #include <sys/random.h>
 #include <sys/uio.h>
 #include <unistd.h>
@@ -29,6 +30,7 @@ namespace {
 bool g_jscvt, g_address_pac, g_generic_pac, g_rcpc, g_sha3;
 std::atomic<bool> g_cntpct{false};
 bool g_pacga_stubs = true;
+bool g_x1;  // the firmware is arm64e_x1's (set_x1)
 std::array<uint64_t, 2> g_generic_key;
 
 fpsimd_context* fp_context(mcontext_t& m) {
@@ -114,14 +116,71 @@ plain_forms::CodeRanges g_ranges;
 Lock g_ranges_lock;
 
 plain_forms::Lacks lacks() {
-  return {g_address_pac, g_rcpc, g_cntpct.load(std::memory_order_relaxed)};
+  return {g_address_pac, g_rcpc, g_cntpct.load(std::memory_order_relaxed), g_x1};
+}
+
+// Whether any instruction of the guest's may need a plain form here.
+bool rewrites() { return g_address_pac || g_rcpc || g_cntpct.load(std::memory_order_relaxed) || g_x1; }
+
+// CSSC's islands for images outside the cache (plain_forms::cssc_island), in pages of their own
+// that a branch reaches from the code: 64 KiB at a time, under the lock. Inherited by a fork, gone
+// with the address space at exec (forget_all).
+struct IslandChunk {
+  uint64_t next, end;
+};
+IslandChunk g_islands[64];
+int g_nislands;
+constexpr uint64_t kIslandChunk = 0x10000, kIslandReach = 120ull << 20;
+
+uint64_t island_room(uint64_t pc, int words) {
+  const auto near = [pc](uint64_t a) { return (a > pc ? a - pc : pc - a) < kIslandReach; };
+  for (int i = 0; i < g_nislands; ++i)
+    if (g_islands[i].next + words * 4u <= g_islands[i].end && near(g_islands[i].next)) return g_islands[i].next;
+  if (g_nislands == static_cast<int>(sizeof g_islands / sizeof g_islands[0])) return 0;
+  const uint64_t hint = pc > vm::kGuestLo + (96ull << 20) ? pc - (96ull << 20) : vm::kGuestLo;
+  const uint64_t base = vm::allocate(kIslandChunk, hint);
+  if (!base) return 0;
+  if (!near(base) || !near(base + kIslandChunk) ||
+      mmap(reinterpret_cast<void*>(base), kIslandChunk, PROT_READ | PROT_EXEC,
+           MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED) {
+    // Nothing of the guest's is there yet: only the reservation goes. (Not vm::release, whose
+    // unmapping callback takes g_ranges_lock, which the caller holds.)
+    vm::mark(base, kIslandChunk, false);
+    return 0;
+  }
+  g_islands[g_nislands++] = {base, base + kIslandChunk};
+  return base;
+}
+
+// words[k], the instruction at `at` in the section [lo, hi), becomes a branch to its island.
+void island(uint32_t* words, uint64_t at, uint64_t lo, uint64_t hi) {
+  const uint32_t w = *words;
+  // The code after it as the page will be: plain forms read as they will be written.
+  const auto word = [](uint64_t a) {
+    const uint32_t v = *reinterpret_cast<const uint32_t*>(a);
+    const uint32_t p = plain_forms::plain_form(v, lacks());
+    return p ? p : v;
+  };
+  int budget = 64;
+  const bool dead = plain_forms::flags_dead(word, at + 4, lo, hi, &budget);
+  uint32_t code[plain_forms::kIslandMax];
+  const uint64_t room = island_room(at, plain_forms::kIslandMax);
+  if (!room) return;
+  const int n = plain_forms::cssc_island(w, at, room, dead, code);
+  if (n < 0) {
+    *words = 0xd503201fu;  // NOP: the result was ZR's
+    return;
+  }
+  if (n == 0 || !vm::write_code(room, code, n * 4u)) return;
+  for (int i = 0; i < g_nislands; ++i)
+    if (g_islands[i].next == room) g_islands[i].next += n * 4u;
+  *words = plain_forms::branch_to(at, room);
 }
 
 // The trap at pc: true when its page has been rewritten and the instruction is to run again.
 bool rewrite_page(uint64_t pc) {
   static uint32_t words[vm::kPage / 4];  // (under the lock)
-  const auto l = lacks();
-  if (!l.address_pac && !l.rcpc && !l.cntpct) return false;
+  if (!rewrites()) return false;
   Hold hold(g_ranges_lock);
   if (!g_ranges.contains(pc)) return false;
   const uint64_t page = vm::round_down(pc), page_end = page + vm::kPage;
@@ -135,8 +194,15 @@ bool rewrite_page(uint64_t pc) {
     const size_t count = (hi - lo) / 4;
     memcpy(words, reinterpret_cast<const void*>(lo), count * 4);
     bool changed = false;
-    for (size_t k = 0; k < count; ++k)
-      if (const uint32_t p = plain_forms::plain_form(words[k], l)) words[k] = p, changed = true;
+    for (size_t k = 0; k < count; ++k) {
+      if (const uint32_t p = plain_forms::plain_form(words[k], lacks())) {
+        words[k] = p, changed = true;
+      } else if (g_x1 && plain_forms::cssc_kind(words[k])) {
+        const uint32_t was = words[k];
+        island(&words[k], lo + k * 4, r.lo, r.hi);
+        changed |= words[k] != was;
+      }
+    }
     if (!changed) continue;
     if (!vm::write_code(lo, words, count * 4)) continue;
     if (pc >= lo && pc < hi) done = true;
@@ -146,10 +212,9 @@ bool rewrite_page(uint64_t pc) {
 
 // The trap at pc was taken before another thread rewrote its page: the word is plain by now.
 bool rewritten_meanwhile(uint64_t pc) {
-  const auto l = lacks();
-  if (!l.address_pac && !l.rcpc && !l.cntpct) return false;
+  if (!rewrites()) return false;
   Hold hold(g_ranges_lock);
-  return g_ranges.contains(pc) && plain_forms::is_plain(*reinterpret_cast<const uint32_t*>(pc));
+  return g_ranges.contains(pc) && plain_forms::is_plain(*reinterpret_cast<const uint32_t*>(pc), lacks());
 }
 
 // The cache already contains unsigned addresses and ikernel disables guest
@@ -274,6 +339,98 @@ bool sha3(mcontext_t& m, uint32_t insn) {
   return true;
 }
 
+// ---- arm64e_x1 ----
+//
+// An arm64e_x1 firmware's code (an iPhone Duo's) is built for Armv9.5: PAuth_LR in most functions'
+// prologue and return, CPA's checked pointer arithmetic, and CSSC's scalar CTZ, CNT, ABS and
+// minimum and maximum. The cache has the first two in their plain forms (tools/fwprep/cache.go),
+// and the pages of other images get them as they first trap (rewrite_page). What reaches here is
+// what no page holds in a plain form: corecrypto's (which checks its own code), code that was never
+// an image's (JIT), an ADDPT whose shift no ADD with SP takes; and a CSSC instruction, which has
+// no one-instruction form, where the cache's islands (fwprep's islands.go) do not take it.
+
+// PAuth_LR, with the address keys off (or no PAuth at all), as its plain form: signs and checks
+// that do nothing, and returns.
+bool pc_pauth(mcontext_t& m, uint32_t insn) {
+  const uint32_t p = plain_forms::plain_pc_pauth(insn);
+  if (!p) return false;
+  if (p == 0xd65f0bffu || p == 0xd65f0fffu) {  // RETAA, RETAB
+    const uint64_t target = m.regs[30];
+    if ((target & 3) || !vm::range_in_guest(target, 4)) return false;
+    m.pc = target;
+    return true;
+  }
+  m.pc += 4;
+  return true;
+}
+
+uint64_t reg_or_zero(const mcontext_t& m, unsigned r) { return r == 31 ? 0 : m.regs[r]; }
+
+// ADDPT, SUBPT, MADDPT, MSUBPT: the arithmetic without the check.
+bool cpa(mcontext_t& m, uint32_t insn) {
+  const unsigned rd = insn & 31, rn = (insn >> 5) & 31, rm = (insn >> 16) & 31;
+  if ((insn & 0xbfe0e000u) == 0x9a002000u) {
+    const uint64_t n = rn == 31 ? m.sp : m.regs[rn];
+    const uint64_t v = reg_or_zero(m, rm) << ((insn >> 10) & 7);
+    const uint64_t r = (insn & (1u << 30)) ? n - v : n + v;
+    if (rd == 31) m.sp = r;
+    else m.regs[rd] = r;
+  } else if ((insn & 0xffe00000u) == 0x9b600000u) {
+    const uint64_t prod = reg_or_zero(m, rn) * reg_or_zero(m, rm), a = reg_or_zero(m, (insn >> 10) & 31);
+    const uint64_t r = (insn & (1u << 15)) ? a - prod : a + prod;
+    if (rd != 31) m.regs[rd] = r;
+  } else {
+    return false;
+  }
+  m.pc += 4;
+  return true;
+}
+
+// CSSC: CTZ, CNT, ABS; SMAX, UMAX, SMIN, UMIN of two registers or of a register and an immediate.
+bool cssc(mcontext_t& m, uint32_t insn) {
+  const bool wide = insn >> 31;
+  const unsigned rd = insn & 31, rn = (insn >> 5) & 31;
+  const uint64_t mask = wide ? ~0ull : 0xffffffffull;
+  const uint64_t n = reg_or_zero(m, rn) & mask;
+  const auto sext = [&](uint64_t v) { return wide ? static_cast<int64_t>(v) : static_cast<int64_t>(static_cast<int32_t>(v)); };
+  uint64_t r;
+  if ((insn & 0x7ffffc00u) == 0x5ac01800u) {         // CTZ
+    r = n ? std::countr_zero(n) : (wide ? 64 : 32);
+  } else if ((insn & 0x7ffffc00u) == 0x5ac01c00u) {  // CNT
+    r = std::popcount(n);
+  } else if ((insn & 0x7ffffc00u) == 0x5ac02000u) {  // ABS
+    const int64_t v = sext(n);
+    r = static_cast<uint64_t>(v < 0 ? -static_cast<uint64_t>(v) : static_cast<uint64_t>(v));
+  } else {
+    unsigned opc;
+    uint64_t b;
+    if ((insn & 0x7fe0f000u) == 0x1ac06000u) {  // the register forms
+      opc = (insn >> 10) & 3;
+      b = reg_or_zero(m, (insn >> 16) & 31) & mask;
+    } else if ((insn & 0x7ff00000u) == 0x11c00000u) {  // the immediate forms
+      opc = (insn >> 18) & 3;
+      const uint32_t imm8 = (insn >> 10) & 0xff;
+      b = (opc & 1) ? imm8 : static_cast<uint64_t>(static_cast<int64_t>(static_cast<int8_t>(imm8)));
+      b &= mask;
+    } else {
+      return false;
+    }
+    // opc: 0 SMAX, 1 UMAX, 2 SMIN, 3 UMIN.
+    const bool sign = !(opc & 1), min = opc & 2;
+    const bool less = sign ? sext(n) < sext(b) : n < b;
+    r = (less == min) ? n : b;
+  }
+  if (rd != 31) m.regs[rd] = r & mask;
+  // Each costs a trap: say so as they add up (at 2^20, 2^22, ...), with where the last was.
+  static std::atomic<uint64_t> done{0};
+  const uint64_t count = done.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (count >= (1u << 20) && (count & (count - 1)) == 0 && (std::countr_zero(count) & 1) == 0)
+    logf("ikernel: %llu CSSC instructions done in software, the last at %#llx", static_cast<unsigned long long>(count),
+         static_cast<unsigned long long>(m.pc));
+  m.pc += 4;
+  return true;
+}
+
 }  // namespace
 
 bool emulates_address_pac() { return g_address_pac; }
@@ -281,6 +438,10 @@ bool emulates_generic_pac() { return g_generic_pac; }
 const uint64_t* generic_key() { return g_generic_key.data(); }
 void set_pacga_stubs(bool on) { g_pacga_stubs = on; }
 bool pacga_stubs() { return g_generic_pac && g_pacga_stubs; }
+void set_x1(bool x1) {
+  if (x1 && !g_x1) ILOG(kLoad, "arm64e_x1: PAuth_LR and CPA in plain forms, CSSC in islands or software");
+  g_x1 = x1;
+}
 
 void init() {
   const unsigned long hwcap = getauxval(AT_HWCAP);
@@ -335,6 +496,7 @@ void reset_after_fork() { new (&g_ranges_lock) Lock(); }  // (the lock may be an
 void forget_all() {
   reset_after_fork();
   g_ranges.count = 0;
+  g_nislands = 0;
 }
 
 bool emulate(ucontext_t* uc) {
@@ -359,8 +521,12 @@ bool emulate(ucontext_t* uc) {
   // the shared cache alone (tools/fwprep/cache.go: Options.SoftPacga).
   if ((insn & 0xffff8000u) == 0x8000u && m.pc >= vm::kSharedRegionBase && m.pc < vm::kAllocHint)
     return generic_pac(m, (insn >> 10) & 31, (insn >> 5) & 31, insn & 31);
-  if (!g_jscvt && !g_address_pac && !g_generic_pac && !g_rcpc && !g_sha3) return false;
-  if (plain_forms::plain_form(insn, lacks()) && rewrite_page(m.pc)) return true;
+  if (!g_jscvt && !g_address_pac && !g_generic_pac && !g_rcpc && !g_sha3 && !g_x1) return false;
+  if ((plain_forms::plain_form(insn, lacks()) || (g_x1 && plain_forms::cssc_kind(insn))) && rewrite_page(m.pc))
+    return true;
+  if (g_x1) {
+    if (cssc(m, insn) || pc_pauth(m, insn) || cpa(m, insn)) return true;
+  }
   if (g_jscvt && (insn & 0xfffffc00u) == 0x1e7e0000u)
     return jscvt(m, insn);
   if (g_sha3 && (insn & 0xff000000u) == 0xce000000u)

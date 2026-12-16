@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Local changes to github.com/blacktop/go-apfs v1.0.34 (Apache-2.0).
-# Reuse parsed APFS nodes and inflate whole zlib chunks into the caller's buffer.
+# Reuse parsed APFS nodes and inflate whole zlib chunks into the caller's buffer. Check the
+# node hashes of a seal made with SHA3-256 (an iPhone Duo's OS cryptex), in the second part.
 
 --- a/reader.go
 +++ b/reader.go
@@ -120,3 +121,40 @@
 +		t.Fatalf("invalid zlib checksum: %d, %v", n, err)
 +	}
 +	var out [7]byte
+--- a/reader.go
++++ b/reader.go
+@@ -13,1 +13,2 @@
+-	"crypto/sha256"
++	"crypto/sha256"
++	"crypto/sha3"
+@@ -77,1 +78,4 @@
+-
++
++// readerHashSHA3_256 is the integrity metadata's hash type of a seal of SHA3-256 node hashes.
++const readerHashSHA3_256 = 0x106
++
+@@ -97,1 +101,2 @@
+-	sealed      bool // the volume sets APFS_INCOMPAT_SEALED_VOLUME
++	sealed      bool // the volume sets APFS_INCOMPAT_SEALED_VOLUME
++	sha3        bool // the seal hashes its nodes with SHA3-256, not SHA-256
+@@ -223,1 +228,11 @@
+-	r.sealed = le.Uint64(volume[56:])&uint64(types.APFS_INCOMPAT_SEALED_VOLUME) != 0
++	r.sealed = le.Uint64(volume[56:])&uint64(types.APFS_INCOMPAT_SEALED_VOLUME) != 0
++	if r.sealed {
++		// The integrity metadata (apfs_integrity_meta_oid) names the seal's hash. The cryptexes
++		// of newer devices (iPhone19,4's) have 0x106, whose node hashes are SHA3-256's;
++		// every other value is taken for SHA-256, as before.
++		if a, err := r.mapping(r.omap, le.Uint64(volume[1024:]), r.transaction); err == nil {
++			if meta, err := r.block(a); err == nil && le.Uint32(meta[32:]) >= types.INTEGRITY_META_VERSION_1 {
++				r.sha3 = le.Uint32(meta[40:]) == readerHashSHA3_256
++			}
++		}
++	}
+@@ -264,1 +279,6 @@
+-			block.sum, block.summed = sha256.Sum256(block.data), true
++			if r.sha3 {
++				block.sum = sha3.Sum256(block.data)
++			} else {
++				block.sum = sha256.Sum256(block.data)
++			}
++			block.summed = true

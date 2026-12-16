@@ -11,4 +11,8 @@
     <string name="phone_points_native">%1$d pt wide · matches this screen\'s resolution at 3×</string>
     <string name="phone_next_boot">Saved. Force stop iDroid in Android app settings and reopen it to apply. Default is 390 pt at 3×.</string>
     <string name="phone_quality_auto">Auto · 2× with Android Battery Saver at boot, otherwise 3×</string>
+    <string name="duo_panel">Panel</string>
+    <string name="duo_panel_auto">Follow the screen · the outer panel folded, the inner one unfolded</string>
+    <string name="duo_panel_outer">Outer panel</string>
+    <string name="duo_panel_inner">Inner panel</string>
 </resources>

@@ -56,13 +56,33 @@ uint32_t g_panel_height = 0;
 uint32_t g_panel_ppi = 0;
 int g_touch_rotate = 0;
 
+uint32_t g_panel2_width = 0;
+uint32_t g_panel2_height = 0;
+
 namespace {
-std::atomic<bool>* g_panel_on;
+// The built-in displays: disp0's framebuffer, the main display, and an iPhone Duo's second
+// one (its inner panel, dispsec). Each is switched on and off by itself; the panel link
+// shows one of them, and with it the power the link tells the app: the one the hinge says
+// (the host's screen in use: the outer panel shut, the inner one open) while it is on, else
+// the one switched on last (a Duo's system turns the panel it leaves off). A Duo's system
+// also switches on and draws the panel it is not on in a fold's transition, ahead of the
+// swap, which the link does not show the host's screen.
+constexpr int kDisplays = 2;
+struct Displays {
+  std::atomic<bool> on[kDisplays];
+  std::atomic<bool> fresh[kDisplays];  // switched on, and nothing drawn on it since
+  std::atomic<int> shown;
+  std::atomic<int> hinged;  // the display the hinge says (-1: none told)
+};
+Displays* g_displays;
 }
 
 void init_panel_power() {
-  // As iBoot leaves the display. All IOMobileFramebuffer clients see the same panel.
-  g_panel_on = new (shm::alloc(sizeof(*g_panel_on))) std::atomic<bool>(true);
+  // As iBoot leaves the displays: on. All IOMobileFramebuffer clients see the same panels.
+  g_displays = new (shm::alloc(sizeof(Displays))) Displays{};
+  for (auto& on : g_displays->on) on.store(true);
+  g_displays->shown.store(0);
+  g_displays->hinged.store(-1);
 }
 
 namespace {
@@ -100,6 +120,16 @@ constexpr uint32_t kWrappedKeyMagic = 0x574b4449;  // 'IDKW': AppleKeyStore wrap
 #define kPanelWidth (g_panel_width ? g_panel_width : identity::get().panel_width)
 #define kPanelHeight (g_panel_height ? g_panel_height : identity::get().panel_height)
 #define kPanelPpi (g_panel_ppi ? g_panel_ppi : identity::get().panel_ppi)
+
+// A display's panel, in pixels: the main one's, or the second's (--panel2 or the identity's).
+uint32_t panel_width(int display) {
+  if (display == 0) return kPanelWidth;
+  return g_panel2_width ? g_panel2_width : identity::get().panel2_width;
+}
+uint32_t panel_height(int display) {
+  if (display == 0) return kPanelHeight;
+  return g_panel2_height ? g_panel2_height : identity::get().panel2_height;
+}
 
 // ---- values (OSObject trees) ---------------------------------------------------------------
 
@@ -1479,6 +1509,10 @@ void front_unlock() {
 // so the panel link has nothing to read of it.
 std::atomic<bool> g_front_on_host{false};
 
+// The surface each display was last given, in the process that swaps (backboardd): what the
+// link shows of a display at once when it becomes the one shown.
+std::atomic<uint32_t> g_display_surface[kDisplays];
+
 // A swap names, for each layer, a shared event to wait on and one to signal: the GPU's work
 // on the layer's surface gives the first its value once the picture is in it, and the
 // display gives the second its value once the surface is off the glass, which is what the
@@ -1506,6 +1540,7 @@ struct Swap {
   uint32_t id = 0;
   uint32_t surface = 0;
   std::vector<SwapLayer> layers;  // bottom first
+  int display = 0;                // the framebuffer's (kDisplays)
   std::vector<SwapEvent> waits, signals;
   uint64_t queued_ns = 0;  // when SwapEnd gave it, CLOCK_MONOTONIC: the host times the frame from it
   bool blank = false;      // no swap: the panel is turned off, and shows no surface
@@ -1525,25 +1560,61 @@ bool prepare_picture(uint32_t swap_id, uint32_t surface_id, hostlink::Picture* p
   }
   uint32_t w = static_cast<uint32_t>(lay.width), h = static_cast<uint32_t>(lay.height);
   const bool rgba16f = lay.pixel_format == 0x52476841 && lay.bytes_per_element == 8;  // RGhA
+  // A colour plane of 10-bit extended-range BGR and a plane of 8-bit alpha (the iPhone
+  // Duo's compositor draws its framebuffers so on the GPU): the panel link reads the first.
+  const iosurface::Plane& colour = lay.planes[0];
+  const bool xr = lay.plane_count == 2 && colour.bytes_per_element == 4 && colour.element_width == 1 &&
+                  colour.element_height == 1 && colour.width >= w && colour.height >= h;
+  const uint64_t first = xr ? colour.offset : lay.offset;
+  const uint64_t stride = xr ? colour.bytes_per_row : lay.bytes_per_row;
   const uint64_t bpp = rgba16f ? 8 : 4;
   const uint64_t row_bytes = uint64_t{w} * bpp;
   uint64_t tail_rows = 0;
   const bool valid_layout =
       w && h && w <= 8192 && h <= 8192 && (rgba16f || lay.bytes_per_element == 4) &&
-      lay.plane_count == 0 && lay.offset == 0 && lay.element_width == 1 && lay.element_height == 1 &&
-      lay.bytes_per_row >= row_bytes &&
-      !__builtin_mul_overflow(uint64_t{h - 1}, lay.bytes_per_row, &tail_rows) &&
-      tail_rows <= lay.alloc_size && row_bytes <= lay.alloc_size - tail_rows;
+      (lay.plane_count == 0 || xr) && (xr || lay.offset == 0) && lay.element_width == 1 &&
+      lay.element_height == 1 && stride >= row_bytes &&
+      !__builtin_mul_overflow(uint64_t{h - 1}, stride, &tail_rows) && first <= lay.alloc_size &&
+      tail_rows <= lay.alloc_size - first && row_bytes <= lay.alloc_size - first - tail_rows;
   if (!valid_layout) {
     ILOG(kMissing,
-         "framebuffer: swap %u surface %u invalid layout (%ux%u, bpe=%u, stride=%llu, planes=%u, elem=%ux%u, alloc=%llu)",
-         swap_id, surface_id, w, h, lay.bytes_per_element,
+         "framebuffer: swap %u surface %u invalid layout (%ux%u, format %08x, bpe=%u, stride=%llu, planes=%u, elem=%ux%u, alloc=%llu)",
+         swap_id, surface_id, w, h, lay.pixel_format, lay.bytes_per_element,
          static_cast<unsigned long long>(lay.bytes_per_row), lay.plane_count,
          lay.element_width, lay.element_height, static_cast<unsigned long long>(lay.alloc_size));
     iosurface::unhold(surface_id);
     return false;
   }
-  *picture = {static_cast<const uint8_t*>(base), w, h, lay.bytes_per_row, rgba16f};
+  if (xr && !said_before(0x10B1A9E000000000ull | lay.pixel_format))
+    logf("framebuffer: surface %u is two planes (format %08x), the panel link reads the colour one (%ux%u, %llu a row)",
+         surface_id, lay.pixel_format, w, h, static_cast<unsigned long long>(stride));
+  *picture = {static_cast<const uint8_t*>(base) + first, w, h, stride, rgba16f, xr};
+  return true;
+}
+
+// Whether a picture for `display` is one the panel link shows: the link shows one display
+// (Displays), the other's pictures are its own, and it moves to the other display from that
+// one's first picture on where it becomes the one.
+bool shows(int display) {
+  const int hinged = g_displays->hinged.load(std::memory_order_acquire);
+  if (display == g_displays->shown.load(std::memory_order_acquire)) return true;
+  if (!g_displays->on[display].load(std::memory_order_acquire)) return false;
+  if (hinged >= 0 && g_displays->on[hinged].load(std::memory_order_acquire)) {
+    // The hinge moved to this display: shown from its next picture on. Not from the last it
+    // was given, which is how a fold's transition left it: dimmed to black. The other one's
+    // pictures meanwhile are a transition's, ahead of the swap.
+    if (display != hinged) return false;
+    g_displays->fresh[display].store(false);
+  } else if (hinged >= 0) {
+    // The hinge's display off: iOS is on this one, whatever the hinge says.
+    g_displays->fresh[display].store(false);
+  } else if (!g_displays->fresh[display].exchange(false)) {
+    return false;
+  }
+  g_displays->shown.store(display, std::memory_order_release);
+  logf("framebuffer: the panel link shows display %d (%ux%u)%s", display, panel_width(display),
+       panel_height(display), hinged >= 0 ? ", the hinge's" : "");
+  hostlink::power(true);
   return true;
 }
 
@@ -1555,8 +1626,10 @@ void wait_failed(uint32_t id, const SwapEvent& e) {
 // A null swap is the CPU-only path (synchronous or composed). Return true when
 // the host copied the picture, with any signals it already posted removed from
 // the swap.
-bool present(uint32_t swap_id, uint32_t surface_id, Swap* swap = nullptr, bool combine = false) {
+bool present(int display, uint32_t swap_id, uint32_t surface_id, Swap* swap = nullptr, bool combine = false) {
   using Result = gpulink::SwapResult;
+  if (surface_id) g_display_surface[display].store(surface_id);
+  if (!shows(display)) return false;  // nothing of it reaches the screen: nothing waited for, or copied
   const bool changed = surface_id != g_front.id;
   hostlink::Picture picture{};
   const bool valid = surface_id && (!changed || prepare_picture(swap_id, surface_id, &picture));
@@ -1628,11 +1701,12 @@ class Composer {
     std::lock_guard<std::mutex> hold(lock_);
     if (pid_ != getpid()) {  // a fork's: its parent's surfaces are its parent's to write
       pid_ = getpid();
-      for (Target& t : targets_) t = {};
+      for (auto& display : targets_)
+        for (Target& t : display) t = {};
     }
-    Target& t = targets_[next_];
-    if (!t.id && !make(&t)) return swap.surface;
-    next_ = (next_ + 1) % kTargets;
+    Target& t = targets_[swap.display][next_[swap.display]];
+    if (!t.id && !make(&t, swap.display)) return swap.surface;
+    next_[swap.display] = (next_[swap.display] + 1) % kTargets;
     iosurface::cpu_writes(t.id);
     bool first = true;
     for (const SwapLayer& l : swap.layers) {
@@ -1688,9 +1762,9 @@ class Composer {
     }
   }
 
-  static bool make(Target* t) {
+  static bool make(Target* t, int display) {
     iosurface::Props p{};
-    p.width = kPanelWidth, p.height = kPanelHeight;
+    p.width = panel_width(display), p.height = panel_height(display);
     p.pixel_format = 0x42475241;  // 'BGRA'
     p.bytes_per_element = 4, p.element_width = 1, p.element_height = 1;
     std::vector<uint64_t> out;
@@ -1713,8 +1787,8 @@ class Composer {
 
   std::mutex lock_;
   int pid_ = 0;
-  int next_ = 0;
-  Target targets_[kTargets];
+  int next_[kDisplays] = {};
+  Target targets_[kDisplays][kTargets];  // each display's, of its size
 };
 Composer g_composer;
 
@@ -1732,7 +1806,9 @@ uint64_t frames_now_ms() { return frames_now_ns() / 1000000; }
 
 // --log frames: once a second while swaps come, how many were shown, and how long they stood
 // behind the swaps before them and then waited for their pictures (mean and longest).
-void frames_note(uint64_t taken_ms, uint64_t queued_ms) {
+void frames_note(uint64_t taken_ms, uint64_t queued_ms, int display) {
+  static uint64_t per_display[kDisplays];
+  ++per_display[display];
   static uint64_t since = 0, shown = 0, queued = 0, waited = 0, longest = 0, last_queued = 0, last_shown = 0;
   // Each swap of the second as "a+b": the milliseconds from the swap before's SwapEnd to its
   // own, and from its own SwapEnd until it was shown; '<' before one given before the swap
@@ -1751,6 +1827,9 @@ void frames_note(uint64_t taken_ms, uint64_t queued_ms) {
                          (unsigned long long)(now - queued_ms));
   last_queued = queued_ms, last_shown = now;
   if (now - since < 1000) return;
+  logf("frames: display 0 %llu, display 1 %llu (shown %d)", (unsigned long long)per_display[0],
+       (unsigned long long)per_display[1], g_displays->shown.load());
+  per_display[0] = per_display[1] = 0;
   logf("frames: %llu swaps in %llu ms; behind others %llu ms, for the picture %llu ms each (longest %llu);%s",
        (unsigned long long)shown, (unsigned long long)(now - since), (unsigned long long)(queued / shown),
        (unsigned long long)(waited / shown), (unsigned long long)longest, each);
@@ -1763,7 +1842,7 @@ void* show_swaps(void*) {
   // can run on a guest worker that will later take unrelated work.
   pthread_setname_np(pthread_self(), "display-swap");
   setpriority(PRIO_PROCESS, 0, -8);
-  std::vector<SwapEvent> shown;  // the signals of the swap on the glass
+  std::vector<SwapEvent> on_glass[kDisplays];  // the signals of the swap on each display's glass
   bool settle = false;
   for (;;) {
     Swap swap;
@@ -1785,9 +1864,14 @@ void* show_swaps(void*) {
       swap = std::move(g_swaps.front());
       g_swaps.pop_front();
     }
+    std::vector<SwapEvent>& shown = on_glass[swap.display];
     if (swap.blank) {
-      // The GPU's host shows the surface no longer, so the compositor may let go of it.
-      if (g_front_on_host.exchange(false)) gpu::present_surface(0);
+      // The display is off: its surface is off the glass. The GPU's host shows the surface no
+      // longer where it was the one shown, so the compositor may let go of it.
+      for (const SwapEvent& e : shown) gpu::event_signal(e.name, e.value);
+      shown.clear();
+      if (swap.display == g_displays->shown.load(std::memory_order_acquire) && g_front_on_host.exchange(false))
+        gpu::present_surface(0);
       continue;
     }
     const bool trace_frames = log_on(Log::kFrames);
@@ -1804,14 +1888,14 @@ void* show_swaps(void*) {
       shown.clear();
       // A composed picture is the CPU's, in a surface of the composer's own the GPU never drew:
       // the host's display has no texture of it, so it goes by the panel link.
-      if (uint32_t composed_surface = g_composer.shown(swap)) present(swap.id, composed_surface);
+      if (uint32_t composed_surface = g_composer.shown(swap)) present(swap.display, swap.id, composed_surface);
       copied = true;
     } else {
       // A previous surface still on the glass must be released first.
-      copied = present(swap.id, swap.surface, &swap, shown.empty() && g_front_on_host.load());
+      copied = present(swap.display, swap.id, swap.surface, &swap, shown.empty() && g_front_on_host.load());
     }
     if (swap.held) iosurface::unhold(swap.surface);
-    if (trace_frames) frames_note(taken_ms, swap.queued_ns / 1000000);
+    if (trace_frames) frames_note(taken_ms, swap.queued_ns / 1000000, swap.display);
     // The surfaces of the swap before are off the glass.
     for (const SwapEvent& e : shown) gpu::event_signal(e.name, e.value);
     shown = std::move(swap.signals);
@@ -1830,14 +1914,45 @@ void* show_swaps(void*) {
   return nullptr;
 }
 
-// The panel is turned off: after the swaps given so far, it shows no surface.
-void swaps_blank() {
+// Display `display` is turned off: after the swaps given so far, it shows no surface.
+void swaps_blank(int display) {
   std::lock_guard<std::mutex> hold(g_swaps_lock);
   if (g_swaps_pid != getpid()) return;  // no swap of this process went to the GPU's host
   Swap blank;
   blank.blank = true;
+  blank.display = display;
   g_swaps.push_back(std::move(blank));
   g_swaps_changed.notify_one();
+}
+
+// Which display a framebuffer service is: the second one's sits on the device tree's dispsec
+// (fwprep's registry names it so), the main one's on disp0.
+int display_of(int node) { return g_nodes[node].name == "dispsec" ? 1 : 0; }
+
+// Display `d` is switched on or off. The link moves to the display to show once it draws
+// (present: a panel switched on that iOS leaves dark is not shown), and to the other one where
+// the one it shows goes off and that one is on and has drawn: its last picture at once, but
+// the hinge's display's (a fold's transition left it dimmed), from its next.
+void display_power(int d, bool on) {
+  g_displays->fresh[d].store(on && d != g_displays->shown.load(std::memory_order_acquire));
+  g_displays->on[d].store(on, std::memory_order_release);
+  const int shown = g_displays->shown.load(std::memory_order_acquire);
+  const int hinged = g_displays->hinged.load(std::memory_order_acquire);
+  int want = shown;
+  // The one shown going off, the other on and drawn: the other, but where the hinge says this.
+  if (!on && d == shown && d != hinged && g_displays->on[1 - d].load(std::memory_order_acquire) &&
+      g_display_surface[1 - d].load())
+    want = 1 - d;
+  if (want != shown) {
+    g_displays->shown.store(want, std::memory_order_release);
+    logf("framebuffer: the panel link shows display %d (%ux%u)", want, panel_width(want), panel_height(want));
+    hostlink::power(g_displays->on[want].load(std::memory_order_acquire));
+    // Its last picture at once, but the hinge's display's: a fold's transition left that dimmed.
+    if (uint32_t surface = g_display_surface[want].load(); surface && want != hinged) present(want, 0, surface);
+  } else if (d == shown) {
+    hostlink::power(on);
+  }
+  if (!on) swaps_blank(d);
 }
 
 // The event a port of the caller's names in a swap's state: 0 where it is none of the GPU's.
@@ -1857,7 +1972,7 @@ void swap_end(Swap swap) {
     // frame_hint gets queued_ns, and swaps_blank() works.
     if (swap.waits.empty() && swap.signals.empty() && (!gpu::present() || gpu::kept_from_here())) {
       hold.unlock();
-      if (uint32_t shown = g_composer.shown(swap)) present(swap.id, shown);
+      if (uint32_t shown = g_composer.shown(swap)) present(swap.display, swap.id, shown);
       return;
     }
     g_swaps.clear();
@@ -1865,7 +1980,7 @@ void swap_end(Swap swap) {
     if (create_host_thread(&thread, nullptr, show_swaps, nullptr) != 0) {
       logf("ikernel: no thread for the display's swaps (errno %d)", errno);
       hold.unlock();
-      if (uint32_t shown = g_composer.shown(swap)) present(swap.id, shown);
+      if (uint32_t shown = g_composer.shown(swap)) present(swap.display, swap.id, shown);
       return;
     }
     pthread_detach(thread);
@@ -2003,6 +2118,8 @@ constexpr uint32_t kUsagePointer = 0x02, kUsageKeyboard = 0x06, kUsageConsumerCo
 constexpr uint32_t kUsagePageAppleVendor = 0xFF00, kUsagePageAppleVendorMotion = 0xFF0C, kUsagePageSensor = 0x20;
 constexpr uint32_t kUsageAccel = 0x03, kUsageGyro = 0x09, kUsageCompass = 0x0A;
 constexpr uint32_t kUsageDeviceMotion = 0x05, kUsageDeviceOrientation = 0x8A;
+constexpr uint32_t kUsageHingeAngle = 0xE4;  // the sensor page's hinge angle: an iPhone Duo's angle service
+constexpr uint32_t kUsageDeviceState = 0x1D;  // the motion page's: an iPhone Duo's device state (its pose)
 // The ring/silent switch: a key of the telephony page (Ringer) on a telephony device, down
 // when the switch is at ring. backboardd reads its position at start with copyEvent and
 // takes a phone that gives none for one at silent.
@@ -2019,7 +2136,9 @@ struct HidService {
 std::mutex g_hid_lock;
 std::vector<HidService> g_hid;   // the services with a client
 bool g_ringer_on = true;         // the switch's position: at ring until the host says otherwise
-struct { bool down, from_edge; int source; float x, y; } g_fingers[5];
+// `node`: the digitizer a finger went down on (an iPhone Duo has one for each panel), which
+// has it until it lifts, though the panel shown change under it.
+struct { bool down, from_edge; int source; float x, y; int node; } g_fingers[5];
 struct { bool in_range, touching; int source; float x, y; } g_stylus;
 struct {
   bool down[2];
@@ -2198,7 +2317,9 @@ void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, fl
   // A contact that begins at the rim of the sensor is a finger coming in over the edge
   // of the glass; the sensor says so, and edge swipes (Home, Control Center, back) are
   // only recognized for touches that began that way. 2 mm of the panel count as the rim.
-  const float kRimX = 2.0f / 25.4f * kPanelPpi / kPanelWidth, kRimY = 2.0f / 25.4f * kPanelPpi / kPanelHeight;
+  const int display = g_nodes[d.node].name == "touchscreen2" ? 1 : 0;  // the panel of the digitizer
+  const float kRimX = 2.0f / 25.4f * kPanelPpi / panel_width(display),
+              kRimY = 2.0f / 25.4f * kPanelPpi / panel_height(display);
   // The sensor keeps saying so for every report of that contact, to its lift: UIKit's edge pan
   // recognizers read the flag from each sample, and one that needs some travel before it
   // begins (the Home gesture from the bottom edge) fails on moves without it.
@@ -2234,6 +2355,9 @@ void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, fl
     auto& g = g_fingers[k];
     bool changed = k == finger;
     if (!g.down && !changed) continue;
+    // The contacts of this digitizer's panel alone: a finger still down on the other panel (an
+    // iPhone Duo's, the shown one changed under it) is that digitizer's.
+    if (!changed && g.node != d.node) continue;
     if (g.down) {
       ++active;
       if (mac) {
@@ -2489,6 +2613,162 @@ void orientation_from_host(HidService& d, uint32_t orientation, uint64_t time_ns
   hid_enqueue(d, &q, sizeof q);
 }
 
+struct HidHingeAngleEventData {  // kIOHIDEventTypeHingeAngle's, 48 bytes (IOHIDEventCreateHingeAngleEvent)
+  uint32_t size, type, options;
+  uint8_t depth, reserved[3];
+  double angle, mechanical_angle, velocity;  // degrees, degrees a second
+  uint8_t state, unused[7];
+};
+static_assert(sizeof(HidHingeAngleEventData) == 48);
+
+// The hinge's latest angle, for copyEvent of the angle service in any process (shared memory,
+// made before the first fork).
+struct LatestHinge {
+  shm::Lock lock;
+  bool have;
+  struct {
+    HidEventHeader h;
+    HidHingeAngleEventData e;
+    // The AOP's word on it, a child: a vendor-defined event of the motion page (usage 0x80)
+    // whose 21 bytes end in how far open the hinge is (0 shut, 1 flat) and a flag. CoreMotion
+    // takes the hinge's progress from it, and SpringBoard its pose's angle from the progress.
+    HidEventHeader child_h;
+    uint32_t size, type, options;
+    uint8_t depth, reserved[3];
+    uint16_t usage_page, usage;
+    uint32_t version, length;
+    uint8_t unknown[16];
+    float progress;
+    uint8_t flags;
+  } __attribute__((packed)) q;
+};
+LatestHinge* g_latest_hinge;
+
+// What the motion coprocessor works out of the hinge and gravity, as CoreMotion's device state
+// notifier copies it from the device state service (and SpringBoard's magic pose, which picks
+// the panel, is made of): a vendor-defined event of the motion page whose data is the report,
+// type 2 and seven bytes, CMDeviceStateEvent's properties A (the device orientation, 1
+// portrait), A0, A1 (the cover's and the inner panel's orientation), B (the hinge: 1 closed,
+// 2 partially open, 3 open flat), C (the tabletop pose: 0 none), D (stable: 1) and one unused.
+struct DeviceStateEvent {
+  HidEventHeader h;
+  uint32_t size, type, options;
+  uint8_t depth, reserved[3];
+  uint16_t usage_page, usage;
+  uint32_t version, length;
+  uint8_t report[8];
+} __attribute__((packed));
+
+struct LatestDeviceState {
+  shm::Lock lock;
+  bool have;
+  DeviceStateEvent q;
+};
+LatestDeviceState* g_latest_state;
+
+int hid_node_of(uint32_t page, uint32_t usage);
+
+// What the device state says now: the hinge's state (0: not told yet) and the device's
+// orientation, the way up the phone is held (UIDeviceOrientation, 1 portrait to 4).
+uint8_t g_state_hinge, g_state_orientation = 1;
+
+// Sends the device state: the device's orientation as all three of A, A0 and A1 (the cover's
+// and the inner panel's, each as the device is held: the inner panel shows its wide layout
+// with the device upright, as the phone is held open like a book), and the hinge's state.
+void send_device_state(uint64_t time_ns) {
+  HidService* d = hid_service_for(kUsagePageAppleVendorMotion, kUsageDeviceState);
+  if (!d) {
+    const int node = hid_node_of(kUsagePageAppleVendorMotion, kUsageDeviceState);
+    if (node >= 0) d = hid_service(node);
+  }
+  if (!d) return;
+  DeviceStateEvent q{};
+  q.h.timestamp = mach_time_of(d->input_time, time_ns);
+  q.h.sender = g_nodes[d->node].id;
+  q.h.event_count = 1;
+  q.size = sizeof q - sizeof q.h;
+  q.type = 1;  // kIOHIDEventTypeVendorDefined
+  q.usage_page = kUsagePageAppleVendorMotion;
+  q.usage = kUsageDeviceState;
+  q.length = sizeof q.report;
+  const uint8_t o = g_state_orientation;
+  const uint8_t report[8] = {2, o, o, o, g_state_hinge, 0, 1, 0};
+  memcpy(q.report, report, sizeof report);
+  ILOG(kMissing, "device state: hinge %u, orientation %u", g_state_hinge, o);
+  if (g_latest_state) {
+    shm::Hold hold(g_latest_state->lock);
+    g_latest_state->q = q;
+    g_latest_state->have = true;
+  }
+  hid_enqueue(*d, &q, sizeof q);
+}
+
+// The hinge's state from its angle: shut below 30 degrees, flat from 150 on, as the panels
+// are used (the outer one shut, the inner one flat). Where the host says its screen in use
+// (`screen`: 1 the folded one, 2 the unfolded one), shut with the folded screen and partly
+// open or flat by the angle with the unfolded one: SpringBoard plays a fold's transition by
+// the angle alone, and the panel it ends on is the state's. Sent when it changes.
+void device_state_from_hinge(double degrees, int screen, uint64_t time_ns) {
+  const uint8_t hinge = screen == 1 ? 1 : degrees >= 150 ? 3 : screen == 2 || degrees >= 30 ? 2 : 1;
+  if (hinge == g_state_hinge) return;
+  g_state_hinge = hinge;
+  // The panel the host's screen in use is (the app keeps the angle on its side): the link
+  // shows it from the compositor's next picture of either display on.
+  if (g_displays) g_displays->hinged.store(hinge == 1 ? 0 : 1, std::memory_order_release);
+  send_device_state(time_ns);
+}
+
+// The device's orientation, as the host's turns tell it: sent where it changes, once the hinge
+// is known (face up and face down keep the way up it was held last, as the panels do).
+void device_state_from_orientation(uint32_t orientation, uint64_t time_ns) {
+  if (orientation < 1 || orientation > 4 || orientation == g_state_orientation) return;
+  g_state_orientation = static_cast<uint8_t>(orientation);
+  if (g_state_hinge) send_device_state(time_ns);
+}
+
+// How far the hinge is open, in degrees (0 shut, 180 flat), as CoreMotion's angle notifier (in
+// SpringBoard) reads the angle service: a hinge angle event (type 44), the angle as both its
+// angle and its mechanical one, and how fast it moved since the last.
+void hinge_from_host(HidService& d, double degrees, int screen, uint64_t time_ns) {
+  static double last_degrees;
+  static uint64_t last_ns;
+  decltype(LatestHinge::q) q{};
+  q.h.timestamp = mach_time_of(d.input_time, time_ns);
+  q.h.sender = g_nodes[d.node].id;
+  q.h.event_count = 2;
+  q.e.size = sizeof q.e;
+  q.e.type = 44;  // kIOHIDEventTypeHingeAngle
+  // The phase, the options' top byte (IOHIDEventGetPhase): the notifier takes an event without
+  // one for invalid. Changed: the hinge moved (or is where it was told it is).
+  q.e.options = 2u << 24;
+  q.e.angle = q.e.mechanical_angle = degrees;
+  // Its state (the notifier takes none for no update of the pose's angle): 1, the angle known.
+  q.e.state = 1;
+  q.child_h = q.h;
+  q.child_h.event_count = 1;
+  q.size = sizeof q - offsetof(decltype(q), size);
+  q.type = 1;  // kIOHIDEventTypeVendorDefined
+  q.depth = 1;
+  q.usage_page = kUsagePageAppleVendorMotion;
+  q.usage = 0x80;
+  q.length = sizeof q.unknown + sizeof q.progress + sizeof q.flags;
+  q.progress = static_cast<float>(std::clamp(degrees / 180.0, 0.0, 1.0));
+  if (last_ns && time_ns > last_ns) q.e.velocity = (degrees - last_degrees) * 1e9 / (time_ns - last_ns);
+  static double logged = -1000;
+  if (log_on(Log::kMissing) && std::fabs(degrees - logged) >= 30) {
+    logged = degrees;
+    logf("hinge: %.0f degrees", degrees);
+  }
+  last_degrees = degrees, last_ns = time_ns;
+  if (g_latest_hinge) {
+    shm::Hold hold(g_latest_hinge->lock);
+    g_latest_hinge->q = q;
+    g_latest_hinge->have = true;
+  }
+  hid_enqueue(d, &q, sizeof q);
+  device_state_from_hinge(degrees, screen, time_ns);
+}
+
 // Device motion as the AOP reports it: CoreMotion's report, version 3, in a vendor-defined
 // event of the motion page.
 struct DeviceMotionReport {
@@ -2552,7 +2832,8 @@ constexpr MotionSensor kMotionSensors[] = {
     {hostlink::kGyro, kUsagePageAppleVendor, kUsageGyro, 20},
     {hostlink::kMagnetometer, kUsagePageAppleVendor, kUsageCompass, 21},
     {hostlink::kDeviceMotion, kUsagePageAppleVendorMotion, kUsageDeviceMotion, 1},
-    {hostlink::kOrientation, kUsagePageSensor, kUsageDeviceOrientation, 10}};
+    {hostlink::kOrientation, kUsagePageSensor, kUsageDeviceOrientation, 10},
+    {hostlink::kHinge, kUsagePageSensor, kUsageHingeAngle, 44}};
 
 const MotionSensor* motion_sensor_of(uint32_t page, uint32_t usage) {
   for (const auto& m : kMotionSensors)
@@ -2697,6 +2978,17 @@ void panel_key(uint32_t key, bool down) {
   if (d) enqueue_key(*d, page, usage, down);
 }
 
+// The touch sensor of the panel the link shows: an iPhone Duo's second panel has its own
+// (the registry's touchscreen2), which backboardd ties to that panel.
+HidService* panel_touchscreen() {
+  const bool second = g_displays && g_displays->shown.load(std::memory_order_acquire) == 1;
+  for (auto& h : g_hid)
+    if (h.usage_page == kUsagePageDigitizer && h.usage == kUsageTouchScreen &&
+        (g_nodes[h.node].name == "touchscreen2") == second)
+      return &h;
+  return hid_service_for(kUsagePageDigitizer, kUsageTouchScreen);
+}
+
 void input_from_host(const hostlink::Input& in) {
   std::lock_guard<std::mutex> hold(g_hid_lock);
   if (in.kind == hostlink::Input::kDisconnected) {
@@ -2715,11 +3007,10 @@ void input_from_host(const hostlink::Input& in) {
       if (s) stylus_from_host(*s, 6, 0, g_stylus.x, g_stylus.y, 0.f, 0.f, 0.f, 0);
       else g_stylus = {};
     }
-    if (HidService* d = hid_service_for(kUsagePageDigitizer, kUsageTouchScreen)) {
-      for (uint32_t i = 0; i < 5; ++i) {
-        auto& f = g_fingers[i];
-        if (f.down && f.source == in.source) touch_from_host(*d, i, 3, f.x, f.y, 0);
-      }
+    for (uint32_t i = 0; i < 5; ++i) {
+      auto& f = g_fingers[i];
+      if (!f.down || f.source != in.source) continue;
+      if (HidService* d = hid_service(f.node)) touch_from_host(*d, i, 3, f.x, f.y, 0);
     }
     bool release = false;
     if (g_trackpad.source == in.source) {
@@ -2753,16 +3044,21 @@ void input_from_host(const hostlink::Input& in) {
     return;
   }
   if (in.kind == hostlink::Input::kTouch || in.kind == hostlink::Input::kTrackpad) {
-    HidService* d = in.kind == hostlink::Input::kTouch
-                        ? hid_service_for(kUsagePageDigitizer, kUsageTouchScreen) : nullptr;
+    HidService* d = in.kind == hostlink::Input::kTouch ? panel_touchscreen() : nullptr;
     if (d) {
       if (!d->queue || !d->notify_port || in.a >= 5) return;
       auto& f = g_fingers[in.a];
       if (in.b == 0) {
         // A new panel may already be taking input while the old connection is closing.
-        if (f.down) touch_from_host(*d, in.a, 3, f.x, f.y, in.time_ns);
+        if (f.down)
+          if (HidService* was = hid_service(f.node)) touch_from_host(*was, in.a, 3, f.x, f.y, in.time_ns);
         f.source = in.source;
-      } else if (f.source != in.source) return;
+        f.node = d->node;
+      } else if (f.source != in.source) {
+        return;
+      } else if (f.down && f.node != d->node) {
+        if (HidService* was = hid_service(f.node)) d = was;
+      }
       touch_from_host(*d, in.a, in.b, in.x, in.y, in.time_ns);
     } else {
       if (in.kind == hostlink::Input::kTouch) {
@@ -2902,10 +3198,22 @@ void input_from_host(const hostlink::Input& in) {
         const bool seed_only = in.z != 0.f;
         if (!synthetic && orient >= 1 && orient <= 6 && g_buttons)
           g_buttons->orientation.store(orient, std::memory_order_release);
+        if (!synthetic) device_state_from_orientation(orient, in.time_ns);
         if (!seed_only) {
           if (HidService* d = hid_service_for(m.page, m.usage))
             orientation_from_host(*d, orient, in.time_ns);
         }
+        return;
+      }
+      if (m.sensor == hostlink::kHinge) {
+        // The hinge is told once, as the link connects, maybe before the event system opens
+        // its service: kept as the latest angle all the same, for the first copy of it.
+        HidService* d = hid_service_for(m.page, m.usage);
+        if (!d) {
+          const int node = hid_node_of(m.page, m.usage);
+          if (node >= 0) d = hid_service(node);
+        }
+        if (d) hinge_from_host(*d, in.x, static_cast<int>(in.y), in.time_ns);
         return;
       }
       HidService* d = hid_service_for(m.page, m.usage);
@@ -3507,6 +3815,8 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       if (!need_node()) return true;
       uint32_t type = rd.u32();
       ILOG(kMissing, "IOServiceOpen %s type %u", g_nodes[node].cls.c_str(), type);
+      if (g_nodes[node].cls == "IOMobileFramebufferShim" || g_nodes[node].name == "angle")
+        ILOG(kMissing, "iokit: %s opened (type %u) by pid %d", g_nodes[node].name.c_str(), type, getpid());
       if (conforms(g_nodes[node], gpu::kServiceClass) && type == gpu::kEventClient) {
         // A shared event's port: no connection of this process's, an object every process
         // that is handed it reads the same.
@@ -3526,7 +3836,10 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       const uint64_t opened = g_conns.add(node, type);
       if (conforms(g_nodes[node], "IOHIDEventService") && type == kHidFastPathClientType) {
         const MotionSensor* m = motion_sensor_of(node);
-        if (!m || m->sensor != hostlink::kDeviceMotion) { out.ret = kIOReturnUnsupported; return true; }
+        if (!m || (m->sensor != hostlink::kDeviceMotion && m->sensor != hostlink::kHinge)) {
+          out.ret = kIOReturnUnsupported;
+          return true;
+        }
       } else if (conforms(g_nodes[node], "IOHIDEventService")) {
         if (type != kHidEventServiceClientType) { out.ret = kIOReturnUnsupported; return true; }
         std::lock_guard<std::mutex> hold(g_hid_lock);
@@ -3645,8 +3958,19 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       } else if (cn.type == kHidFastPathClientType) {
         // 0 opens, 1 closes, 2 copies the latest event into the mapping (u32 size, the
         // event), none when the host's device motion is not on (a quarter of a second old).
+        // The hinge's (CoreMotion's angle notifier): its latest angle, however old (it is
+        // sent as it changes).
         if (selector > 2) { out.ret = kIOReturnUnsupported; return true; }
-        if (selector == 2 && cn.fast_path) {
+        const MotionSensor* fm = motion_sensor_of(cn.node);
+        if (selector == 2 && cn.fast_path && fm && fm->sensor == hostlink::kHinge) {
+          shm::Hold hold(g_latest_hinge->lock);
+          if (g_latest_hinge->have) {
+            memcpy(cn.fast_path + 1, &g_latest_hinge->q, sizeof g_latest_hinge->q);
+            __atomic_store_n(cn.fast_path, static_cast<uint32_t>(sizeof g_latest_hinge->q), __ATOMIC_RELEASE);
+          } else {
+            __atomic_store_n(cn.fast_path, 0u, __ATOMIC_RELEASE);
+          }
+        } else if (selector == 2 && cn.fast_path) {
           shm::Hold hold(g_latest_motion->lock);
           const uint64_t now = now_ns();
           if (g_latest_motion->time_ns && now - g_latest_motion->time_ns < 250000000ull) {
@@ -3754,31 +4078,29 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           }
         }
       } else if (cls == "IOMobileFramebufferShim") {
-        // The panel geometry (CLI --panel override or identity::get()). Everything else answers
-        // success with zeros.
+        // The panel geometry (CLI --panel override or identity::get(); the second display's
+        // --panel2 or the identity's panel2). Everything else answers success with zeros.
+        const int display = display_of(cn.node);
+        const uint32_t pw = panel_width(display), ph = panel_height(display);
         if (selector == 8 && scalar_out >= 2) {  // GetDisplaySize
-          oscal[0] = kPanelWidth;
-          oscal[1] = kPanelHeight;
+          oscal[0] = pw;
+          oscal[1] = ph;
         } else if (selector == 28 && scalar_out >= 1) {  // GetDotPitch
           oscal[0] = kPanelPpi;
         } else if (selector == 29 && inband_out >= 8) {  // GetDisplayArea: inches, {height, width}
           const uint32_t ppi = kPanelPpi ? kPanelPpi : 227;
-          float area_in[2] = {static_cast<float>(kPanelHeight) / ppi,
-                              static_cast<float>(kPanelWidth) / ppi};
+          float area_in[2] = {static_cast<float>(ph) / ppi, static_cast<float>(pw) / ppi};
           memcpy(obytes.data(), area_in, 8);
         } else if (selector == 12 && !scalars.empty()) {  // RequestPowerChange(on)
           const bool on = scalars[0] != 0;
-          g_panel_on->store(on, std::memory_order_release);
-          hostlink::power(on);
-          if (!on) {
-            swaps_blank();
-            if (identity::mac()) hostlink::cursor_pos(0, 0, 0, 0, kPanelWidth, kPanelHeight, false);
-          }
+          ILOG(kMissing, "framebuffer: display %d power %d (pid %d)", display, on, getpid());
+          display_power(display, on);
+          if (!on && identity::mac()) hostlink::cursor_pos(0, 0, 0, 0, kPanelWidth, kPanelHeight, false);
         } else if (selector == 18 && scalar_out >= 1) {  // IsMainDisplay
-          // The virtual framebuffer drives the sole built-in panel.
-          oscal[0] = 1;
+          // disp0's: the main display (the only one but on an iPhone Duo).
+          oscal[0] = display == 0;
         } else if (selector == 25 && scalar_out >= 1) {  // GetPowerState
-          oscal[0] = g_panel_on->load(std::memory_order_acquire);
+          oscal[0] = g_displays->on[display].load(std::memory_order_acquire);
         } else if (selector == 4 && scalar_out >= 1) {  // SwapBegin -> swap id
           static uint32_t swap_id = 0;
           oscal[0] = ++swap_id;
@@ -3816,6 +4138,10 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           const bool cursor_only = active_mask == kCursorLayer;
           Swap swap;
           swap.id = ids[0];
+          swap.display = display;
+          if (log_on(Log::kMissing) && !said_before(0xD15900000ull | (static_cast<uint64_t>(display) << 4)))
+            logf("framebuffer: first swap on display %d (%ux%u), surfaces %u %u %u %u", display, pw, ph, ids[1], ids[2],
+                 ids[3], ids[4]);
           for (int l = 1; !cursor_only && l <= 4 && !swap.surface; ++l) {
             if (!ids[l]) continue;
             if (mac && l == 2) continue;
@@ -3824,7 +4150,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
               iosurface::Props lay;
               void* base = nullptr;
               if (!iosurface::hold(ids[l], &lay, &base)) continue;
-              const bool full = lay.width >= kPanelWidth / 2 && lay.height >= kPanelHeight / 2;
+              const bool full = lay.width >= pw / 2 && lay.height >= ph / 2;
               if (!full && !said_before(0xC0500000ull | (static_cast<uint64_t>(l) << 16) | lay.width)) {
                 logf("iokit: SwapEnd skipped overlay layer %d surf=%u (%lux%lu bpr=%lu)",
                      l, ids[l], (unsigned long)lay.width, (unsigned long)lay.height,
@@ -3948,7 +4274,32 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           const auto& n = g_nodes[cn.node].props;
           const Value* page = n.get("PrimaryUsagePage");
           const Value* usage = n.get("PrimaryUsage");
-          if (page && page->num == kUsagePageSensor && usage && usage->num == kUsageDeviceOrientation &&
+          const bool angle = page && page->num == kUsagePageSensor && usage && usage->num == kUsageHingeAngle;
+          const bool state = page && page->num == kUsagePageAppleVendorMotion && usage && usage->num == kUsageDeviceState;
+          if (angle || state) {
+            // The angle service's copyEvent: the hinge's latest angle; the device state's, its
+            // latest state (none yet: none).
+            uint8_t q[std::max(sizeof(LatestHinge::q), sizeof(DeviceStateEvent))];
+            size_t qsize = 0;
+            if (angle && g_latest_hinge) {
+              shm::Hold hold(g_latest_hinge->lock);
+              if (g_latest_hinge->have) memcpy(q, &g_latest_hinge->q, qsize = sizeof g_latest_hinge->q);
+            } else if (state && g_latest_state) {
+              shm::Hold hold(g_latest_state->lock);
+              if (g_latest_state->have) memcpy(q, &g_latest_state->q, qsize = sizeof g_latest_state->q);
+            }
+            if (!qsize) { out.ret = kIOReturnNotFound; return true; }
+            if (ool_addr && ool_out) {
+              if (ool_out < qsize || !vm::range_in_guest(ool_addr, qsize)) { out.ret = kIOReturnBadArgument; return true; }
+              memcpy(reinterpret_cast<void*>(ool_addr), q, qsize);
+              ool_written = qsize;
+              inband_out = 0;
+            } else {
+              if (inband_out < qsize) { out.ret = kIOReturnBadArgument; return true; }
+              inband_out = static_cast<uint32_t>(qsize);
+              memcpy(obytes.data(), q, qsize);
+            }
+          } else if (page && page->num == kUsagePageSensor && usage && usage->num == kUsageDeviceOrientation &&
               !scalars.empty() && scalars[0] == 10) {
             struct {
               HidEventHeader h;
@@ -4040,6 +4391,10 @@ void set_serial(const char* serial) {
   if (g_loaded.load(std::memory_order_acquire)) configure_platform();
 }
 
-void init() { g_latest_motion = shm::make<LatestMotion>(); }
+void init() {
+  g_latest_motion = shm::make<LatestMotion>();
+  g_latest_hinge = shm::make<LatestHinge>();
+  g_latest_state = shm::make<LatestDeviceState>();
+}
 
 }  // namespace idroid::iokit

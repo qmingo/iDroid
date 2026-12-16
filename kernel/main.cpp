@@ -51,7 +51,7 @@ namespace {
 void usage() {
   fprintf(stderr,
           "usage: ikernel --root DIR [--log trap,missing,load,vm,path] [-e KEY=VALUE]... "
-          "[--phone-display WxH@SCALE] [--panel-port N] [--panel-socket PATH] [--audio-socket PATH] [--panel WxH[@PPI]] [--touch-rotate DEG] [--refresh HZ] [--serial SERIAL] [--sileo] [--tweaks] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... [--gpu-only PROGRAM]... "
+          "[--phone-display WxH@SCALE] [--panel-port N] [--panel-socket PATH] [--audio-socket PATH] [--panel WxH[@PPI]] [--panel2 WxH] [--touch-rotate DEG] [--refresh HZ] [--serial SERIAL] [--sileo] [--tweaks] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... [--gpu-only PROGRAM]... "
           "[--scratch DIR] [--pacga-trap] [--battery-socket PATH] [--torch-socket PATH] [--wifi-socket PATH] "
           "[--avc-decoder] [--hevc-decoder] "
           "/guest/program [args...]\n");
@@ -153,6 +153,13 @@ int main(int argc, char** argv) {
         iokit::g_panel_width = pw;
         iokit::g_panel_height = ph;
         if (n == 3 && ppi >= 120 && ppi <= 1000) iokit::g_panel_ppi = ppi;
+      }
+    }
+    else if (!strcmp(argv[i], "--panel2") && i + 1 < argc) {
+      unsigned pw = 0, ph = 0;
+      if (sscanf(argv[++i], "%ux%u", &pw, &ph) == 2 && pw >= 320 && pw <= 4096 && ph >= 320 && ph <= 4096) {
+        iokit::g_panel2_width = pw;
+        iokit::g_panel2_height = ph;
       }
     }
     else if (!strcmp(argv[i], "--battery-socket") && i + 1 < argc) battery_socket = argv[++i];

@@ -112,6 +112,15 @@ func prepareData(root, ikernel string, lockscreen bool) error {
 	if err := writePlist(filepath.Join(managed, ".GlobalPreferences.plist"), map[string]any{"CAEnableDeepFramebuffer": false}); err != nil {
 		return err
 	}
+	// The privacy indicators (the camera's and the microphone's dots) are Core Animation's own
+	// layers. Where the chip has Medina (an iPhone Duo's T8160) they are the exclave's instead:
+	// SILManager looks them up in the ExclaveOS cryptex's assets and draws them through its
+	// display pipe, none of which is here, so SpringBoard's first commit throws "Invalid
+	// indicator name Camera". The firmware's own switch for it, CAEnableMedina in
+	// com.apple.coreanimation, keeps them Core Animation's; a chip without Medina has none to turn off.
+	if err := writePlist(filepath.Join(managed, "com.apple.coreanimation.plist"), map[string]any{"CAEnableMedina": false}); err != nil {
+		return err
+	}
 	if err := stageSystemApps(root); err != nil {
 		return err
 	}

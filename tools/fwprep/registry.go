@@ -25,6 +25,32 @@ import (
 //   {"name", "class", "chain" (classes, most derived first), "id",
 //    "planes" (1 IOService, 2 IODeviceTree), "props", "children"}
 
+// displayUUID is the identity of built-in display i past the main one (its framebuffer's
+// IOMFBUUID): the device tree's displayN framebuffer-identifier, as on the device, where the
+// system finds the panel's own properties by it (MobileGestalt's display list: its rotation,
+// corner radius, special regions). iDroid's own UUID where the tree has none.
+func displayUUID(dt *dtNode, i int) string {
+	if n := dtNamed(dt, fmt.Sprintf("display%d", i)); n != nil {
+		if v, ok := n.prop("framebuffer-identifier"); ok && cstr(v) != "" {
+			return cstr(v)
+		}
+	}
+	return fmt.Sprintf("69447269-6F69-4400-8000-%012X", i)
+}
+
+// dtNamed is the first node of the device tree with the name, depth first.
+func dtNamed(n *dtNode, name string) *dtNode {
+	if v, ok := n.prop("name"); ok && cstr(v) == name {
+		return n
+	}
+	for _, c := range n.children {
+		if r := dtNamed(c, name); r != nil {
+			return r
+		}
+	}
+	return nil
+}
+
 // ---- values: what OSSerializeBinary has, in an order that is kept ----
 
 type kv struct {
@@ -270,6 +296,18 @@ func padAdded() map[string][]kv {
 	return map[string][]kv{"chosen": append(chosen, kv{"display-scale", vData(u32(2))})}
 }
 
+// What differs on an iPhone Duo (iPhone19,4, V68AP: the T8160 on board 0x0E, ipsw.me's cpid
+// and bdid): the chip and what iBoot would fill in of its own. Its panel is @3x and its fuse
+// state the phone's (phoneAdded), for the phone's reason.
+var duoFills = map[string][]byte{
+	"serial-number":           []byte("F2LXJ0NN0V68\x00"),
+	"mlb-serial-number":       []byte("C07V68000000000AB\x00"),
+	"model-number":            []byte("MV683\x00"),
+	"regulatory-model-number": []byte("A3447\x00"),
+	"chip-id":                 u32(0x8160),
+	"board-id":                u32(0x0E),
+}
+
 var deviceFills map[string][]byte
 var deviceAdded map[string][]kv
 
@@ -385,6 +423,9 @@ func buildRegistry(dt *dtNode, camera bool) *regNode {
 	if strings.HasPrefix(cstr(m), "iPad") {
 		deviceFills, deviceAdded = padFills, padAdded()
 	}
+	if cstr(m) == duoDevice {
+		deviceFills = duoFills
+	}
 	tree := dtToNodes(dt, id)
 	// Only services the kernel implements (or that are harmless when present) are published:
 	// a published service sends its clients down the hardware path.
@@ -464,12 +505,31 @@ func buildRegistry(dt *dtNode, camera bool) *regNode {
 	// finished digitizer events is what the host's touches amount to. Buttons: the side
 	// and volume buttons, keys of the consumer page.
 	services = append(services, hidService(id, "touchscreen", "Touchscreen", 0x0D, 0x04, vDict{{"DisplayIntegrated", vBool(true)}}))
+	// An iPhone Duo's second panel has its own touch sensor (the device tree's multi-touch2),
+	// which backboardd ties to that panel's display by the display's identity (displayUUID,
+	// its framebuffer's IOMFBUUID): its touches land on the inner panel's scenes.
+	if cstr(m) == duoDevice {
+		services = append(services, hidService(id, "touchscreen2", "Touchscreen", 0x0D, 0x04, vDict{
+			{"DisplayIntegrated", vBool(true)}, {"displayUUID", vStr(displayUUID(dt, 1))}}))
+	}
 	services = append(services, hidService(id, "buttons", "Buttons", 0x0C, 0x01, nil))
 	// The motion sensors: the phone's (a watch's are not fed by anything yet).
 	if !watch {
 		services = append(services, stylusService(id))
 		services = append(services, motionServices(id)...)
 		services = append(services, ringerService(id))
+	}
+	// An iPhone Duo's hinge: the angle service, the sensor page's hinge angle (0xE4), whose
+	// hinge angle events CoreMotion's angle notifier (in SpringBoard) copies and is sent. Fed
+	// by the host's hinge sensor.
+	if cstr(m) == duoDevice {
+		// Opened by IOHIDLib's plug-in (CoreMotion's SPU HID driver interface), as device
+		// motion's is.
+		services = append(services, hidService(id, "angle", "Angle", 0x20, 0xE4, vDict{
+			{"IOCFPlugInTypes", vDict{{"0B842ADD-C395-4352-95F6-6585EB515623", vStr("IOHIDFamily.kext/PlugIns/IOHIDLib.plugin")}}}}))
+		// And what the coprocessor works out of it and gravity: the device state (the motion
+		// page's 0x1D), from which SpringBoard's magic pose, and with it the panel in use, comes.
+		services = append(services, hidService(id, "devicestate", "Device State", 0xFF0C, 0x1D, nil))
 	}
 
 	services = append(services, batteryService(id))
@@ -513,14 +573,34 @@ func buildRegistry(dt *dtNode, camera bool) *regNode {
 	// job and the telephony stack answers as on a Wi-Fi-only device, instead of waiting
 	// for a baseband that never boots.
 	drop(tree, "baseband")
-	// Display: the framebuffer service sits on the DeviceTree's display pipe (disp0), where
-	// IOMobileFramebuffer.framework looks for device_type and the panel properties.
-	if disp0 := find(tree, "disp0"); disp0 != nil {
-		disp0.children = append(disp0.children, &regNode{name: "disp0", class: "IOMobileFramebufferShim",
-			chain: append([]string{"IOMobileFramebufferShim", "IOMobileFramebuffer"}, base...), planes: 1, id: id.take(),
-			props: vDict{{"IOClass", vStr("IOMobileFramebufferShim")}, {"IOProviderClass", vStr("AppleARMIODevice")},
+	// No DisplayPort pipe on an iPhone Duo (dispext0): nothing is plugged in, and no
+	// framebuffer is there for it. IOMobileFramebuffer.framework counts arm-io's
+	// display-subsystem and ext-display-subsystem nodes and, in each process that asks for the
+	// main display (SpringBoard, backboardd, ...), waits until as many framebuffers are
+	// published or a timeout passes: there the pipe made the Home Screen come about 20 s later.
+	if cstr(m) == duoDevice {
+		drop(tree, "dispext0")
+	}
+	// Display: a framebuffer service on each of the DeviceTree's built-in display pipes, where
+	// IOMobileFramebuffer.framework looks for device_type and the panel properties: disp0's,
+	// and an iPhone Duo's second panel's (dispsec), which the kernel tells apart by name.
+	// The framework names a built-in display by its service's "primary": none or 0, "primary";
+	// N, "primary-N" (the second panel's, 1).
+	for i, pipe := range []string{"disp0", "dispsec"} {
+		if node := find(tree, pipe); node != nil {
+			props := vDict{{"IOClass", vStr("IOMobileFramebufferShim")}, {"IOProviderClass", vStr("AppleARMIODevice")},
 				{"IOUserClientClass", vStr("IOMobileFramebufferUserClient")}, {"IOMFBDisplayExternal", vBool(false)},
-				{"IOMFBNumLayers", framebufferLayers()}}})
+				{"IOMFBNumLayers", framebufferLayers()}}
+			if i > 0 {
+				// A display not the main one needs an identity of its own: FrontBoard stops
+				// SpringBoard on one without ("Found non-main display with nil uniqueId"), and
+				// Core Animation takes it from the framebuffer's IOMFBUUID (displayUUID).
+				props = append(props, kv{"primary", vU32(uint64(i))}, kv{"IOMFBUUID", vStr(displayUUID(dt, i))})
+			}
+			node.children = append(node.children, &regNode{name: pipe, class: "IOMobileFramebufferShim",
+				chain: append([]string{"IOMobileFramebufferShim", "IOMobileFramebuffer"}, base...), planes: 1, id: id.take(),
+				props: props})
+		}
 	}
 	// On the OLED phone the same interface is a virtual control, not a claim
 	// about the physical panel. Without it CoreBrightness ignores slider changes.
@@ -796,6 +876,9 @@ const macRegistryVersion = "mac-5\n"
 // And of an iPad's tree.
 const padRegistryVersion = "2\n"
 
+// And of an iPhone Duo's.
+const duoRegistryVersion = "duo-1\n"
+
 // stampFor is the version a registry made from this tree is stamped with.
 func stampFor(dt *dtNode) string {
 	if m, _ := dt.prop("model"); strings.HasPrefix(cstr(m), "Watch") {
@@ -804,6 +887,8 @@ func stampFor(dt *dtNode) string {
 		return macRegistryVersion
 	} else if strings.HasPrefix(cstr(m), "iPad") {
 		return padRegistryVersion
+	} else if cstr(m) == duoDevice {
+		return duoRegistryVersion
 	}
 	return registryVersion
 }

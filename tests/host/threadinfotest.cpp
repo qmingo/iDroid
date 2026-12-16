@@ -20,6 +20,7 @@
 #include <cstring>
 
 #include "../../kernel/ipc.h"
+#include "../../kernel/identity.h"
 #include "../../kernel/iokit.h"
 #include "../../kernel/memobj.h"
 #include "../../kernel/mig.h"
@@ -50,6 +51,13 @@ void logf(const char* fmt, ...) {
 }
 
 // Stubs for unused subsystems referenced by other switch arms in mig.cpp / signals.cpp.
+namespace identity {
+const Identity& get() {  // the phone's (host_info's CPU subtype)
+  static const Identity phone;
+  return phone;
+}
+}  // namespace identity
+
 namespace vm {
 int map_anon(uint64_t*, uint64_t, uint64_t, uint32_t, int) { return 1; }
 int protect(uint64_t, uint64_t, int) { return 0; }

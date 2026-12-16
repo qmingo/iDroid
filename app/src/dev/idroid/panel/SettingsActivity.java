@@ -470,6 +470,20 @@ public final class SettingsActivity extends Activity {
             });
             ui.footer(cutoutGroup, getString(R.string.settings_island_note));
         }
+        if (current == Device.DUO) {
+            android.content.SharedPreferences prefs = getSharedPreferences(DuoDisplay.PREFS, MODE_PRIVATE);
+            int choice = prefs.getInt(DuoDisplay.CHOICE, DuoDisplay.AUTO);
+            int[] labels = {R.string.duo_panel_auto, R.string.duo_panel_outer, R.string.duo_panel_inner};
+            LinearLayout screen = group(getString(R.string.phone_display));
+            row(screen, getString(R.string.duo_panel), getString(labels[choice]), v -> {
+                String[] names = new String[labels.length];
+                for (int i = 0; i < labels.length; i++) names[i] = getString(labels[i]);
+                ui.choose(getString(R.string.duo_panel), names, choice, which -> {
+                    prefs.edit().putInt(DuoDisplay.CHOICE, which).apply();
+                    render();
+                });
+            });
+        }
         g = group(getString(R.string.panel_brightness));
         android.widget.SeekBar brightness = new android.widget.SeekBar(this);
         android.widget.Switch follow = WindowBrightness.controls(this, null, brightness);
@@ -523,7 +537,7 @@ public final class SettingsActivity extends Activity {
         title.setText(R.string.settings_cat_controls);
         Device current = Device.current(this);
         LinearLayout g = current == Device.MAC ? null : group(null);
-        if (current == Device.PHONE) {
+        if (current.iphone()) {
             row(g, getString(R.string.nav_title), getString(R.string.nav_detail), v -> {
                 startActivity(new android.content.Intent(this, MainActivity.class)
                         .setAction(GuestQuickActions.ACTION)
@@ -536,7 +550,7 @@ public final class SettingsActivity extends Activity {
                     prefs.getBoolean(QuickButton.ENABLED, false),
                     (button, checked) -> prefs.edit().putBoolean(QuickButton.ENABLED, checked).apply());
         }
-        if (current == Device.PHONE && MainActivity.hasPip(this)) {
+        if (current.iphone() && MainActivity.hasPip(this)) {
             android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
             boolean on = prefs.getBoolean(MainActivity.PIP, false);
             ui.switchRow(g, getString(R.string.settings_pip),
@@ -546,7 +560,7 @@ public final class SettingsActivity extends Activity {
                         button.post(this::render);  // (not inside the switch's own callback)
                     });
         }
-        if (current == Device.PHONE && android.os.Build.VERSION.SDK_INT >= 30) {
+        if (current.iphone() && android.os.Build.VERSION.SDK_INT >= 30) {
             android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
             boolean on = prefs.getBoolean(MainActivity.NAV_BAR, false);
             ui.switchRow(g, getString(R.string.settings_nav_bar),
@@ -617,7 +631,7 @@ public final class SettingsActivity extends Activity {
                 v -> { Installer.recover(this); InstallHistory.show(this); });
         row(g, getString(R.string.share_install), getString(current == Device.PAD ? R.string.share_detail_pad : R.string.share_detail),
                 v -> Installer.manageHelper(this, current));
-        if (current == Device.PHONE)
+        if (current.iphone())
             row(g, getString(R.string.clip_title), getString(R.string.clip_detail), v -> GuestClipboard.menu(this));
         row(g, getString(R.string.folder_title), getString(R.string.folder_detail),
                 v -> AndroidFolder.choose(this, current));

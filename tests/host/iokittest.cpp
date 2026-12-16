@@ -656,6 +656,7 @@ int main() {
 
   shm::init();
   iokit::init();
+  iokit::init_panel_power();  // as main.cpp does: SwapEnd's present reads the displays' power
   path::set_root(root);
 
   // The registry loads once per process. Check the camera's class chain on
