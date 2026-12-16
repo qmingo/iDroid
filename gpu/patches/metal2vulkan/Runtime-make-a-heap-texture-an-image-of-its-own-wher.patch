@@ -1,0 +1,103 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: tiiime <kjxstar@gmail.com>
+Date: Tue, 15 Dec 2026 17:14:56 +0800
+Subject: [PATCH] Runtime: make a heap texture an image of its own where the
+ heap's memory type does not take it
+
+Some drivers keep their images' and buffers' memory types apart. On a
+Mali-G2 Ultra NX MC16 (driver r56p0) buffers take memory types 8 and 14
+and every image takes 6 and 12, of the same property flags, so no image
+binds in a heap's block and every heap texture was Gap::HeapTexture: the
+size query refused and the guest's heap textures were nil.
+
+Such a texture is now an image of its own, placed in the heap's range by
+the size query's answers, as a Shared heap's texture is on a device
+without unified memory. It shares no bytes with the heap's other
+resources.
+
+Upstream-Status: Pending
+Signed-off-by: tiiime <kjxstar@gmail.com>
+---
+ crates/metal2vulkan-runtime/src/texture.rs | 48 ++++++++++++++++++++--
+ 1 file changed, 45 insertions(+), 3 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 57232732d91734fb41c5ab9e12c2eecd57e27f47..3cb195ebd5e890271cfff8d219d54458f8635d19 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -1693,7 +1693,31 @@ impl Device {
+         }
+         let (requirements, dedicated) = self.heap_image_requirements(descriptor)?;
+         let private = MemoryClass::Private;
+-        heap_fit(self.core(), descriptor, private, &requirements, dedicated)
++        match heap_fit(self.core(), descriptor, private, &requirements, dedicated) {
++            // An image that does not lie in the heap's memory is an image of its own placed in
++            // the heap's range by these answers ([`Device::new_heap_texture`]).
++            Err(Error::Unsupported(Gap::HeapTexture { .. })) => {
++                Ok(own_fit(self.core(), &requirements))
++            }
++            fit => fit,
++        }
++    }
++
++    /// Whether the device's image of `descriptor` lies in a heap's memory of `class`: it takes
++    /// that class's memory type and requires no allocation of its own. Some drivers keep their
++    /// images' and their buffers' memory types apart (measured on a Mali-G2 Ultra NX MC16,
++    /// driver r56p0: buffers take types 8 and 14, images 6 and 12, of the same flags), so a
++    /// heap's block, which buffers take, holds none of its textures' images there.
++    ///
++    /// Err: as [`Device::heap_texture_size_and_align`], but for [`Gap::HeapTexture`].
++    fn heap_image_lies_in(
++        &self,
++        descriptor: &TextureDescriptor,
++        class: MemoryClass,
++    ) -> Result<bool, Error> {
++        let (requirements, dedicated) = self.heap_image_requirements(descriptor)?;
++        let taken = 1 << self.core().memory_type(class);
++        Ok(!dedicated && requirements.memory_type_bits & taken != 0)
+     }
+ 
+     /// The memory requirements of the device's image of `descriptor`, and whether the device
+@@ -2016,6 +2040,14 @@ impl Device {
+                 pixel_format: descriptor.pixel_format,
+             }));
+         }
++        // An image the heap's memory does not take is an image of its own, placed in the heap's
++        // range by the size query's answers, as a Shared heap's is above.
++        if !self.heap_image_lies_in(descriptor, block.memory.class)? {
++            let fit = self.heap_texture_size_and_align(descriptor)?;
++            let (base, block_len) = (block.memory.base(), block.memory.len);
++            heap_place(heap, offset, fit, base, block_len)?;
++            return Ok(Source::HeapOwn(block, heap));
++        }
+         Ok(Source::Heap(block, heap, offset))
+     }
+ 
+@@ -5704,8 +5736,8 @@ enum Source<'a> {
+     /// A block, a heap's range of it, and the texture's offset in the heap.
+     Heap(Arc<Block>, HeapRange, u64),
+     /// A heap's block and range, for an image of its own in device memory: a Shared heap's on a
+-    /// device without unified memory, and a `Memoryless` descriptor's in any heap
+-    /// ([`Device::new_heap_texture`]).
++    /// device without unified memory, one whose image the heap's memory does not take, and a
++    /// `Memoryless` descriptor's in any heap ([`Device::new_heap_texture`]).
+     HeapOwn(Arc<Block>, HeapRange),
+     /// A buffer, the texture's offset in it, its rows' pitch, and what the making does where the
+     /// device's linear image does not take it.
+@@ -5814,6 +5846,16 @@ fn heap_fit(
+     })
+ }
+ 
++/// The size and alignment a heap answers for an image of its own (`requirements`), placed in the
++/// heap's range though not in its memory: as [`heap_fit`] rounds them, with no memory type asked.
++fn own_fit(core: &Core, requirements: &vk::MemoryRequirements) -> SizeAndAlign {
++    let granularity = core.granularity.max(1);
++    SizeAndAlign {
++        size: requirements.size.next_multiple_of(granularity),
++        align: requirements.alignment.max(granularity),
++    }
++}
++
+ /// The memory requirements of the device's image of `d`, `shape` and `plan`, and whether the device
+ /// requires an allocation of its own for it.
+ fn image_requirements(

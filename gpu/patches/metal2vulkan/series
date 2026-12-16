@@ -48,3 +48,4 @@ Runtime-import-host-memory-non-coherently-on-PanVK-t.patch
 air-take-an-inline-constexpr-sampler-as-a-static-sam.patch
 link-pull-vertices-in-the-shader-when-a-binding-s-st.patch
 AIR-bind-program-scope-textures-and-samplers-as-para.patch
+Runtime-make-a-heap-texture-an-image-of-its-own-wher.patch
