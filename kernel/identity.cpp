@@ -69,10 +69,12 @@ unsigned display_scale() { return g_scale; }
 
 bool configure_display(const char* spec) {
   if (!phone()) return false;
-  // Standard phone layouts offered by the app.
-  for (unsigned points : {320u, 346u, 390u, 460u, 520u}) {
-    for (unsigned scale : {2u, 3u}) {
-      unsigned w = points * scale, h = 2 * ((points * 422 + 195) / 390) * scale;
+  // PhoneDisplay rounds to even points from the stock aspect through 21:9.
+  unsigned w, h, scale;
+  if (sscanf(spec, "%4ux%4u@%1u", &w, &h, &scale) != 3) return false;
+  for (unsigned points : {320u, 346u, 390u, 406u, 460u, 520u}) {
+    if ((scale == 2 || scale == 3) && w == points * scale && h % (2 * scale) == 0 &&
+        h >= 2 * ((points * 422 + 195) / 390) * scale && h <= 2 * ((points * 7 + 3) / 6) * scale) {
       char mode[32];
       snprintf(mode, sizeof mode, "%ux%u@%u", w, h, scale);
       if (strcmp(spec, mode)) continue;
@@ -93,11 +95,8 @@ bool configure_display(const char* spec) {
     return true;
   }
   // Custom screen-matched phone layouts: even WxH divisible by scale (2 or 3),
-  // within safe logical point bounds [320..800] x [480..1200].
-  unsigned w = 0, h = 0, scale = 0;
-  char tail = 0;
-  if (sscanf(spec, "%ux%u@%u%c", &w, &h, &scale, &tail) == 3 &&
-      (scale == 2 || scale == 3) && (w % 2 == 0) && (h % 2 == 0) &&
+  // within safe logical point bounds [320..1024] x [480..1200].
+  if ((scale == 2 || scale == 3) && (w % 2 == 0) && (h % 2 == 0) &&
       (w % scale == 0) && (h % scale == 0)) {
     unsigned pw = w / scale, ph = h / scale;
     if (pw >= 320 && pw <= 1024 && ph >= 480 && ph <= 1200) {

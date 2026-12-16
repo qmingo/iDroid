@@ -465,6 +465,27 @@ test('leads the review with the verdict and finding counts', async t => {
     assert.ok(renderReview(result('needs_clarification'), snapshot).body.startsWith('**❓ Needs clarification**\n\n'));
 });
 
+for (const [severity, key] of [[null, 'needs_clarification'], ['Minor', 'needs_clarification'], ['Major', 'needs_changes']]) {
+    test(`reviews code beside an open approach question (${severity || 'no finding'} -> ${key})`, async t => {
+        const h = harness(t);
+        await h.prepare();
+        const value = result('pass', 'needs_clarification');
+        value.code = {
+            status: 'reviewed',
+            summary: 'Reviewed the complete PR diff.',
+            findings: severity ? [finding({ severity })] : [],
+        };
+        await h.publish(value);
+        assert.equal(h.state.outputs.verdict, key);
+    });
+}
+
+test('rejects code reviewed after a skipped approach', () => {
+    const value = result('needs_clarification');
+    value.code.status = 'reviewed';
+    assert.throws(() => validateResult(JSON.stringify(value)), /rejected or skipped stage/);
+});
+
 for (const [requirement, approach, severity, key] of [
     ['pass', 'pass', 'Minor', 'pass'],
     ['pass', 'pass', 'Major', 'needs_changes'],

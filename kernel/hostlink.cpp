@@ -32,7 +32,9 @@
 #include <vector>
 
 #include "battery.h"
+#include "sensors.h"
 #include "log.h"
+#include "panel_reader.h"
 #include "pidfd.h"
 #include "shm.h"
 #include "torch.h"
@@ -42,11 +44,28 @@ namespace idroid::hostlink {
 
 static pid_t g_audio_owner = 0;  // the process that opened the speaker (audiomxd)
 int g_port = kDefaultPort;
+const char* g_panel_socket = nullptr;
+const char* g_audio_socket = nullptr;
 int g_refresh_hz = 60;
 namespace {
 
+// Whether there is a panel link at all: a TCP port or a Unix socket.
+bool served() { return g_port > 0 || g_panel_socket; }
+
+// A Unix socket's client is one of the app's processes: its user is ikernel's. Only those
+// can reach the socket in the app's private directory; this says so of each connection.
+bool peer_is_self(int fd) {
+  ucred peer{};
+  socklen_t len = sizeof peer;
+  return getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &len) == 0 && peer.uid == getuid();
+}
+
+int listen_unix(const char* path, const char* name, int backlog = 1);
+
 constexpr uint32_t kFrameMagic = 0x42464449;  // 'IDFB'
 constexpr uint32_t kPowerMagic = 0x57504449;  // 'IDPW'
+constexpr uint32_t kCursorImageMagic = 0x42434449;  // 'IDCB'
+constexpr uint32_t kCursorPosMagic = 0x50434449;  // 'IDCP'
 constexpr uint32_t kTouchMagic = 0x43544449;  // 'IDTC'
 constexpr uint32_t kTrackpadMagic = 0x50544449;  // 'IDTP'
 constexpr uint32_t kPointerMagic = 0x54504449;  // 'IDPT'
@@ -54,9 +73,11 @@ constexpr uint32_t kKeyMagic = 0x594b4449;    // 'IDKY'
 constexpr uint32_t kWheelMagic = 0x52434449;  // 'IDCR'
 constexpr uint32_t kTimeMagic = 0x4d544449;   // 'IDTM'
 constexpr uint32_t kNoPicturesMagic = 0x504e4449;  // 'IDNP'
+constexpr uint32_t kCursorOptInMagic = 0x55434449;  // 'IDCU'
 constexpr uint32_t kSensorRateMagic = 0x52534449;  // 'IDSR'
 constexpr uint32_t kSensorMagic = 0x4e534449;      // 'IDSN'
-constexpr uint32_t kDeviceMotionMagic = 0x4d444449;  // 'IDDM'
+constexpr uint32_t kStylusAttrMagic = 0x41504449;    // 'IDPA'
+constexpr uint32_t kStylusMagic = 0x4e504449;        // 'IDPN'
 
 pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t g_cond = PTHREAD_COND_INITIALIZER;
@@ -65,12 +86,19 @@ uint32_t g_host_changes = 0;  // those of pictures the GPU's host shows itself (
 std::atomic<bool (*)(Picture*)> g_scanout_lock{nullptr};
 std::atomic<void (*)()> g_scanout_unlock{nullptr};
 bool g_power = true;
+uint32_t g_brightness = 0;  // slider + 1, zero until CoreBrightness publishes a position
 uint32_t g_sensor_us[kSensors + 1] = {};  // by Sensor: how often iOS wants its samples, 0 none (under g_lock)
+uint32_t g_cursor_img_seq = 0;  // under g_lock
+uint32_t g_cursor_w = 0, g_cursor_h = 0;  // under g_lock
+std::vector<uint8_t> g_cursor_rgba;  // under g_lock
+uint32_t g_cursor_pos_seq = 0;  // under g_lock
+uint32_t g_cursor_pos_hdr[3] = {};  // under g_lock
 // A client of the panel link: the app that shows the panel, a tool beside it (tools/panel.py).
 struct PanelClient {
   int fd;
   bool gone = false;  // its connection ended (under g_lock)
   bool host_shown = true;  // it takes the pictures the GPU's host shows itself too (under g_lock)
+  bool wants_cursor = false;  // opted into 'IDCB'/'IDCP' via 'IDCU' (under g_lock)
 };
 std::atomic<InputSink> g_sink{nullptr};
 std::atomic<bool> g_started{false};
@@ -87,32 +115,15 @@ bool write_all(int fd, const void* p, size_t n) {
   return true;
 }
 
-bool read_all(int fd, void* p, size_t n) {
-  uint8_t* b = static_cast<uint8_t*>(p);
-  while (n) {
-    ssize_t r = recv(fd, b, n, 0);
-    if (r < 0 && errno == EINTR) continue;
-    if (r <= 0) return false;
-    b += r;
-    n -= static_cast<size_t>(r);
-  }
-  return true;
-}
-
 // Reads the client's input until it closes the connection.
 void* touch_main(void* arg) {
   PanelClient* client = static_cast<PanelClient*>(arg);
   const int fd = client->fd;
-  uint8_t pkt[20];
-  size_t have = 0;
+  PanelReader reader;
+  auto receive = [fd](uint8_t* p, size_t n) { return recv(fd, p, n, 0); };
   uint64_t at = 0;  // when the client's touches happened, as it last said
-  while (true) {
-    ssize_t r = recv(fd, pkt + have, sizeof pkt - have, 0);
-    if (r < 0 && errno == EINTR) continue;
-    if (r <= 0) break;
-    have += static_cast<size_t>(r);
-    if (have < sizeof pkt) continue;
-    have = 0;
+  float pen_pressure = 0.f, pen_altitude = 0.f, pen_azimuth = 0.f;
+  while (const uint8_t* pkt = reader.next(receive)) {
     uint32_t magic, w[4];
     memcpy(&magic, pkt, 4);
     memcpy(w, pkt + 4, 16);
@@ -143,16 +154,28 @@ void* touch_main(void* arg) {
       memcpy(&in.z, &w[3], 4);
       in.time_ns = at;
     } else if (magic == kDeviceMotionMagic) {
-      uint8_t rest[28];
-      if (!read_all(fd, rest, sizeof rest)) break;
       in.kind = Input::kDeviceMotion;
-      memcpy(in.motion, w, 16);
-      memcpy(in.motion + 4, rest, 24);
+      memcpy(in.motion, pkt + 4, 40);  // 48-byte record: magic + 10 floats + padding
       in.time_ns = at;
     } else if (magic == kKeyMagic) {
       in.kind = Input::kKey;
       in.a = w[0] << 16 | (w[1] & 0xffff);
       in.b = w[2];
+    } else if (magic == kStylusAttrMagic) {
+      memcpy(&pen_pressure, &w[0], 4);
+      memcpy(&pen_altitude, &w[1], 4);
+      memcpy(&pen_azimuth, &w[2], 4);
+      continue;
+    } else if (magic == kStylusMagic) {
+      in.kind = Input::kStylus;
+      in.a = w[0];
+      in.b = w[1];
+      memcpy(&in.x, &w[2], 4);
+      memcpy(&in.y, &w[3], 4);
+      in.pressure = pen_pressure;
+      in.altitude = pen_altitude;
+      in.azimuth = pen_azimuth;
+      in.time_ns = at;
     } else if (magic == kWheelMagic) {
       in.kind = Input::kWheel;
       memcpy(&in.y, &w[0], 4);
@@ -160,6 +183,12 @@ void* touch_main(void* arg) {
     } else if (magic == kNoPicturesMagic) {
       pthread_mutex_lock(&g_lock);
       client->host_shown = w[0] == 0;
+      pthread_mutex_unlock(&g_lock);
+      continue;
+    } else if (magic == kCursorOptInMagic) {
+      pthread_mutex_lock(&g_lock);
+      client->wants_cursor = w[0] != 0;
+      pthread_cond_broadcast(&g_cond);
       pthread_mutex_unlock(&g_lock);
       continue;
     } else {
@@ -259,18 +288,25 @@ uint64_t scan(std::vector<uint8_t>* out, uint32_t* width, uint32_t* height) {
 void* serve_client(void* arg) {
   PanelClient client{static_cast<int>(reinterpret_cast<intptr_t>(arg))};
   const int fd = client.fd;
-  int one = 1;
-  setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
   pthread_mutex_lock(&g_lock);
   uint32_t seen = g_changes - 1;  // the picture as it is counts as a change
   uint32_t seen_host = g_host_changes;
   pthread_mutex_unlock(&g_lock);
   pthread_t reader;
-  create_host_thread(&reader, nullptr, touch_main, &client);
+  const int err = create_host_thread(&reader, nullptr, touch_main, &client);
+  if (err != 0) {
+    // 只有输入线程会报告对端断开。创建失败后不能等待它或 join 未初始化的句柄。
+    logf("ikernel: panel link: cannot start input reader: errno %d", err);
+    close(fd);
+    return nullptr;
+  }
   std::vector<uint8_t> out;
   uint64_t sent_hash = 0, scanned_at = 0;
   int sent_power = -1;
+  uint32_t sent_brightness = 0;
   uint32_t sent_sensor_us[kSensors + 1] = {};  // a new client samples nothing
+  uint32_t sent_cursor_img = 0;
+  uint32_t sent_cursor_pos = 0;
   auto sensor_changed = [&]() {
     for (int s = 1; s <= kSensors; ++s)
       if (sent_sensor_us[s] != g_sensor_us[s]) return s;
@@ -278,40 +314,85 @@ void* serve_client(void* arg) {
   };
   while (true) {
     uint32_t hdr[4] = {};
+    std::vector<uint8_t> cursor_copy;
+    bool gone = false;
+    bool power_changed = false;
+    int sensor = 0;
+    bool cursor_img = false;
+    bool cursor_pos_changed = false;
+
     pthread_mutex_lock(&g_lock);
-    while (!client.gone && g_changes == seen && sent_power == g_power && !sensor_changed())
-      pthread_cond_wait(&g_cond, &g_lock);
-    bool gone = client.gone;
-    bool power_changed = !gone && sent_power != g_power;
-    const int sensor = gone || power_changed ? 0 : sensor_changed();
+    while (true) {
+      gone = client.gone;
+      power_changed = !gone && (sent_power != g_power || sent_brightness != g_brightness);
+      sensor = (gone || power_changed) ? 0 : sensor_changed();
+      cursor_img = !gone && !power_changed && !sensor && client.wants_cursor &&
+                   g_cursor_img_seq != 0 && sent_cursor_img != g_cursor_img_seq;
+      cursor_pos_changed = !gone && !power_changed && !sensor && !cursor_img &&
+                           client.wants_cursor && sent_cursor_pos != g_cursor_pos_seq;
+      if (gone || power_changed || sensor || cursor_img || cursor_pos_changed) break;
+
+      if (g_changes == seen) {
+        pthread_cond_wait(&g_cond, &g_lock);
+        continue;
+      }
+      if (!client.host_shown && g_changes - seen == g_host_changes - seen_host) {
+        seen = g_changes;
+        seen_host = g_host_changes;
+        continue;
+      }
+      const uint64_t now = now_ms();
+      const uint64_t gap = 1000 / kMaxFps;
+      if (now - scanned_at < gap) {
+        struct timespec until;
+        clock_gettime(CLOCK_REALTIME, &until);
+        const uint64_t rem_ns = (gap - (now - scanned_at)) * 1000000ULL;
+        until.tv_sec += static_cast<time_t>((until.tv_nsec + rem_ns) / 1000000000ULL);
+        until.tv_nsec = static_cast<long>((until.tv_nsec + rem_ns) % 1000000000ULL);
+        pthread_cond_timedwait(&g_cond, &g_lock, &until);
+        continue;
+      }
+      seen = g_changes;
+      seen_host = g_host_changes;
+      break;
+    }
     if (power_changed) {
       sent_power = g_power;
       hdr[0] = kPowerMagic;
       hdr[1] = g_power;
       hdr[2] = static_cast<uint32_t>(g_refresh_hz);
+      hdr[3] = sent_brightness = g_brightness;
     } else if (sensor) {
       sent_sensor_us[sensor] = g_sensor_us[sensor];
       hdr[0] = kSensorRateMagic;
       hdr[1] = static_cast<uint32_t>(sensor);
       hdr[2] = g_sensor_us[sensor];
+    } else if (cursor_img) {
+      sent_cursor_img = g_cursor_img_seq;
+      hdr[0] = kCursorImageMagic;
+      hdr[1] = g_cursor_w;
+      hdr[2] = g_cursor_h;
+      hdr[3] = sent_cursor_img;
+      cursor_copy = g_cursor_rgba;
+    } else if (cursor_pos_changed) {
+      sent_cursor_pos = g_cursor_pos_seq;
+      hdr[0] = kCursorPosMagic;
+      hdr[1] = g_cursor_pos_hdr[0];
+      hdr[2] = g_cursor_pos_hdr[1];
+      hdr[3] = g_cursor_pos_hdr[2];
     }
     pthread_mutex_unlock(&g_lock);
     if (gone) break;
-    if (power_changed || sensor) {
+    if (power_changed || sensor || cursor_pos_changed) {
       if (!write_all(fd, hdr, sizeof hdr)) break;
       continue;
     }
-    // The picture changed. Not more often than the client can use.
-    uint64_t now = now_ms(), gap = 1000 / kMaxFps;
-    if (now - scanned_at < gap) usleep(static_cast<useconds_t>((gap - (now - scanned_at)) * 1000));
-    pthread_mutex_lock(&g_lock);
-    // Nothing to read for a client that takes none of the host's pictures, where every change
-    // since was one of those.
-    const bool skip = !client.host_shown && g_changes - seen == g_host_changes - seen_host;
-    seen = g_changes;  // changes from here on are another picture
-    seen_host = g_host_changes;
-    pthread_mutex_unlock(&g_lock);
-    if (skip) continue;
+    if (cursor_img) {
+      if (!write_all(fd, hdr, sizeof hdr) ||
+          (!cursor_copy.empty() && !write_all(fd, cursor_copy.data(), cursor_copy.size())))
+        break;
+      continue;
+    }
     scanned_at = now_ms();
     uint32_t w = 0, h = 0;
     uint64_t hash = scan(&out, &w, &h);
@@ -342,42 +423,83 @@ in_addr_t panel_bind_addr(const char** label) {
   return htonl(INADDR_LOOPBACK);
 }
 
-void* listen_main(void*) {
-  int ls = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+// The TCP listener on --panel-port (or, + 1, the speaker's), or -1.
+int listen_tcp(int port, int backlog, const char* name) {
+  int ls = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
   int one = 1;
   setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
   const char* bind_label = "127.0.0.1";
   sockaddr_in sa{};
   sa.sin_family = AF_INET;
-  sa.sin_port = htons(static_cast<uint16_t>(g_port));
+  sa.sin_port = htons(static_cast<uint16_t>(port));
   sa.sin_addr.s_addr = panel_bind_addr(&bind_label);
-  if (ls < 0 || bind(ls, reinterpret_cast<sockaddr*>(&sa), sizeof sa) != 0 || listen(ls, 4) != 0) {
-    // Another process has the panel (a second framebuffer client), or no network.
-    logf("ikernel: panel link: cannot listen on %s:%d: errno %d", bind_label, g_port, errno);
+  if (ls < 0 || bind(ls, reinterpret_cast<sockaddr*>(&sa), sizeof sa) != 0 || listen(ls, backlog) != 0) {
+    // Another process has the port (a second framebuffer client), or no network.
+    logf("ikernel: %s link: cannot listen on %s:%d: errno %d", name, bind_label, port, errno);
     if (ls >= 0) close(ls);
-    return nullptr;
+    return -1;
   }
-  logf("ikernel: panel link on %s:%d", bind_label, g_port);
+  logf("ikernel: %s link on %s:%d", name, bind_label, port);
+  return ls;
+}
+
+// A connection to one of a link's listeners: a TCP client's has no delay, and a Unix
+// socket's must be the app's (peer_is_self). -1: none, or not one to serve.
+int accept_link(int ls, bool unix_socket) {
+  int fd = accept4(ls, nullptr, nullptr, SOCK_CLOEXEC);
+  if (fd < 0) return -1;
+  if (unix_socket) {
+    if (!peer_is_self(fd)) {
+      close(fd);
+      errno = EPERM;
+      return -1;
+    }
+  } else {
+    int one = 1;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+  }
+  return fd;
+}
+
+void* listen_main(void*) {
+  const int ls_unix = g_panel_socket ? listen_unix(g_panel_socket, "panel", 4) : -1;
+  if (ls_unix >= 0) logf("ikernel: panel link on %s", g_panel_socket);
+  const int ls_tcp = g_port > 0 ? listen_tcp(g_port, 4, "panel") : -1;
+  if (ls_unix < 0 && ls_tcp < 0) return nullptr;
   while (true) {
-    int fd = accept4(ls, nullptr, nullptr, SOCK_CLOEXEC);
-    if (fd < 0) {
+    pollfd fds[2] = {{ls_unix, POLLIN, 0}, {ls_tcp, POLLIN, 0}};
+    if (poll(fds, 2, -1) < 0) {
       if (errno == EINTR) continue;
       break;
     }
-    pthread_t thread;
-    if (create_host_thread(&thread, nullptr, serve_client, reinterpret_cast<void*>(static_cast<intptr_t>(fd))) != 0) {
-      close(fd);
-      continue;
+    for (int i = 0; i < 2; ++i) {
+      if (!(fds[i].revents & POLLIN)) continue;
+      int fd = accept_link(fds[i].fd, i == 0);
+      if (fd < 0) {
+        // Out of descriptors or memory: the connection waits rather than the loop spinning.
+        if (errno == EMFILE || errno == ENFILE || errno == ENOBUFS || errno == ENOMEM) usleep(100000);
+        continue;
+      }
+      pthread_t thread;
+      const int err = create_host_thread(&thread, nullptr, serve_client,
+                                         reinterpret_cast<void*>(static_cast<intptr_t>(fd)));
+      if (err != 0) {
+        logf("ikernel: panel link: cannot start client thread: errno %d", err);
+        close(fd);
+        continue;
+      }
+      pthread_detach(thread);
     }
-    pthread_detach(thread);
   }
-  close(ls);
+  if (ls_unix >= 0) close(ls_unix);
+  if (ls_tcp >= 0) close(ls_tcp);
   return nullptr;
 }
 
-// ---- the battery ----
+// ---- the battery (and location reports on the same link) ----
 
-constexpr uint32_t kBatteryMagic = 0x54424449;  // 'IDBT'
+constexpr uint32_t kBatteryMagic = 0x54424449;   // 'IDBT'
+constexpr uint32_t kLocationMagic = 0x434c4449;  // 'IDLC' (kernel/sensors.h)
 std::mutex g_battery_fds_lock;
 int g_battery_listener = -1;
 int g_battery_client = -1;
@@ -417,21 +539,35 @@ void* battery_main(void*) {
     ucred peer{};
     socklen_t len = sizeof peer;
     if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &len) == 0 && peer.uid == uid) {
-      uint8_t record[4 + sizeof(battery::Report)];
-      size_t have = 0;
+      // Each record is its magic, then a body whose size the magic gives.
+      static_assert(sizeof(sensors::Report) >= sizeof(battery::Report));
+      uint8_t record[4 + sizeof(sensors::Report)];
+      size_t have = 0, need = 4;
       while (true) {
-        ssize_t r = recv(fd, record + have, sizeof record - have, 0);
+        ssize_t r = recv(fd, record + have, need - have, 0);
         if (r < 0 && errno == EINTR) continue;
         if (r <= 0) break;
         have += static_cast<size_t>(r);
-        if (have < sizeof record) continue;
-        have = 0;
+        if (have < need) continue;
         uint32_t magic;
         memcpy(&magic, record, 4);
-        if (magic != kBatteryMagic) break;
-        battery::Report reading;
-        memcpy(&reading, record + 4, sizeof reading);
-        if (valid_battery_report(reading)) battery::report(reading);
+        if (need == 4) {
+          if (magic == kBatteryMagic) need += sizeof(battery::Report);
+          else if (magic == kLocationMagic) need += sizeof(sensors::Report);
+          else break;
+          continue;
+        }
+        have = 0;
+        need = 4;
+        if (magic == kBatteryMagic) {
+          battery::Report reading;
+          memcpy(&reading, record + 4, sizeof reading);
+          if (valid_battery_report(reading)) battery::report(reading);
+        } else {
+          sensors::Report report;
+          memcpy(&report, record + 4, sizeof report);
+          sensors::report_location(report);
+        }
       }
     }
     std::lock_guard<std::mutex> hold(g_battery_fds_lock);
@@ -580,7 +716,7 @@ void* torch_main(void*) {
 
 // Binds and listens on a Unix stream socket in the app's private directory, cleaning up
 // any stale socket left by a dead ikernel under an advisory lock.
-int listen_unix(const char* path, const char* name) {
+int listen_unix(const char* path, const char* name, int backlog) {
   sockaddr_un addr{};
   addr.sun_family = AF_UNIX;
   if (strlen(path) >= sizeof addr.sun_path) {
@@ -625,7 +761,7 @@ int listen_unix(const char* path, const char* name) {
   int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
   bool ok = fd >= 0 && bound(fd);
   if (fd >= 0 && !ok && errno == EADDRINUSE && stale() && still_there() && unlink(path) == 0) ok = bound(fd);
-  ok = ok && listen(fd, 1) == 0;
+  ok = ok && listen(fd, backlog) == 0;
   const int listen_errno = errno;
   close(lock);  // closing it unlocks
   if (!ok) {
@@ -644,28 +780,12 @@ constexpr uint32_t kAudioMagic = 0x55414449;  // 'IDAU'
 // client. Ends when the guest has closed the device.
 void* audio_main(void* arg) {
   const int in = static_cast<int>(reinterpret_cast<intptr_t>(arg));
-  int ls = -1;
-  if (g_port > 0) {
-    ls = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
-    int one = 1;
-    setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
-    const char* bind_label = "127.0.0.1";
-    sockaddr_in sa{};
-    sa.sin_family = AF_INET;
-    sa.sin_port = htons(static_cast<uint16_t>(g_port + 1));
-    sa.sin_addr.s_addr = panel_bind_addr(&bind_label);
-    if (ls < 0 || bind(ls, reinterpret_cast<sockaddr*>(&sa), sizeof sa) != 0 || listen(ls, 1) != 0) {
-      logf("ikernel: audio link: cannot listen on %s:%d: errno %d", bind_label, g_port + 1, errno);
-      if (ls >= 0) close(ls);
-      ls = -1;
-    } else {
-      logf("ikernel: audio link on %s:%d", bind_label, g_port + 1);
-    }
-  }
+  const int ls_unix = g_audio_socket ? listen_unix(g_audio_socket, "audio") : -1;
+  if (ls_unix >= 0) logf("ikernel: audio link on %s", g_audio_socket);
+  const int ls_tcp = g_port > 0 ? listen_tcp(g_port + 1, 1, "audio") : -1;
   uint32_t format[4] = {};      // the driver's first record; format[0] == 0: not seen yet
   size_t may_lag = 0;           // bytes a client may be behind before it loses cycles (200 ms)
   int client = -1;
-  bool client_has_format = false;
   std::vector<uint8_t> out;     // what the client's socket has not taken yet
   std::vector<uint8_t> record(1 << 16);
   auto drop_client = [&] {
@@ -673,12 +793,14 @@ void* audio_main(void* arg) {
     client = -1;
     out.clear();
   };
+  // Queue the header as soon as both sides are ready. accept and a short
+  // sound's only PCM record can arrive in the same poll result.
+  auto queue_format = [&] {
+    if (client < 0 || !format[0]) return;
+    const uint8_t* f = reinterpret_cast<const uint8_t*>(format);
+    out.insert(out.end(), f, f + sizeof format);
+  };
   while (true) {
-    if (client >= 0 && !client_has_format && format[0]) {
-      const uint8_t* f = reinterpret_cast<const uint8_t*>(format);
-      out.insert(out.end(), f, f + sizeof format);
-      client_has_format = true;
-    }
     while (client >= 0 && !out.empty()) {
       ssize_t w = send(client, out.data(), out.size(), MSG_NOSIGNAL | MSG_DONTWAIT);
       if (w > 0) {
@@ -690,27 +812,27 @@ void* audio_main(void* arg) {
         break;
       }
     }
-    pollfd fds[3] = {{in, POLLIN, 0},
-                     {ls, POLLIN, 0},
+    pollfd fds[4] = {{in, POLLIN, 0},
+                     {ls_unix, POLLIN, 0},
+                     {ls_tcp, POLLIN, 0},
                      {client, static_cast<short>(POLLIN | (out.empty() ? 0 : POLLOUT)), 0}};
-    if (poll(fds, 3, -1) < 0) {
+    if (poll(fds, 4, -1) < 0) {
       if (errno == EINTR) continue;
       break;
     }
-    if (fds[2].revents & (POLLIN | POLLHUP | POLLERR)) {
+    if (fds[3].revents & (POLLIN | POLLHUP | POLLERR)) {
       // A client sends nothing: this is its end of the connection closing.
       uint8_t byte;
       ssize_t r = recv(client, &byte, 1, MSG_DONTWAIT);
       if (r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) drop_client();
     }
-    if (fds[1].revents & POLLIN) {
-      int fd = accept4(ls, nullptr, nullptr, SOCK_CLOEXEC);
+    for (int i = 1; i <= 2; ++i) {
+      if (!(fds[i].revents & POLLIN)) continue;
+      int fd = accept_link(fds[i].fd, i == 1);
       if (fd >= 0) {  // the newcomer is the client
         drop_client();
-        int one = 1;
-        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
         client = fd;
-        client_has_format = false;
+        queue_format();
       }
     }
     if (fds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
@@ -728,15 +850,17 @@ void* audio_main(void* arg) {
           break;
         }
         memcpy(format, f, sizeof f);
+        queue_format();
         may_lag = static_cast<size_t>(f[1]) * f[2] * (f[3] / 8) / 5;
         logf("ikernel: speaker: %u Hz, %u channels, %u bits", f[1], f[2], f[3]);
-      } else if (client >= 0 && client_has_format && out.size() <= may_lag) {
+      } else if (client >= 0 && out.size() <= may_lag) {
         out.insert(out.end(), record.data(), record.data() + r);
       }
     }
   }
   drop_client();
-  if (ls >= 0) close(ls);
+  if (ls_unix >= 0) close(ls_unix);
+  if (ls_tcp >= 0) close(ls_tcp);
   close(in);
   return nullptr;
 }
@@ -871,8 +995,15 @@ void* volume_main(void* arg) {
           have_pending = false;  // what the last client could not take is not this one's
           have_in = 0;
           fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
-          // What iOS has now: a link that comes back must not wait for a change.
-          if (have_last) send(client, last, sizeof last, MSG_DONTWAIT | MSG_NOSIGNAL);
+          // What iOS has now: a link that comes back must not wait for a change. Marked as
+          // the replay, for the app to drop it if the phone's volume is the newer one.
+          if (have_last) {
+            uint8_t replay[8];
+            memcpy(replay, &kVolumeReplayMagic, sizeof kVolumeReplayMagic);
+            memcpy(replay + sizeof kVolumeReplayMagic, last + sizeof kVolumeReplayMagic,
+                   sizeof replay - sizeof kVolumeReplayMagic);
+            send(client, replay, sizeof replay, MSG_DONTWAIT | MSG_NOSIGNAL);
+          }
         }
       }
     }
@@ -912,7 +1043,13 @@ void* volume_main(void* arg) {
           uint32_t magic;
           memcpy(&magic, inrec, 4);
           // A volume the phone set goes to the guest, which applies it to iOS's own.
-          if (magic == kVolumeMagic) send(in, inrec, sizeof inrec, MSG_DONTWAIT | MSG_NOSIGNAL);
+          if (magic == kVolumeMagic) {
+            send(in, inrec, sizeof inrec, MSG_DONTWAIT | MSG_NOSIGNAL);
+            // The guest applies it: what a link that comes back is told is this, not the
+            // level from before the phone set its own.
+            memcpy(last, inrec, sizeof last);
+            have_last = true;
+          }
           have_in = 0;
         }
       } else if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
@@ -982,13 +1119,24 @@ int volume_open(bool cloexec) {
 }
 
 void start() {
-  if (g_port <= 0 || g_started.exchange(true)) return;
+  if (!served() || g_started.exchange(true)) return;
+  // changed() 每帧都可能调用。仅获得启动权的线程读写重试时间，避免失败时逐帧创建线程和刷日志。
+  static uint64_t retry_at = 0;
+  if (retry_at && now_ms() < retry_at) {
+    g_started = false;
+    return;
+  }
   pthread_t t;
   pthread_attr_t attr;
   pthread_attr_init(&attr);
   pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-  create_host_thread(&t, &attr, listen_main, nullptr);
+  const int err = create_host_thread(&t, &attr, listen_main, nullptr);
   pthread_attr_destroy(&attr);
+  if (err != 0) {
+    retry_at = now_ms() + 1000;
+    g_started = false;
+    logf("ikernel: panel link: cannot start listener: errno %d", err);
+  }
 }
 
 bool serve_battery(const char* path) {
@@ -1266,6 +1414,15 @@ void torch_after_fork(bool child) {
 
 void set_input_sink(InputSink sink) { g_sink.store(sink); }
 
+void brightness(uint32_t slider) {
+  pthread_mutex_lock(&g_lock);
+  if (g_brightness != slider + 1) {
+    g_brightness = slider + 1;
+    pthread_cond_broadcast(&g_cond);
+  }
+  pthread_mutex_unlock(&g_lock);
+}
+
 void power(bool on) {
   pthread_mutex_lock(&g_lock);
   g_power = on;
@@ -1286,12 +1443,50 @@ void set_scanout(bool (*lock)(Picture*), void (*unlock)()) {
 }
 
 void changed(bool shown_by_host) {
-  if (g_port <= 0) return;
+  if (!served()) return;
   start();
   pthread_mutex_lock(&g_lock);
   ++g_changes;
   if (shown_by_host) ++g_host_changes;
   pthread_cond_broadcast(&g_cond);
+  pthread_mutex_unlock(&g_lock);
+}
+
+void cursor_image(uint32_t width, uint32_t height, const uint8_t* rgba) {
+  if (!served() || !width || !height || width > 1024 || height > 1024 || !rgba) return;
+  start();
+  const size_t bytes = static_cast<size_t>(width) * height * 4;
+  pthread_mutex_lock(&g_lock);
+  g_cursor_w = width;
+  g_cursor_h = height;
+  g_cursor_rgba.assign(rgba, rgba + bytes);
+  ++g_cursor_img_seq;
+  pthread_cond_broadcast(&g_cond);
+  pthread_mutex_unlock(&g_lock);
+}
+
+void cursor_pos(int32_t x, int32_t y, uint32_t w, uint32_t h, uint32_t panel_w, uint32_t panel_h,
+                bool visible) {
+  if (!served()) return;
+  start();
+  auto clamp_i16 = [](int32_t v) -> uint32_t {
+    if (v < -32768) v = -32768;
+    if (v > 32767) v = 32767;
+    return static_cast<uint16_t>(static_cast<int16_t>(v));
+  };
+  const uint32_t h0 = clamp_i16(x) | (clamp_i16(y) << 16);
+  const uint32_t h1 = visible ? ((w & 0xFFFFu) | ((h & 0xFFFFu) << 16)) : 0u;
+  const uint32_t h2 = (visible ? 0x80000000u : 0u) | (panel_w & 0xFFFFu) | ((panel_h & 0x7FFFu) << 16);
+  pthread_mutex_lock(&g_lock);
+  const bool same = g_cursor_pos_seq != 0 &&
+                    g_cursor_pos_hdr[0] == h0 && g_cursor_pos_hdr[1] == h1 && g_cursor_pos_hdr[2] == h2;
+  if (!same) {
+    g_cursor_pos_hdr[0] = h0;
+    g_cursor_pos_hdr[1] = h1;
+    g_cursor_pos_hdr[2] = h2;
+    ++g_cursor_pos_seq;
+    pthread_cond_broadcast(&g_cond);
+  }
   pthread_mutex_unlock(&g_lock);
 }
 

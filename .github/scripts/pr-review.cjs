@@ -314,11 +314,18 @@ function validateResult(raw) {
     if (requirementPassed === (result.approach.status === 'not_reviewed')) {
         throw new Error('approach must be reviewed if and only if requirement passes');
     }
+    // A question about the approach (a missing device run, say) need not cost the
+    // author a round: the code may be reviewed while it is open.
+    const codeReviewed = result.code.status === 'reviewed';
     const approachPassed = requirementPassed && result.approach.status === 'pass';
-    if (approachPassed !== (result.code.status === 'reviewed')) {
-        throw new Error('code must be reviewed if and only if both preceding stages pass');
+    const approachOpen = requirementPassed && result.approach.status === 'needs_clarification';
+    if (approachPassed && !codeReviewed) {
+        throw new Error('code must be reviewed when both preceding stages pass');
     }
-    if (!approachPassed && result.code.findings.length) {
+    if (codeReviewed && !approachPassed && !approachOpen) {
+        throw new Error('code cannot be reviewed after a rejected or skipped stage');
+    }
+    if (!codeReviewed && result.code.findings.length) {
         throw new Error('A skipped code review cannot contain findings');
     }
     if ([result.requirement, result.approach].some(stage => stage.status === 'needs_clarification')
@@ -340,8 +347,9 @@ function validateResult(raw) {
 function verdict(result) {
     const stages = [result.requirement.status, result.approach.status];
     if (stages.includes('needs_changes')) return 'needs_changes';
-    if (stages.includes('needs_clarification')) return 'needs_clarification';
+    // Code reviewed beside an open question: a blocking finding outweighs the question.
     if (result.code.findings.some(finding => BLOCKING_SEVERITIES.includes(finding.severity))) return 'needs_changes';
+    if (stages.includes('needs_clarification')) return 'needs_clarification';
     return 'pass';
 }
 

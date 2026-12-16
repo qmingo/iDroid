@@ -36,12 +36,19 @@ final class HomeReady {
     private final File dir;
     private final PanelView panel;
     private final GuestShare share;
+    private final Runnable onHomeReady;
     private FileObserver observer;
+    private long lastNotifiedStamp = -1L;
 
     HomeReady(Context c, PanelView panel, GuestShare share) {
+        this(c, panel, share, null);
+    }
+
+    HomeReady(Context c, PanelView panel, GuestShare share, Runnable onHomeReady) {
         this.dir = dir(c);
         this.panel = panel;
         this.share = share;
+        this.onHomeReady = onHomeReady;
     }
 
     /** Tells the panel now, and when the file comes. */
@@ -67,8 +74,18 @@ final class HomeReady {
 
     private synchronized void check() {
         if (observer == null) return;
-        boolean ready = new File(dir, NAME).exists();
-        panel.onReady(ready);
-        if (ready) share.start();
+        File f = new File(dir, NAME);
+        boolean ready = f.exists();
+        long stamp = ready ? f.lastModified() : 0L;
+        panel.onReady(ready, stamp);
+        if (ready) {
+            share.start();
+            if (stamp != lastNotifiedStamp) {
+                lastNotifiedStamp = stamp;
+                if (onHomeReady != null) onHomeReady.run();
+            }
+        } else {
+            lastNotifiedStamp = -1L;
+        }
     }
 }

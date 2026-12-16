@@ -5,8 +5,9 @@
 // 1. Unix socket report ingestion and validation (including security bounds).
 // 2. Apple80211 ioctls: STATE, ASSOCIATE_RESULT, RSSI dBm unit, RSSI_BOUNDS,
 //    channel-filtered SCAN_REQ/SCAN_RESULT, and Open/Unknown vs WPA2/WPA3 security.
-// 3. PF_SYSTEM SYSPROTO_EVENT delivery: 0x21c-byte ASSOC_DONE, data-link "en" unit 0,
-//    effective en0 IPv4 transitions (VPN/handover), and Wi-Fi loss with cellular active.
+// 3. PF_SYSTEM SYSPROTO_EVENT delivery: host power transitions, 0x21c-byte ASSOC_DONE,
+//    data-link "en" unit 0, effective en0 IPv4 transitions (VPN/handover), and Wi-Fi
+//    loss with cellular active.
 #include <arpa/inet.h>
 #include <poll.h>
 #include <pthread.h>
@@ -378,6 +379,18 @@ void test_events_and_handover() {
   check(recv_kev(fd_80211, &msg) && msg.event_code == 4,
         "initial 802.11 LINK_CHANGED delivered on filter setup");
 
+  // Reasserting power in response to a notification must not generate another one.
+  // Even a request for the opposite state cannot change the Android radio.
+  uint32_t power[6] = {1, 1, 1};  // version, radio count, state[4]
+  check(!a80211_set(19, power, sizeof power).err, "POWER on acknowledged");
+  power[2] = 0;
+  check(!a80211_set(19, power, sizeof power).err, "POWER off acknowledged");
+  check(!a80211_get(19, power, sizeof power).err && power[2] == 1,
+        "POWER still reports Android's state");
+  // SCAN_DONE follows both writes in the same event ring.
+  check(!a80211_set(10, nullptr, 0).err && recv_kev(fd_80211, &msg) && msg.event_code == 10,
+        "POWER writes do not echo POWER_CHANGED");
+
   // VPN changes effective en0 IP while underlying Wi-Fi IP stays unchanged.
   const uint32_t old_eff = g_mock_en0_addr.load(std::memory_order_acquire);
   const uint32_t vpn_eff = htonl(0xc6120005u);  // 198.18.0.5
@@ -411,23 +424,29 @@ void test_events_and_handover() {
   wifi_off.powered = 0;
   wifi_off.associated = 0;
   wifi::report(wifi_off);
+  wifi::report(wifi_off);
 
+  int power_events = 0;
   bool saw_80211_down = false;
   while (recv_kev(fd_80211, &msg, 100)) {
+    if (msg.event_code == 1) ++power_events;
     if (msg.event_code == 4) {
       uint32_t down = 0;
       memcpy(&down, msg.data + 16, 4);
       if (down == 1) saw_80211_down = true;
     }
   }
+  check(power_events == 1, "one POWER_CHANGED for Android turning Wi-Fi off");
   check(saw_80211_down, "802.11 LINK_CHANGED down emitted when Wi-Fi turns off");
   check(!recv_kev(fd_dl, &msg, 100),
         "no KEV_DL_LINK_OFF while cellular keeps en0 active");
 
   // Re-associating to Wi-Fi emits 0x21c-byte ASSOC_DONE and KEV_DL_LINK_ON on "en" unit 0.
   wifi::report(make_report("Rejoined", wifi::kSecWpa2Psk, 5240, htonl(0xc0a80132u)));
+  power_events = 0;
   bool saw_assoc_done = false;
   while (recv_kev(fd_80211, &msg, 150)) {
+    if (msg.event_code == 1) ++power_events;
     if (msg.event_code == 9 && msg.total_size == 24 + 16 + 0x21c) {
       int32_t res = 0;
       uint32_t given = 0;
@@ -437,6 +456,7 @@ void test_events_and_handover() {
         saw_assoc_done = true;
     }
   }
+  check(power_events == 1, "one POWER_CHANGED for Android turning Wi-Fi on");
   check(saw_assoc_done, "ASSOC_DONE carries 0x21c payload with result=1 and given=1");
 
   check(recv_kev(fd_dl, &msg, 150) && msg.event_code == 13,

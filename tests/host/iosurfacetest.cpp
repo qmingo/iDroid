@@ -5,17 +5,20 @@
 // trailing stride padding ((rows - 1) * stride + row_bytes, or row_bytes for a 1-row surface),
 // while omitted sizes still derive full rows * stride and short strides/sizes are refused.
 //   scripts/test-host.sh
+#include <pthread.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <limits>
-#include <string>
 #include <cstring>
+#include <limits>
+#include <mutex>
+#include <string>
 
 #include "../../kernel/gpu.h"
 #include "../../kernel/iosurface.h"
@@ -47,9 +50,10 @@ static char g_shm_dir[256];  // of this run alone (main)
 const char* shm_dir() { return g_shm_dir; }
 }  // namespace path
 namespace shm {
+static std::mutex g_shm_lock_mtx;
 void* alloc(size_t n) { return calloc(1, n); }
-void Lock::lock() {}
-void Lock::unlock() {}
+void Lock::lock() { g_shm_lock_mtx.lock(); }
+void Lock::unlock() { g_shm_lock_mtx.unlock(); }
 }  // namespace shm
 namespace vm {
 uint64_t allocate(uint64_t len, uint64_t, uint64_t) {
@@ -59,8 +63,9 @@ uint64_t allocate(uint64_t len, uint64_t, uint64_t) {
 void release(uint64_t addr, uint64_t len) { munmap(reinterpret_cast<void*>(addr), len); }
 }  // namespace vm
 namespace ipc {
+uint32_t g_next_port = 0;
 mig::Kobj kobject_of(uint32_t, uint64_t*) { return mig::Kobj::kNone; }
-uint32_t kobject_port(mig::Kobj, uint64_t) { return 0; }
+uint32_t kobject_port(mig::Kobj, uint64_t) { return g_next_port; }
 }  // namespace ipc
 namespace gpu {
 // The GPU host's alignment of linear images' rows, as the device info gives it (64: none).
@@ -403,6 +408,22 @@ int main() {
           "&b38 strips 16x16 tile geometry and serves linear two-plane b3a8");
   }
   {
+    // '&20h' as PhotosPosterProvider asks for it (#2131): one plane in 16x16
+    // compressed tiles of 1024 bytes (4 a pixel), the whole alloc the compressed
+    // estimate. Its linear equivalent is 2C0h, two 16-bit half components.
+    iosurface::Props p{};
+    p.width = 1024;
+    p.height = 1536;
+    p.pixel_format = 0x26323068;  // '&20h'
+    p.plane_count = 1;
+    p.planes[0] = {1024, 1536, 0, 0, 0x610900, 1024, 16, 16};
+    p.alloc_size = 0x610900;
+    check(iosurface::layout(p) && p.pixel_format == 0x32433068 && p.plane_count == 0 &&
+              p.bytes_per_element == 4 && p.element_width == 1 && p.element_height == 1 &&
+              p.bytes_per_row == 1024 * 4,
+          "&20h strips 16x16 tile geometry and serves linear 2C0h");
+  }
+  {
     // Unmapped '&8v0' with an alloc too small for generic layout: method() must answer
     // Unsupported (the retry-as-linear signal), not BadArgument from layout.
     iosurface::Props p{};
@@ -580,10 +601,263 @@ int main() {
       check(set(2, 0x10) == 0 && at[57] == 2 && at[100] == 0, "another one set later does not bring it back");
       check(take(id, 0x3fffff) == 0 && at[56] == 0 && at[57] == 0, "all of them taken away");
       check(take(id + 1, 0x4000) != 0, "there is none to take from a surface that does not exist");
+
+      // Key-value attachments (selectors 9, 10, 11) coexist with bulk attachments (method 27 / trap 9)
+      // and clean up ios-<id>-kv when the surface's last reference is dropped.
+      auto push_u32 = [](std::string& s, uint32_t w) {
+        s.append(reinterpret_cast<const char*>(&w), 4);
+      };
+      auto push_str_tok = [&](std::string& s, uint32_t type, bool end, const char* text) {
+        size_t n = strlen(text) + 1;
+        push_u32(s, (end ? 0x80000000u : 0u) | (type << 24) | static_cast<uint32_t>(n));
+        s.append(text, n);
+        while (s.size() & 3u) s.push_back('\0');
+      };
+      auto kv_hdr = [&](uint32_t surf_id) {
+        std::string s(12, '\0');
+        memcpy(s.data(), &surf_id, 4);
+        return s;
+      };
+      auto kv_get = [&](uint32_t surf_id, const char* key, std::vector<uint8_t>& reply) {
+        std::string arg = kv_hdr(surf_id);
+        arg.append(key, strlen(key) + 1);
+        reply.clear();
+        return iosurface::method(10, {}, arg, nullptr, out, reply);
+      };
+      auto kv_remove = [&](uint32_t surf_id, const char* key, std::vector<uint8_t>& reply) {
+        std::string arg = kv_hdr(surf_id);
+        arg.append(key, strlen(key) + 1);
+        reply.clear();
+        return iosurface::method(11, {}, arg, nullptr, out, reply);
+      };
+      auto st_word = [&](uint64_t off) {
+        uint32_t w = 0;
+        memcpy(&w, reinterpret_cast<const uint8_t*>(state + off), 4);
+        return w;
+      };
+
+      // Single-key set_value ([value, key]) and bulk attachment coexist cleanly.
+      check(set(3, 0x4000) == 0 && at[100] == 3, "bulk attachment still active before KV writes");
+      std::string set1 = kv_hdr(id);
+      push_u32(set1, 0x000000d3u);
+      push_u32(set1, 0x80000000u | (2u << 24) | 2u);
+      push_str_tok(set1, 9, false, "Val1");
+      push_str_tok(set1, 8, true, "Key1");
+      std::vector<uint8_t> reply;
+      check(iosurface::method(9, {}, set1, nullptr, out, reply) == 0 && reply.size() == 4,
+            "selector 9 sets single KV attachment");
+      uint32_t seed1 = 0;
+      if (reply.size() == 4) memcpy(&seed1, reply.data(), 4);
+      check(seed1 != 0 && st_word(0x20) == seed1 && st_word(0x28) > 0 && at[100] == 3,
+            "KV set updates kStAttachSeed/kStAttachSize without disturbing kStBulk");
+      check(kv_get(id, "Key1", reply) == 0 && reply.size() > 16, "selector 10 retrieves stored key");
+      uint32_t got_seed = 0, got_magic = 0;
+      if (reply.size() >= 16) {
+        memcpy(&got_seed, reply.data(), 4);
+        memcpy(&got_magic, reply.data() + 12, 4);
+      }
+      check(got_seed == seed1 && got_magic == 0x000000d3u &&
+                std::string(reinterpret_cast<const char*>(reply.data() + 12), reply.size() - 12).find("Val1") !=
+                    std::string::npos,
+            "selector 10 reply carries matching seed and OSSerializeBinary value");
+      check(kv_get(id, "Missing", reply) == 0 && reply.empty(), "selector 10 returns empty for missing key");
+
+      // Dict set_value with shared kOSSerializeObject (type 12) reference survives removing first key.
+      std::string set_dict = kv_hdr(id);
+      push_u32(set_dict, 0x000000d3u);
+      push_u32(set_dict, 0x80000000u | (1u << 24) | 2u);  // objs[0]: dict
+      push_str_tok(set_dict, 8, false, "SharedA");         // objs[1]
+      push_str_tok(set_dict, 9, false, "SharedVal");       // objs[2]
+      push_str_tok(set_dict, 8, false, "SharedB");         // objs[3]
+      push_u32(set_dict, 0x80000000u | (12u << 24) | 2u);  // ref -> objs[2]
+      reply.clear();
+      check(iosurface::method(9, {}, set_dict, nullptr, out, reply) == 0 && reply.size() == 4,
+            "selector 9 accepts dict with kOSSerializeObject ref");
+      check(kv_remove(id, "SharedA", reply) == 0 && reply.size() == 4, "selector 11 removes SharedA");
+      check(kv_get(id, "SharedA", reply) == 0 && reply.empty(), "removed SharedA is absent");
+      check(kv_get(id, "SharedB", reply) == 0 && reply.size() > 16 &&
+                std::string(reinterpret_cast<const char*>(reply.data() + 12), reply.size() - 12).find("SharedVal") !=
+                    std::string::npos,
+            "SharedB stays intact after removing SharedA");
+      check(kv_get(id, "", reply) == 0 && reply.size() > 20, "selector 10 empty key returns all attachments dict");
+      check(kv_remove(id, "", reply) == 0 && st_word(0x28) == 0, "selector 11 empty key clears all and zeros size");
+      // Leave one key present before trap(5) so rmdir(g_shm_dir) verifies drop_global unlinks ios-<id>-kv.
+      check(iosurface::method(9, {}, set1, nullptr, out, reply) == 0 && at[100] == 3,
+            "KV re-set before release leaves bulk attachment intact");
+      check(take(id, 0x4000) == 0 && at[100] == 0 && st_word(0x28) > 0,
+            "trap 9 clears bulk attachment without clearing KV store");
+
       const uint64_t a[6] = {id};
-      iosurface::trap(5, a);  // its last reference, and its file
+      iosurface::trap(5, a);  // its last reference, and its files (ios-<id> and ios-<id>-kv)
     }
-    rmdir(path::g_shm_dir);
+
+    // method(35) failing to allocate a port must not leak a global surface reference.
+    {
+      iosurface::Props p{};
+      p.width = p.height = 16;
+      p.pixel_format = 0x42475241;
+      std::vector<uint64_t> out(1, 0);
+      std::vector<uint8_t> made, looked;
+      check(iosurface::method(0, {}, "", &p, out, made) == 0 && made.size() >= 0x1c,
+            "create surface for port-failure check");
+      if (made.size() >= 0x1c) {
+        uint32_t pid = 0;
+        memcpy(&pid, made.data() + 0x18, 4);
+        ipc::g_next_port = 0;
+        check(iosurface::method(35, {pid}, "", nullptr, out, looked) == static_cast<int32_t>(0xe00002bd),
+              "method 35 returns kIOReturnNoMemory when kobject_port fails");
+        const uint64_t rel[6] = {pid};
+        check(iosurface::trap(5, rel) == 0, "trap 5 releases sole remaining reference");
+        check(iosurface::method(4, {pid}, "", nullptr, out, looked) == static_cast<int32_t>(0xe00002f0),
+              "surface is gone after failed port creation and single trap 5");
+      }
+    }
+
+    // Concurrent trap 5 on the last local reference must drop the global ref at most once.
+    {
+      bool conc_ok = true;
+      for (int round = 0; round < 200 && conc_ok; ++round) {
+        iosurface::Props p{};
+        p.width = p.height = 16;
+        p.pixel_format = 0x42475241;
+        std::vector<uint64_t> out(1, 0);
+        std::vector<uint8_t> made, looked;
+        if (iosurface::method(0, {}, "", &p, out, made) != 0 || made.size() < 0x1c) {
+          conc_ok = false;
+          break;
+        }
+        uint32_t cid = 0;
+        memcpy(&cid, made.data() + 0x18, 4);
+        ipc::g_next_port = 7;
+        if (iosurface::method(35, {cid}, "", nullptr, out, looked) != 0 || out[0] != 7) {
+          conc_ok = false;
+          break;
+        }
+        ipc::g_next_port = 0;
+
+        pthread_barrier_t bar;
+        pthread_barrier_init(&bar, nullptr, 2);
+        struct Arg {
+          pthread_barrier_t* bar;
+          uint32_t id;
+          uint64_t rc;
+        } a0{&bar, cid, 0}, a1{&bar, cid, 0};
+        auto fn = +[](void* vp) -> void* {
+          auto* a = static_cast<Arg*>(vp);
+          const uint64_t tp[6] = {a->id};
+          pthread_barrier_wait(a->bar);
+          a->rc = iosurface::trap(5, tp);
+          return nullptr;
+        };
+        pthread_t t0, t1;
+        pthread_create(&t0, nullptr, fn, &a0);
+        pthread_create(&t1, nullptr, fn, &a1);
+        pthread_join(t0, nullptr);
+        pthread_join(t1, nullptr);
+        pthread_barrier_destroy(&bar);
+
+        constexpr uint64_t kNotFound = 0xe00002f0u;
+        const bool one_ok = (a0.rc == 0 && a1.rc == kNotFound) || (a1.rc == 0 && a0.rc == kNotFound);
+        if (!one_ok || iosurface::method(4, {cid}, "", nullptr, out, looked) != 0) conc_ok = false;
+        const uint64_t rel[6] = {cid};
+        if (iosurface::trap(5, rel) != 0) conc_ok = false;
+        iosurface::port_gone(cid);
+        if (iosurface::method(4, {cid}, "", nullptr, out, looked) != static_cast<int32_t>(0xe00002f0))
+          conc_ok = false;
+      }
+      check(conc_ok, "concurrent trap 5 never double-drops global surface reference");
+    }
+
+    // Concurrent trap 1 use-count decrements must saturate at zero without underflow.
+    {
+      iosurface::Props p{};
+      p.width = p.height = 16;
+      p.pixel_format = 0x42475241;
+      std::vector<uint64_t> out;
+      std::vector<uint8_t> made;
+      check(iosurface::method(0, {}, "", &p, out, made) == 0 && made.size() >= 0x1c,
+            "create surface for trap 1 underflow check");
+      if (made.size() >= 0x1c) {
+        uint64_t st = 0;
+        uint32_t uid = 0;
+        memcpy(&st, made.data() + 0x08, 8);
+        memcpy(&uid, made.data() + 0x18, 4);
+        if (st) {
+          auto* use_count = reinterpret_cast<std::atomic<uint64_t>*>(st + 0x18);
+          const uint64_t tp[6] = {uid};
+          check(iosurface::trap(1, tp) == 0 && use_count->load() == 0,
+                "trap 1 at zero use count remains zero");
+          bool u_ok = true;
+          for (int round = 0; round < 500 && u_ok; ++round) {
+            if (iosurface::trap(0, tp) != 0 || use_count->load() != 1) {
+              u_ok = false;
+              break;
+            }
+            pthread_barrier_t bar;
+            pthread_barrier_init(&bar, nullptr, 2);
+            struct Arg {
+              pthread_barrier_t* bar;
+              uint32_t id;
+            } a0{&bar, uid}, a1{&bar, uid};
+            auto fn = +[](void* vp) -> void* {
+              auto* a = static_cast<Arg*>(vp);
+              const uint64_t p0[6] = {a->id};
+              pthread_barrier_wait(a->bar);
+              iosurface::trap(1, p0);
+              return nullptr;
+            };
+            pthread_t t0, t1;
+            pthread_create(&t0, nullptr, fn, &a0);
+            pthread_create(&t1, nullptr, fn, &a1);
+            pthread_join(t0, nullptr);
+            pthread_join(t1, nullptr);
+            pthread_barrier_destroy(&bar);
+            if (use_count->load() != 0) u_ok = false;
+          }
+          check(u_ok, "concurrent trap 1 decrements saturate at zero without underflow");
+          iosurface::trap(5, tp);
+        }
+      }
+    }
+    check(rmdir(path::g_shm_dir) == 0, "surface release cleans up ios-<id> and ios-<id>-kv");
+  }
+
+  // A video surface whose creator's plane geometry does not lay out is backed by
+  // IOSurface's own planes for the format instead (#717: videocodecd's 2688x1242 '420v').
+  {
+    iosurface::Props p{};
+    p.width = 2688;
+    p.height = 1242;
+    p.pixel_format = 0x34323076;  // '420v'
+    p.alloc_size = 0x5dd970;
+    p.plane_count = 2;
+    p.planes[0] = {2688, 1242, 0, 0, 0, 1, 1, 1};
+    p.planes[1] = {1344, 621, 0, 1344, 0, 2, 1, 1};  // a chroma row in pixels, two bytes an element
+    check(iosurface::layout(p), "420v with a chroma stride short of its row takes derived planes");
+    check(p.plane_count == 2 && p.planes[0].bytes_per_row == 2688 &&
+              p.planes[1].bytes_per_row == 2688 && p.planes[1].offset == p.planes[0].size,
+          "420v fallback keeps two planes, luma rows and chroma after luma");
+  }
+  {
+    iosurface::Props p{};
+    p.width = 2688;
+    p.height = 1242;
+    p.pixel_format = 0x34323076;  // '420v'
+    p.alloc_size = 0x300000;      // shorter than the derived planes
+    p.plane_count = 2;
+    p.planes[0] = {2688, 1242, 0, 0, 0, 1, 1, 1};
+    p.planes[1] = {1344, 621, 0, 1344, 0, 2, 1, 1};
+    check(!iosurface::layout(p), "420v fallback still refuses a size short of its planes");
+  }
+  {
+    iosurface::Props p{};
+    p.width = 64;
+    p.height = 2;
+    p.pixel_format = 0x42475241;  // 'BGRA'
+    p.alloc_size = 0x10000;
+    p.plane_count = 1;
+    p.planes[0] = {64, 2, 0, 100, 0, 4, 1, 1};  // stride short of a row
+    check(!iosurface::layout(p), "a non-video plane with a short stride is still refused");
   }
 
   if (failures) {

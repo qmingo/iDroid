@@ -666,16 +666,10 @@ Sys handle_set_a80211(const A80211Req& req) {
       }
       return Sys::ok();
     }
-    case 19: {  // POWER
-      if (g_shared) {
-        {
-          shm::Hold hold(g_shared->lock);
-          push_80211_event_locked(kEvtPowerChanged);
-        }
-        shm::futex_wake_all(&g_shared->event_seq);
-      }
+    case 19:  // POWER
+      // Android owns the radio. Only report() can observe a power change.
+      // Echoing the request as POWER_CHANGED makes wifid reassert power in a loop.
       return Sys::ok();
-    }
     case 20: {  // ASSOCIATE: report current host state
       Report r{};
       current(&r);
@@ -897,6 +891,14 @@ void on_fd_closed(int fd) {
     close(s.write_fd);
     return true;
   });
+}
+
+bool is_internal_fd(int fd) {
+  if (fd < 0) return false;
+  std::lock_guard<std::mutex> hold(g_kev_lock);
+  for (const auto& s : g_kev_sockets)
+    if (s.write_fd == fd) return true;
+  return false;
 }
 
 bool handle_ioctl(int /*fd*/, uint32_t cmd, uint64_t arg, Sys* out) {

@@ -342,9 +342,11 @@ func buildMacRegistry(dt *dtNode) *regNode {
 				{"IOMFBDisplayExternal", vBool(false)},
 				{"IOMFBSupportsRotation", vBool(true)},
 				{"IOMFBNumLayers", vDict{
-					{"MaxNumLayers", vU32(1)},
-					{"FullFrameRequired", vBool(true)},
+					{"MaxNumLayers", vU32(2)},
+					{"FullFrameRequired", vBool(false)},
 				}},
+				{"IOMFBRGBMultiPlaneSupportKey", vBool(true)},
+				{"IOMFBRGBSupportsCursorOnSCLregionKey", vBool(true)},
 				{"IOFBTransform", vU32(0)},
 				{"IOMFBUUID", vStr(displayUUID)},
 				{"DisplayContainerID", vStr(displayUUID)},
@@ -553,6 +555,14 @@ var macCoreDaemons = map[string]bool{
 	"com.apple.iconservices.iconservicesd":     true,
 }
 
+// Jobs cut from boot. The Apple Intelligence services System Settings.app waits for from
+// its pane (assistantd, intelligenceplatformd, contextstored, …) are deliberately absent
+// from both lists below: macOS 27's GenerativeAssistantSettings, WritingToolsUI,
+// GenerativeAssistantCommon and Archetype block performSetup() on an XPC reply from them,
+// so cutting them out hangs the pane ("SWIFT TASK CONTINUATION MISUSE: performSetup()
+// leaked its continuation"). Absent here they stay in the cache without RunAtLoad/
+// KeepAlive/LaunchEvents, and launchd spawns them on demand through MachServices.
+// Telemetry (analyticsd, SubmitDiagInfo, replayd) stays cut: the pane does not wait for it.
 var macDisabledDaemons = map[string]bool{
 	"com.apple.DumpPanic":                        true,
 	"com.apple.DumpPanicRecoveryOS":              true,
@@ -631,7 +641,6 @@ var macDisabledDaemons = map[string]bool{
 	"com.apple.suhelperd":                        true,
 	"com.apple.dasd":                             true,
 	"com.apple.coreduetd":                        true,
-	"com.apple.contextstored":                    true,
 	"com.apple.biomed":                           true,
 	"com.apple.ospredictiond":                    true,
 }
@@ -684,18 +693,10 @@ var macDisabledAgents = map[string]bool{
 	"com.apple.siriknowledged":                               true,
 	"com.apple.sirittsd":                                     true,
 	"com.apple.SiriTTSTrainingAgent":                         true,
-	"com.apple.assistantd":                                   true,
-	"com.apple.assistant_service":                            true,
-	"com.apple.siriactionsd":                                 true,
 	"com.apple.intelligenceflowd":                            true,
-	"com.apple.intelligencecontextd":                         true,
-	"com.apple.intelligenceplatformd":                        true,
-	"com.apple.intelligencetasksd":                           true,
 	"com.apple.visualintelligenced":                          true,
 	"com.apple.callintelligenced":                            true,
-	"com.apple.GenerativeFunctions.agentstored":              true,
 	"com.apple.campo":                                        true,
-	"com.apple.generativeexperiencesd":                       true,
 	"com.apple.SoftwareUpdateNotificationManager":            true,
 	"com.apple.softwareupdate_notify_agent":                  true,
 	"com.apple.sharingd":                                     true,
@@ -769,7 +770,6 @@ var macDisabledAgents = map[string]bool{
 	"com.apple.GameController.gamecontrolleragentd":          true,
 	"com.apple.spindump_agent":                               true,
 	"com.apple.symptomsd-diag.agent":                         true,
-	"com.apple.ContextStoreAgent":                            true,
 	"com.apple.accessibility.axassetsd":                      true,
 }
 
@@ -785,7 +785,7 @@ func macJobProgram(job map[string]any) string {
 	return ""
 }
 
-const macLaunchdPruneVersion = "mac-4\n"
+const macLaunchdPruneVersion = "mac-6\n"
 
 // applyMacLaunchdPruning prunes System launchd jobs, removes legacy desktop backdrop
 // helper artifacts on upgrade, and writes the prune version stamp only once all writes succeed.
@@ -799,6 +799,9 @@ func applyMacLaunchdPruning(root string) error {
 	if err := disableMacBluetoothAudioPlugin(root); err != nil {
 		return err
 	}
+	if err := consolidateMacXPCInfoPlists(root); err != nil {
+		return err
+	}
 	if err := removeLegacyMacDesktopBackdrop(root); err != nil {
 		return err
 	}
@@ -807,6 +810,111 @@ func applyMacLaunchdPruning(root string) error {
 		return err
 	}
 	return os.Chmod(stampPath, 0o444)
+}
+
+// Per-client XPC services that accumulate 20+ concurrent copies under ikernel (consuming
+// >1.5 GiB RSS across CascadeSets and AudioToolbox) when kept at ServiceType=Application.
+// Switching them to User scopes them to one shared instance per session.
+var macConsolidatedXPCs = map[string]bool{
+	"com.apple.SetStoreUpdateService":    true,
+	"com.apple.audio.SandboxHelper":      true,
+	"com.apple.audio.ComponentTagHelper": true,
+	"com.apple.audio.InfoHelper":         true,
+}
+
+// x86-64-only XPC bundles shipped in the Universal macOS image that always fail with
+// ENOEXEC (errno 8) on arm64 hosts.
+var macDroppedX86XPCs = map[string]bool{
+	"com.apple.audio.CarbonComponentScanner.x86-64":              true,
+	"com.apple.audio.AUHostingService.x86-64":                    true,
+	"com.apple.automator.actionLoader.x86_64":                    true,
+	"com.apple.systempreferences.legacyLoader.x86_64":            true,
+	"com.apple.appkit.xpc.LegacyExternalColorPickerService.x86_64": true,
+}
+
+// consolidateMacXPCInfoPlists mirrors the ServiceType=User change onto the on-disk
+// Info.plists alongside the SystemLibraryTreeState cache update in launchd.plist.
+func consolidateMacXPCInfoPlists(root string) error {
+	relPaths := []string{
+		"System/Library/PrivateFrameworks/CascadeSets.framework/Versions/A/XPCServices/SetStoreUpdateService.xpc/Contents/Info.plist",
+		"System/Library/Frameworks/AudioToolbox.framework/XPCServices/com.apple.audio.SandboxHelper.xpc/Contents/Info.plist",
+		"System/Library/Frameworks/AudioToolbox.framework/XPCServices/com.apple.audio.ComponentTagHelper.xpc/Contents/Info.plist",
+		"System/Library/Frameworks/AudioToolbox.framework/XPCServices/com.apple.audio.InfoHelper.xpc/Contents/Info.plist",
+	}
+	for _, rel := range relPaths {
+		p := filepath.Join(root, rel)
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			return err
+		}
+		var doc map[string]any
+		if _, err := plist.Unmarshal(raw, &doc); err != nil {
+			continue
+		}
+		xpc, _ := doc["XPCService"].(map[string]any)
+		if xpc == nil {
+			continue
+		}
+		if cur, _ := xpc["ServiceType"].(string); cur == "User" {
+			continue
+		}
+		xpc["ServiceType"] = "User"
+		out, err := plist.Marshal(doc, plist.XMLFormat)
+		if err != nil {
+			return err
+		}
+		if err := writeFileAtomic(p, out); err != nil {
+			return err
+		}
+		_ = os.Chmod(p, 0o444)
+	}
+	return nil
+}
+
+// pruneMacSystemLibraryTreeState updates the cached XPC service metadata inside launchd.plist's
+// SystemLibraryTreeState (which macOS 27 launchd reads in preference to on-disk Info.plists).
+func pruneMacSystemLibraryTreeState(doc map[string]any) {
+	tree, ok := doc["SystemLibraryTreeState"].(map[string]any)
+	if !ok {
+		return
+	}
+	for _, rawEntry := range tree {
+		entry, ok := rawEntry.(map[string]any)
+		if !ok {
+			continue
+		}
+		sbs, ok := entry["_serviceBundles"].([]any)
+		if !ok || len(sbs) == 0 {
+			continue
+		}
+		kept := sbs[:0]
+		changed := false
+		for _, rawSB := range sbs {
+			sb, ok := rawSB.(map[string]any)
+			if !ok {
+				kept = append(kept, rawSB)
+				continue
+			}
+			ip, _ := sb["_infoPlist"].(map[string]any)
+			bid, _ := ip["CFBundleIdentifier"].(string)
+			if macDroppedX86XPCs[bid] {
+				changed = true
+				continue
+			}
+			if macConsolidatedXPCs[bid] {
+				if xpc, _ := ip["XPCService"].(map[string]any); xpc != nil {
+					xpc["ServiceType"] = "User"
+				}
+			}
+			kept = append(kept, rawSB)
+		}
+		if changed {
+			entry["_serviceBundles"] = kept
+		}
+	}
 }
 
 // disableMacBluetoothAudioPlugin moves BTAudioHALPlugin.driver out of coreaudiod's
@@ -922,6 +1030,7 @@ func ensureMacDNSJob(root string) error {
 	if !changed {
 		return nil
 	}
+	pruneMacSystemLibraryTreeState(doc)
 	out, err := plist.Marshal(doc, plist.BinaryFormat)
 	if err != nil {
 		return err
@@ -1049,6 +1158,7 @@ func pruneMacLaunchd(root string) error {
 			delete(job, "LaunchEvents")
 		}
 	}
+	pruneMacSystemLibraryTreeState(doc)
 	out, err := plist.Marshal(doc, plist.BinaryFormat)
 	if err != nil {
 		return err
@@ -1556,7 +1666,7 @@ func refreshMacDefaultWallpaper(root string) error {
 	return applyMacDefaultWallpaper(root)
 }
 
-// ensureMacFramebufferPrefs sets software cursor + 8-bit BGRA framebuffer keys without
+// ensureMacFramebufferPrefs sets hardware cursor + 8-bit BGRA framebuffer keys without
 // discarding unrelated preferences already present in each dictionary.
 func ensureMacFramebufferPrefs(root string) error {
 	for _, p := range []string{
@@ -1583,7 +1693,7 @@ func ensureMacFramebufferPrefs(root string) error {
 				dict = existing
 			}
 		}
-		dict["CAUseSWCursor"] = true
+		dict["CAUseSWCursor"] = false
 		dict["CAEnableDeepFramebuffer"] = false
 		dict["CADeviceUseCIF10"] = false
 		b, err := plist.Marshal(dict, plist.BinaryFormat)
@@ -1596,6 +1706,75 @@ func ensureMacFramebufferPrefs(root string) error {
 		_ = os.Chmod(dst, 0o644)
 	}
 	return nil
+}
+
+// ensureMacDisplayOverride writes a display override plist matching IOMobileFramebufferShim's
+// Apple display ID (0x0610 / 0xA045) so CoreDisplay exposes 2.0x HiDPI modes for desktop
+// and phone-aspect panel geometries instead of restricting scaling to 1.0x.
+//
+// CoreDisplay picks as the default the mode whose logical width is closest to
+// target-default-ppmm / 2 points per millimetre across the panel's physical width
+// (GetDisplayArea), and for this Apple panel it offers the half-size 2.0x mode
+// (960x540 on 1920x1080) even with no scale-resolutions at all. 8.58 (4.29 pt/mm, the old
+// 13" MacBook Pro's 1280x800) therefore made 960x540 @ 2.0x the default on 1920x1080@160
+// (304.8 mm: 1308pt target, 348pt off against 612pt for the native 1920). 10.0 (5.0 pt/mm,
+// near today's 13" MacBook Air default of 1440x900) puts the boundary between the native
+// 1.0x and the half-size 2.0x mode at about 190 ppi: 1920x1080@160, 1920x1200@160 and
+// 1440x900@144 keep native 1.0x, 2560x1440@220 and 2560x1600@220 get 1280-point 2.0x, and
+// ~400 ppi phone panels get 2.0x as well.
+//
+// scale-resolutions lists only backing (pixel) sizes that are practical as 2.0x HiDPI:
+// desktop/tablet panels 2560px wide and up, and high-density phone panels. Nothing 1920px
+// wide or smaller may appear here: each entry also adds a 1.0x mode of that size, and on
+// 1920x1080@160 (1524pt target) a {1280, 720} entry would make 1280x720 @ 1.0x the default
+// (720p upscaled 1.5x).
+func ensureMacDisplayOverride(root string) error {
+	oldMask := syscall.Umask(0)
+	defer syscall.Umask(oldMask)
+
+	resolutions := [][2]uint32{
+		// 16:9 desktop
+		{3840, 2160}, {2880, 1620}, {2560, 1440},
+		// 16:10 laptop / tablet
+		{3840, 2400}, {2880, 1800}, {2560, 1600},
+		// 21:9 ultrawide
+		{3440, 1440}, {2560, 1080},
+		// Phone screens
+		{2560, 1200}, {2560, 1180}, {2560, 1152}, {2400, 1080}, {2340, 1080},
+	}
+	scales := make([][]byte, 0, len(resolutions))
+	for _, r := range resolutions {
+		var entry [8]byte
+		binary.BigEndian.PutUint32(entry[0:4], r[0])
+		binary.BigEndian.PutUint32(entry[4:8], r[1])
+		scales = append(scales, entry[:])
+	}
+
+	doc := map[string]any{
+		"DisplayVendorID":             uint64(0x0610),
+		"DisplayProductID":            uint64(0xA045),
+		"DisplayProductName":          "Color LCD",
+		"IOGFlags":                    uint64(4),
+		"target-default-ppmm":         float64(10.0),
+		"display-refresh-rate-policy": []byte{0, 0, 0, 0, 0, 0, 0, 1},
+		"scale-resolutions":           scales,
+	}
+	want, err := plist.Marshal(doc, plist.XMLFormat)
+	if err != nil {
+		return err
+	}
+
+	dst := filepath.Join(root, "Library/Displays/Contents/Resources/Overrides/DisplayVendorID-610/DisplayProductID-a045")
+	if cur, err := os.ReadFile(dst); err == nil && bytes.Equal(cur, want) {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return err
+	}
+	if err := writeFileAtomic(dst, want); err != nil {
+		return err
+	}
+	return os.Chmod(dst, 0o644)
 }
 
 // sealMacSystemFiles strips write bits from regular files on the sealed System volume
@@ -1890,6 +2069,22 @@ func prepareMacOSData(root string) error {
 	}
 	_ = os.Chmod(dockPlist, 0o600)
 
+	// Reduce Transparency, as Accessibility > Display writes it. WindowServer's blurs behind
+	// the menu bar, the Dock, sidebars and menus cost it several render passes each through
+	// metal2vulkan: on a Galaxy Z Fold 7 (Adreno 830) turning it on brought the swap-to-picture
+	// median from 20-40 ms to 3-6 ms and the frames shown from 12-30 to 40-50 a second. Only
+	// a new user's default: System Settings turns it off again.
+	for name, v := range map[string]map[string]any{
+		"com.apple.universalaccess.plist": {"reduceTransparency": true},
+		"com.apple.Accessibility.plist":   {"EnhancedBackgroundContrastEnabled": 1},
+	} {
+		p := filepath.Join(prefsDir, name)
+		if err := writePlistIfMissing(p, v); err != nil {
+			return err
+		}
+		_ = os.Chmod(p, 0o600)
+	}
+
 	ffDir := filepath.Join(root, "Library/Preferences/FeatureFlags/Domain")
 	if err := writeXMLPlist(filepath.Join(ffDir, "MenuBar.plist"), map[string]any{
 		"MenuBarQFA": map[string]any{"Enabled": false},
@@ -1913,6 +2108,9 @@ func prepareMacOSData(root string) error {
 	// CADeviceUseCIF10=false, macOS WindowServer composites into 2-plane 10-bit 'b3a8',
 	// which ikernel's single-plane framebuffer presenter rejects.
 	if err := ensureMacFramebufferPrefs(root); err != nil {
+		return err
+	}
+	if err := ensureMacDisplayOverride(root); err != nil {
 		return err
 	}
 	if err := applyMacDefaultWallpaper(root); err != nil {
@@ -2009,6 +2207,9 @@ func repairMacOSData(root string) error {
 	_ = os.Chmod(setupDone, 0o644)
 
 	if err := ensureMacFramebufferPrefs(root); err != nil {
+		return err
+	}
+	if err := ensureMacDisplayOverride(root); err != nil {
 		return err
 	}
 	if err := applyMacDefaultWallpaper(root); err != nil {
