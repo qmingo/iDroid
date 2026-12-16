@@ -562,7 +562,8 @@ func buildRegistry(dt *dtNode, camera bool) *regNode {
 	}
 	// Display: the framebuffer service sits on each built-in display pipe (disp0, and
 	// dispsec on foldables), where IOMobileFramebuffer.framework looks for device_type
-	// and the panel properties.
+	// and the panel properties. disp0 is the main pipe (WindowServer boots on it by
+	// name); the kernel carries the host's panel geometry on it (kernel/iokit.cpp).
 	for _, pipe := range []string{"disp0", "dispsec"} {
 		if disp := find(tree, pipe); disp != nil {
 			disp.children = append(disp.children, &regNode{name: pipe, class: "IOMobileFramebufferShim",

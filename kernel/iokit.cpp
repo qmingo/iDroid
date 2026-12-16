@@ -852,8 +852,12 @@ bool fb_is_inner(int node) {
 }
 
 void fb_geometry(int node, uint32_t* w, uint32_t* h, uint32_t* ppi) {
-  if (g_has_inner_panel && identity::duo() && !fb_is_inner(node)) {
-    // Cover display (disp0) on iPhone Duo: 466x678 pt @3x = 1398x2034 (SBHScreenType 0x1f).
+  if (g_has_inner_panel && identity::duo() && fb_is_inner(node)) {
+    // The vestigial cover context (dispsec): the cover's 466x678 pt @3x = 1398x2034
+    // (SBHScreenType 0x1f), never presented. WindowServer boots on disp0 by name (it
+    // never asks IsMainDisplay), so disp0 carries the panel: the unfolded inner
+    // display's geometry (kPanelWidth x kPanelHeight, SBHScreenType 0x20's exact
+    // 2007x2853@3), which is what the host's one panel shows.
     *w = 1398;
     *h = 2034;
     *ppi = 460;
@@ -3360,6 +3364,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
             if (!on) swaps_blank();
           }
         } else if (selector == 18 && scalar_out >= 1) {  // IsMainDisplay
+          // disp0 is the main pipe (WindowServer boots on it), and it carries the panel.
           oscal[0] = is_inner ? 0 : 1;
         } else if (selector == 25 && scalar_out >= 1) {  // GetPowerState
           oscal[0] = (is_inner ? g_inner_panel_on : g_panel_on)->load(std::memory_order_acquire);
@@ -3387,8 +3392,9 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           memcpy(ids, inband.data() + 0x98, sizeof ids);
           Swap swap;
           swap.id = ids[0];
-          const bool inner_active = g_has_inner_panel && g_inner_panel_on->load(std::memory_order_acquire);
-          const bool active = !g_has_inner_panel || (inner_active ? is_inner : !is_inner);
+          // The guest renders on the main pipe (disp0, which carries the panel); dispsec's
+          // vestigial cover context is never presented.
+          const bool active = !g_has_inner_panel || (!is_inner && g_panel_on->load(std::memory_order_acquire));
           if (active) {
             for (int l = 1; l <= 4 && !swap.surface; ++l) {
               if (!ids[l]) continue;
