@@ -1609,11 +1609,9 @@ void wait_failed(uint32_t id, const SwapEvent& e) {
 bool present(uint32_t swap_id, uint32_t surface_id, Swap* swap = nullptr, bool combine = false) {
   using Result = gpulink::SwapResult;
   const bool changed = surface_id != g_front.id;
-  hostlink::Picture picture{};
-  const bool valid = surface_id && (!changed || prepare_picture(swap_id, surface_id, &picture));
   const uint64_t period_ns = hostlink::g_refresh_hz > 0 ? 1000000000ull / hostlink::g_refresh_hz : 0;
   Result result = Result::Separate;
-  if (swap && valid && combine && swap->waits.size() == 1 && swap->signals.size() == 1) {
+  if (swap && combine && swap->waits.size() == 1 && swap->signals.size() == 1) {
     const auto& w = swap->waits.front();
     const auto& s = swap->signals.front();
     result = gpu::swap_surface(surface_id, swap->queued_ns, period_ns, w.name, w.value, kSwapWaitMs, s.name, s.value);
@@ -1631,6 +1629,20 @@ bool present(uint32_t swap_id, uint32_t surface_id, Swap* swap = nullptr, bool c
     for (const SwapEvent& e : swap->waits)
       if (!gpu::event_wait(e.name, e.value, kSwapWaitMs)) wait_failed(swap_id, e);
   }
+  bool copied = result == Result::Copied || result == Result::Released;
+  bool on_host = copied || result == Result::Held;
+  if (swap && (result == Result::Separate || result == Result::WaitFailed))
+    on_host = gpu::present_surface(surface_id, &copied, swap->queued_ns, period_ns);
+  if (on_host) {
+    // The GPU's host presents the IOSurface directly, multi-plane panel formats included
+    // (RGB10A8_2P_XR10 on iPhone19,4); ikernel never reads the surface's CPU pages here.
+    g_front_on_host.store(true);
+    return copied;
+  }
+  // The panel link's picture is the surface's CPU pages, so the layout must hold a plain
+  // scanout of; a multi-plane panel surface is the host's alone to present.
+  hostlink::Picture picture{};
+  const bool valid = surface_id && (!changed || prepare_picture(swap_id, surface_id, &picture));
   if (!valid) return false;
   if (changed) {
     uint32_t old;
@@ -1643,15 +1655,11 @@ bool present(uint32_t swap_id, uint32_t surface_id, Swap* swap = nullptr, bool c
     if (old) iosurface::unhold(old);
   }
   hostlink::set_scanout(front_lock, front_unlock);
-  bool copied = result == Result::Copied || result == Result::Released;
-  bool on_host = copied || result == Result::Held;
-  if (swap && (result == Result::Separate || result == Result::WaitFailed))
-    on_host = gpu::present_surface(surface_id, &copied, swap->queued_ns, period_ns);
   // A picture the panel link carries (one the CPU made: the host holds no texture of it) is
   // shown only where the host's display lets go of the GPU picture it showed before.
   if (!swap && g_front_on_host.load()) gpu::present_surface(0);
-  g_front_on_host.store(on_host);
-  if (!on_host) hostlink::changed();
+  g_front_on_host.store(false);
+  hostlink::changed();
   return copied;
 }
 
