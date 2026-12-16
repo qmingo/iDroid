@@ -16,6 +16,10 @@ void init_input();
 extern uint32_t g_panel_width;
 extern uint32_t g_panel_height;
 extern uint32_t g_panel_ppi;
+// The second built-in panel (an iPhone Duo's inner one, the device tree's dispsec), where the
+// registry has a framebuffer for it: --panel2 WxH, or the identity's panel2 (0: its own).
+extern uint32_t g_panel2_width;
+extern uint32_t g_panel2_height;
 extern int g_touch_rotate;  // degrees (0, 90, 180, 270) applied to touch-as-trackpad deltas
 // --glass-lead US: how long before a frame is on the glass the display's frame info says it was
 // shown, in microseconds, in place of the lead the screen's compositor is measured to take
@@ -29,6 +33,13 @@ extern bool g_adaptive_phase;
 // DeviceSupportsDynamicIsland is IODeviceTree:/product's island-notch-location being nonzero),
 // so SpringBoard shows its own island in place of the notch.
 extern bool g_dynamic_island;
+
+// The display the panel link shows, of an iPhone Duo's two (a phone's one is always shown):
+// whether a picture for `display` is one it shows, moving to it where it is to be (a swap's),
+// and `display` switched on or off (a framebuffer client's). Each says the panel's power to
+// the link as it chooses.
+bool shows(int display);
+void display_power(int display, bool on);
 
 // Answers an IOKit MIG request (ids 2800..2899) sent to the main port or to an IOKit
 // object. Returns false if the routine is not one handled here.

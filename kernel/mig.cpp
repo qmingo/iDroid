@@ -394,7 +394,8 @@ uint32_t host_info(int32_t flavor, int32_t* out, uint32_t cap) {
   switch (flavor) {
     case 1: {  // HOST_BASIC_INFO
       int32_t v[12] = {ncpu(), ncpu(), static_cast<int32_t>(memsize() > 0x80000000ull ? 0x80000000u : memsize()),
-                       0x0100000C, 2, 0, ncpu(), ncpu(), ncpu(), ncpu(), 0, 0};
+                       0x0100000C, static_cast<int32_t>(identity::get().cpu_subtype), 0, ncpu(), ncpu(), ncpu(),
+                       ncpu(), 0, 0};
       uint64_t mm = memsize();
       memcpy(&v[10], &mm, 8);
       uint32_t n = cap < 12 ? cap : 12;
@@ -418,7 +419,7 @@ uint32_t host_info(int32_t flavor, int32_t* out, uint32_t cap) {
     }
     case 12: {  // HOST_PREFERRED_USER_ARCH
       out[0] = 0x0100000C;
-      out[1] = 2;
+      out[1] = static_cast<int32_t>(identity::get().cpu_subtype);
       return 2;
     }
     default: {
@@ -740,7 +741,7 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       if (flavor == 1) {  // PROCESSOR_BASIC_INFO
         words.clear();
         for (int i = 0; i < count; ++i)
-          words.insert(words.end(), {0x0100000c, 2, 1, uint32_t(i), uint32_t(i == 0)});
+          words.insert(words.end(), {0x0100000c, identity::get().cpu_subtype, 1, uint32_t(i), uint32_t(i == 0)});
       } else {  // PROCESSOR_CPU_LOAD_INFO
         words.assign(count * 4, 0);
         processor_load(words.data(), count);

@@ -234,7 +234,16 @@ void gamepad_motor(unsigned, uint32_t) {}
 void player_light(unsigned, uint32_t, uint32_t) {}
 void start() {}
 void set_input_sink(InputSink sink) { deliver_input = sink; }
-void power(bool) {}
+// The panel's power last told to the link, and a step run as a choice of it is told (once).
+static std::atomic<int> g_power_told{-1};
+static void (*g_power_hook)() = nullptr;
+void power(bool on) {
+  if (void (*hook)() = g_power_hook) {
+    g_power_hook = nullptr;
+    hook();
+  }
+  g_power_told.store(on);
+}
 void brightness(uint32_t) {}
 void color_matrix(const float[9]) {}
 void sensor_interval(Sensor, uint32_t) {}
@@ -1983,6 +1992,62 @@ int main() {
     }
     int status = 0;
     expect("island product", child > 0 && waitpid(child, &status, 0) == child && status == 0, 1);
+  }
+  // A second panel (an iPhone Duo's): /product keeps the tree's shape, --dynamic-island or not.
+  {
+    fflush(stdout);
+    pid_t child = fork();
+    if (child == 0) {
+      iokit::g_dynamic_island = true;
+      iokit::g_panel2_width = 2007;
+      iokit::g_panel2_height = 2853;
+      std::string match;
+      putCStr(match, "<dict><key>IONameMatch</key><string>product</string></dict>");
+      const uint64_t node = ask_port(2873, mig::Kobj::kIoMain, 0, match);
+      expect("find product", node != ~0ull, 1);
+      std::string reply, ask_key;
+      putCStr(ask_key, "artwork-device-subtype");
+      put32(ask_key, 16);
+      expect("two-panel subtype", ask(2812, static_cast<uint32_t>(node), ask_key, &reply), 0);
+      expect("two-panel subtype kept", reply.size() >= 8 && u32At(reply, 0) == 4 &&
+                 reply.substr(4, 4) == std::string("\xe4\x09\0\0", 4), 1);
+      fflush(stdout);
+      _exit(failures ? 1 : 0);
+    }
+    int status = 0;
+    expect("two-panel product", child > 0 && waitpid(child, &status, 0) == child && status == 0, 1);
+  }
+  // A fold: the outer panel goes off as the inner one's first picture comes. The link moves to
+  // the inner one, and its power is the last told: never the outer one's off told after it.
+  {
+    fflush(stdout);
+    pid_t child = fork();
+    if (child == 0) {
+      iokit::g_panel2_width = 2007;
+      iokit::g_panel2_height = 2853;
+      iokit::display_power(1, false);
+      iokit::display_power(1, true);  // on, and nothing drawn on it yet
+      static std::atomic<bool> moved{false}, done{false};
+      static std::thread incoming;
+      // While the outer panel's off is told, the inner panel's first picture: it waits for that
+      // choice to be told, or is told first and must not be undone.
+      hostlink::g_power_hook = [] {
+        incoming = std::thread([] {
+          moved.store(iokit::shows(1));
+          done.store(true);
+        });
+        for (int i = 0; i < 100 && !done.load(); ++i) usleep(1000);
+      };
+      iokit::display_power(0, false);
+      incoming.join();
+      expect("fold: the inner panel shown", moved.load(), 1);
+      expect("fold: its power told last", hostlink::g_power_told.load(), 1);
+      fflush(stdout);
+      _exit(failures ? 1 : 0);
+    }
+    int status = 0;
+    expect("fold power", child > 0 && waitpid(child, &status, 0) == child && status == 0, 1);
+    iokit::init_panel_power();  // the displays are shared with the child: as they were, both on
   }
 
   // Run before the parent's first IOKit call so these threads race on load().

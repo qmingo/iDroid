@@ -33,6 +33,7 @@ public final class MainActivity extends Activity {
     private MicLink mic;
     private final BluetoothPower bluetooth = new BluetoothPower(this);
     private MotionLink motionLink;
+    private DuoHinge duoHinge;  // an iPhone Duo's: the foldable's own hinge
     private AudioLink sound;
     private CameraLink camera;
     private HapticLink haptics;         // iOS's haptics, for this device's motor
@@ -399,10 +400,8 @@ public final class MainActivity extends Activity {
         else if (Build.VERSION.SDK_INT >= 33) takeBack();
         if (!watch) Installer.recover(this);
         if (savedInstanceState == null) Installer.handle(this, getIntent());  // IPA files (InstallActivity)
-        if (device == Device.PHONE) {
-            quickActions = new GuestQuickActions(this, panel);
-            bootHelp = new BootHelp(this);
-        }
+        if (device.iphone()) quickActions = new GuestQuickActions(this, panel);
+        if (device == Device.PHONE) bootHelp = new BootHelp(this);
         if (savedInstanceState == null) handleQuickActions(getIntent());
         else pendingQuickActions = savedInstanceState.getBoolean("pending_quick_actions", false);
         UpdateCheck.onLaunch(this);  // a newer release on GitHub: offered in a dialog
@@ -691,7 +690,7 @@ public final class MainActivity extends Activity {
      * reveal Android's bar instead (three-button navigation, or gestures on some devices).
      */
     private boolean keepsNavigationBar() {
-        return Build.VERSION.SDK_INT >= 30 && Device.current(this) == Device.PHONE
+        return Build.VERSION.SDK_INT >= 30 && Device.current(this).iphone()
                 && getSharedPreferences("panel", MODE_PRIVATE).getBoolean(NAV_BAR, false);
     }
 
@@ -801,7 +800,7 @@ public final class MainActivity extends Activity {
     }
 
     private boolean wantsPip() {
-        return Device.current(this) == Device.PHONE && getSharedPreferences("panel", MODE_PRIVATE).getBoolean(PIP, false);
+        return Device.current(this).iphone() && getSharedPreferences("panel", MODE_PRIVATE).getBoolean(PIP, false);
     }
 
     // Use the displayed panel, excluding any letterboxing. The guest keeps its boot geometry.
@@ -911,12 +910,31 @@ public final class MainActivity extends Activity {
         }
     }
 
+    /**
+     * An iPhone Duo shows the panel its hinge says (DuoDisplay): the foldable's hinge angle
+     * (DuoHinge), kept on the side of the screen in use, or without the sensor the screen in use
+     * alone, flat for the unfolded screen and shut for the folded one. iOS moves to the inner
+     * panel or the outer one by itself as the phone opens or closes.
+     */
+    private void followDuoFold() {
+        if (link == null || Device.current(this) != Device.DUO) return;
+        tellDuoHinge();
+        link.retellQuarterTurns();
+    }
+
+    private void tellDuoHinge() {
+        if (link == null) return;
+        boolean inner = DuoDisplay.wantsInner(this);
+        link.hinge(duoHinge != null ? duoHinge.told(inner) : inner ? 180f : 0f, inner);
+    }
+
     @Override
     public void onConfigurationChanged(Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
         if (link != null) link.refreshDisplayRotation();
         if (motionLink != null) motionLink.refreshDisplay(this);
         syncMacDisplay();
+        followDuoFold();
         if (newConfig.densityDpi != lastDensityDpi) {
             lastDensityDpi = newConfig.densityDpi;
             if (panel != null) panel.onDensityChanged();
@@ -966,6 +984,7 @@ public final class MainActivity extends Activity {
         bluetooth.focus(hasWindowFocus() && !isInPictureInPictureMode());
         syncMacDisplay();
         syncDisplayRefreshRate();
+        followDuoFold();
         if (quickActions != null) quickActions.setActive(!isInPictureInPictureMode());
         if (mic != null) mic.focus(hasWindowFocus() && !isInPictureInPictureMode());
         if (mac && panel != null) panel.reloadMacPrefs();
@@ -1044,6 +1063,10 @@ public final class MainActivity extends Activity {
     @Override
     protected void onStart() {
         super.onStart();
+        if (Device.current(this) == Device.DUO) {
+            if (duoHinge == null) duoHinge = new DuoHinge(this, this::tellDuoHinge);
+            duoHinge.start();
+        }
         if (displayManager != null) {
             if (Build.VERSION.SDK_INT >= 36) registerDisplayListenerApi36();
             else displayManager.registerDisplayListener(displayListener, volumeHandler);
@@ -1369,6 +1392,7 @@ public final class MainActivity extends Activity {
         if (Build.VERSION.SDK_INT >= 29) unregisterThermalListener();
         lastDisplayRotationState = -1;
         if (orientationLock != null) orientationLock.stop();
+        if (duoHinge != null) duoHinge.stop();
         if (camera != null) camera.pause();
         if (haptics != null) { haptics.close(); haptics = null; }
         volumeHandler.removeCallbacks(volumePoll);

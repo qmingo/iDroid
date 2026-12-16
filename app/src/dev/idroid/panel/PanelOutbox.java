@@ -7,7 +7,7 @@ import java.nio.ByteBuffer;
 /** PanelLink holds its lock through selection and removal of a batch. */
 final class PanelOutbox {
     private static final int SENSOR = 0x4E534449;  // 'IDSN'
-    static final int ORIENTATION = 5, AMBIENT_LIGHT = 6;
+    static final int ORIENTATION = 5, AMBIENT_LIGHT = 6, HINGE = 7;  // HINGE: an iPhone Duo's
 
     enum Text {
         NONE, CHORD, KEY;
@@ -30,7 +30,7 @@ final class PanelOutbox {
 
     void reading(long nanos, int id, float x, float y, float z) {
         // On-change sensors may never repeat a sample dropped during a motion burst.
-        boolean onChange = id == ORIENTATION || id == AMBIENT_LIGHT;
+        boolean onChange = id == ORIENTATION || id == AMBIENT_LIGHT || id == HINGE;
         if (!onChange && full()) return;
         (onChange ? input.sample(nanos, SENSOR) : sensor(nanos, SENSOR))
                 .putInt(id).putFloat(x).putFloat(y).putFloat(z);

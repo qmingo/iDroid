@@ -12,4 +12,8 @@
     <string name="phone_quality_no_clock">상태 표시줄에 시계 없음</string>
     <string name="phone_pixel_perfect">픽셀 퍼펙트 디스플레이</string>
     <string name="phone_pixel_perfect_detail">화면에 맞으면 iPhone 화면을 1:1 배율로 가운데에 두고 검은 여백을 채웁니다. 창이 작으면 화면에 맞게 축소합니다.</string>
+    <string name="duo_panel">패널</string>
+    <string name="duo_panel_auto">화면에 맞춤 · 접으면 바깥쪽, 펼치면 안쪽 패널</string>
+    <string name="duo_panel_outer">바깥쪽 패널</string>
+    <string name="duo_panel_inner">안쪽 패널</string>
 </resources>

@@ -21,4 +21,8 @@
     <string name="settings_dynamic_island_activities">With Live Activities</string>
     <string name="settings_dynamic_island_always">Always</string>
     <string name="settings_dynamic_island_detail">iOS shows its own Dynamic Island where the iPhone 14 has its notch, sized to the interface. With Live Activities, the island appears only while one runs; Always also shows its pill when idle, as on an iPhone. Applies at the next iPhone boot.</string>
+    <string name="duo_panel">Panel</string>
+    <string name="duo_panel_auto">Follow the screen · the outer panel folded, the inner one unfolded</string>
+    <string name="duo_panel_outer">Outer panel</string>
+    <string name="duo_panel_inner">Inner panel</string>
 </resources>
