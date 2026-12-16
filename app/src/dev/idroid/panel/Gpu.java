@@ -58,6 +58,7 @@ final class Gpu {
     /** Beside the root: the driver the last host that took a device had ("system", "turnip", "panvk"). */
     static final String DRIVER = "gpu-driver";
 
+    enum Driver {
         SYSTEM("system", "the device's driver"),
         TURNIP("turnip", "Turnip"),
         PANVK("panvk", "PanVK");
