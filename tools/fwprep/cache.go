@@ -1404,6 +1404,9 @@ func refreshCachePatches(root string) error {
 	}
 	if strings.HasSuffix(mainCacheFile(dir), "_x1") {
 		version = duoCachePatchVersion // an iPhone Duo's (arm64e_x1)
+		if err := clearDuoLaunchServicesCaches(root); err != nil {
+			return err
+		}
 	}
 	stamp := filepath.Join(root, "System/Library/Caches/idroid/cache-patches.version")
 	if b, err := os.ReadFile(stamp); err == nil && string(b) == version {
@@ -1416,6 +1419,38 @@ func refreshCachePatches(root string) error {
 		return err
 	}
 	return writeFileAtomic(stamp, []byte(version))
+}
+
+// An older ikernel without kern.grade_cputype left LaunchServices stores that mark every
+// arm64e.x1 app CompatibilityState=2 (32-bit deprecated, SpringBoard's "update required"
+// alert). Drop the stale stores and installd's build record once, so lsd and installd
+// re-scan the apps against the working answer.
+const duoLSVersion = "1\n"
+
+func clearDuoLaunchServicesCaches(root string) error {
+	stamp := filepath.Join(root, "System/Library/Caches/idroid/ls-cache.version")
+	if b, err := os.ReadFile(stamp); err == nil && string(b) == duoLSVersion {
+		return nil
+	}
+	for _, pat := range []string{
+		filepath.Join(root, "private/var/mobile/Containers/Data/InternalDaemon/*/Library/Caches/*.csstore"),
+		filepath.Join(root, "private/var/containers/Data/System/*/Library/Caches/*.csstore"),
+		filepath.Join(root, "private/var/installd/Library/MobileInstallation/LastBuildInfo.plist"),
+	} {
+		matches, err := filepath.Glob(pat)
+		if err != nil {
+			return err
+		}
+		for _, m := range matches {
+			if err := os.Remove(m); err != nil && !os.IsNotExist(err) {
+				return err
+			}
+		}
+	}
+	if err := os.MkdirAll(filepath.Dir(stamp), 0o755); err != nil {
+		return err
+	}
+	return writeFileAtomic(stamp, []byte(duoLSVersion))
 }
 
 // The images that have PACGA (iOS 27.2.1's: 732 of them).
