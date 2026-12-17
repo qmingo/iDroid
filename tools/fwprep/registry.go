@@ -491,6 +491,11 @@ func buildRegistry(dt *dtNode, camera bool) *regNode {
 	hasDualDisplay := find(tree, "dispsec") != nil
 	touchExtra := vDict{{"DisplayIntegrated", vBool(true)}}
 	services = append(services, hidService(id, "touchscreen", "Touchscreen", 0x0D, 0x04, touchExtra))
+	// The side button needs NO displayUUID: with the second display's IOMFBUUID set here,
+	// backboardd routed the button's attention event to the cover display and delivered it
+	// nowhere ("destinations:<none>"); without it the event reaches SpringBoard on the
+	// builtin display ("destinations:<system; display: builtin; pid: 29>"), as on a phone,
+	// whose buttons service carries neither property.
 	services = append(services, hidService(id, "buttons", "Buttons", 0x0C, 0x01, nil))
 	// The motion sensors: the phone's (a watch's are not fed by anything yet).
 	if !watch {
@@ -567,16 +572,37 @@ func buildRegistry(dt *dtNode, camera bool) *regNode {
 	// name); the kernel carries the host's panel geometry on it (kernel/iokit.cpp).
 	for _, pipe := range []string{"disp0", "dispsec"} {
 		if disp := find(tree, pipe); disp != nil {
+			// IOMobileFramebuffer names each display instance after the service's "primary"
+			// property ("primary", or "primary-%d" when it is a non-zero number); without it
+			// both pipes are named "primary" and the second display context resolves to the
+			// first one, which then carries the other display's geometry.
+			props := vDict{{"IOClass", vStr("IOMobileFramebufferShim")}, {"IOProviderClass", vStr("AppleARMIODevice")},
+				{"IOUserClientClass", vStr("IOMobileFramebufferUserClient")}, {"IOMFBDisplayExternal", vBool(false)},
+				{"IOMFBNumLayers", framebufferLayers()}}
+			if pipe != "disp0" {
+				props = append(props, kv{"primary", vU32(1)})
+				// SpringBoard's display monitor fatals ("Found non-main display with nil
+				// uniqueId") when a display beside the first has no identity; IOMobileFramebuffer
+				// makes it from the service's IOMFBUUID, which the first display does not need.
+				// The first display must stay without one: giving it an IOMFBUUID as well made
+				// the window server arrange the desktop onto the second display, whose swaps
+				// the kernel blocks when unfolded, and nothing reached the panel.
+				props = append(props, kv{"IOMFBUUID", vStr("00000000-0000-0000-0000-000000000002")})
+			}
 			disp.children = append(disp.children, &regNode{name: pipe, class: "IOMobileFramebufferShim",
 				chain: append([]string{"IOMobileFramebufferShim", "IOMobileFramebuffer"}, base...), planes: 1, id: id.take(),
-				props: vDict{{"IOClass", vStr("IOMobileFramebufferShim")}, {"IOProviderClass", vStr("AppleARMIODevice")},
-					{"IOUserClientClass", vStr("IOMobileFramebufferUserClient")}, {"IOMFBDisplayExternal", vBool(false)},
-					{"IOMFBNumLayers", framebufferLayers()}}})
+				props: props})
 		}
 	}
 	// On the OLED phone the same interface is a virtual control, not a claim
 	// about the physical panel. Without it CoreBrightness ignores slider changes.
-	if node := find(tree, "backlight"); node != nil && (lcd(dt) || strings.HasPrefix(cstr(m), "iPhone")) {
+	// The driver reports the panel's calibration, which the tree has to carry
+	// (calibrated): a driver with all-zero parameters makes CoreBrightness's
+	// second-display brightness module crash backboardd, and a tree without the
+	// calibration (the Duo's, whose brightness runs on DCP through its
+	// core-brightness nodes) has no such driver on the real device either.
+	if node := find(tree, "backlight"); node != nil &&
+		(lcd(dt) || (strings.HasPrefix(cstr(m), "iPhone") && calibrated(node))) {
 		node.children = append(node.children, backlightService(node, id))
 	}
 	// The platform expert is named after the board and carries the device tree root's model
@@ -628,6 +654,15 @@ func lcd(dt *dtNode) bool {
 		}
 	}
 	return false
+}
+
+// calibrated says the tree's backlight node carries the panel's nits calibration
+// (LmaxProduct, 16.16 fixed-point), which the synthesized driver puts in its
+// IODisplayParameters. An OLED tree has it without the current table an LCD has.
+func calibrated(node *regNode) bool {
+	v, _ := node.props.get("LmaxProduct")
+	d, ok := v.(vData)
+	return ok && len(d) == 4 && binary.LittleEndian.Uint32(d) != 0
 }
 
 // The backlight's driver, which an LCD has (AppleARMBacklight), the child of the tree's
@@ -842,7 +877,7 @@ func makeRegistry(devicetree, out string, camera bool) error {
 const registryVersion = "8\n"
 
 // And of the foldable iPhone's tree (iPhone19,4), bumped independently of the standard iPhone.
-const duoRegistryVersion = "duo-4\n"
+const duoRegistryVersion = "duo-9\n"
 
 // The same for what buildRegistry makes of a watch's tree alone, so that a change there makes
 // the watches' registries again and leaves the phones' (which keep no tree to make one from
