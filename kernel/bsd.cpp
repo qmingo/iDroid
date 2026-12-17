@@ -2527,6 +2527,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       // here in any case - an object number is a file that already exists - so it is dropped
       // and the truncation is the descriptor's own, once the descriptor is known to be right.
       const int destructive = lflags & (O_TRUNC | O_APPEND);
+      char opened_host[path::kMax] = "";
       auto try_open = [&](const char* guest, int* err_out, bool* stale_out) -> int {
         *stale_out = false;
         char host[path::kMax];
@@ -2567,6 +2568,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
           *stale_out = true;
           return -1;
         }
+        snprintf(opened_host, sizeof opened_host, "%s", host);
         return fd;
       };
       char guest[path::kMax], local[path::kMax];
@@ -2589,7 +2591,12 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         }
       }
       if (fd < 0) return Sys::fail(err);
-      if ((destructive & O_TRUNC) && ftruncate(fd, 0) != 0) {
+      // Same guard the open path has: a guest that reopens the kernel log by its number
+      // (its own stderr rides on that file) must not empty it.
+      if ((destructive & O_TRUNC) && is_log_file(-1, opened_host)) {
+        logf("ikernel: pid %d (%s) opens the kernel log by id with O_TRUNC (%s): not truncated",
+             proc::self_pid(), g_exe_path, opened_host);
+      } else if ((destructive & O_TRUNC) && ftruncate(fd, 0) != 0) {
         const int e2 = errno;
         close(fd);
         return Sys::fail(d::err(e2));
