@@ -604,7 +604,8 @@ func buildRegistry(dt *dtNode, camera bool) *regNode {
 	}
 	// On the OLED phone the same interface is a virtual control, not a claim
 	// about the physical panel. Without it CoreBrightness ignores slider changes.
-	if node := find(tree, "backlight"); node != nil && (lcd(dt) || strings.HasPrefix(cstr(m), "iPhone")) {
+	// Only where the tree's backlight node has its marketing table (backlightTable).
+	if node := find(tree, "backlight"); node != nil && (lcd(dt) || strings.HasPrefix(cstr(m), "iPhone") && backlightTable(dt)) {
 		node.children = append(node.children, backlightService(node, id))
 	}
 	// The platform expert is named after the board and carries the device tree root's model
@@ -648,6 +649,25 @@ func lcd(dt *dtNode) bool {
 	for _, c := range dt.children {
 		if n, _ := c.prop("name"); cstr(n) == "backlight" {
 			_, ok := c.prop("milliAmps2DACTablePart1")
+			return ok
+		}
+	}
+	return false
+}
+
+// backlightTable says whether the tree's backlight node has backlight-marketing-table, the
+// nits of each slider step, which CoreBrightness reads for a display with a backlight driver
+// (-[CBBacklightNode copyMarketingTable]) unless BrightnessControl's capabilities have one.
+// An iPhone Duo's node has none: its panels' brightness is under core-brightness, each with
+// a slider-mapping, and BrightnessControl gives a backlight driver capabilities whose
+// NitsToUserBrightnessTable is a list of curves, not of nits. CoreBrightness takes each
+// item for a number (DisplayCreateWithCapabilitiesAndID), and backboardd ends at its start
+// on "-[__NSFrozenArrayM floatValue]: unrecognized selector", again at each relaunch, until
+// launchd restarts the system.
+func backlightTable(dt *dtNode) bool {
+	for _, c := range dt.children {
+		if n, _ := c.prop("name"); cstr(n) == "backlight" {
+			_, ok := c.prop("backlight-marketing-table")
 			return ok
 		}
 	}
@@ -877,7 +897,7 @@ const macRegistryVersion = "mac-5\n"
 const padRegistryVersion = "2\n"
 
 // And of an iPhone Duo's.
-const duoRegistryVersion = "duo-1\n"
+const duoRegistryVersion = "duo-2\n"
 
 // stampFor is the version a registry made from this tree is stamped with.
 func stampFor(dt *dtNode) string {

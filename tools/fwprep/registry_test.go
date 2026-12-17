@@ -302,7 +302,8 @@ func TestMotionServicesAreThePhonesAlone(t *testing.T) {
 	}
 }
 
-// Both the LCD driver and the phone's virtual slider use the product's range.
+// Both the LCD driver and the phone's virtual slider use the product's range. A phone whose
+// backlight node has no marketing table (an iPhone Duo's) gets no driver.
 func TestBacklightControl(t *testing.T) {
 	tree := func(model string, lit bool) *dtNode {
 		light := &dtNode{props: []dtProp{{name: "name", value: []byte("backlight\x00")},
@@ -310,6 +311,9 @@ func TestBacklightControl(t *testing.T) {
 			{name: "LminProduct", value: u32(2 << 16)}}}
 		if lit {
 			light.props = append(light.props, dtProp{name: "milliAmps2DACTablePart1", value: make([]byte, 512)})
+		}
+		if model == "iPhone14,7" {
+			light.props = append(light.props, dtProp{name: "backlight-marketing-table", value: make([]byte, 404)})
 		}
 		return &dtNode{props: []dtProp{{name: "model", value: []byte(model + "\x00")}}, children: []*dtNode{light}}
 	}
@@ -333,6 +337,9 @@ func TestBacklightControl(t *testing.T) {
 	}
 	if d := find(buildRegistry(tree("Watch6,1", false), false)); d != nil {
 		t.Error("watch: unexpected brightness control")
+	}
+	if d := find(buildRegistry(tree(duoDevice, false), false)); d != nil {
+		t.Error("iPhone Duo: a brightness control without the tree's marketing table")
 	}
 	d := find(buildRegistry(tree("iPad14,1", true), false))
 	if d == nil {
