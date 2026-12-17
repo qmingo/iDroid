@@ -50,13 +50,49 @@ final class DuoDisplay {
     }
 
     /**
-     * The device's quarter turns (as MotionSensors takes them) for the Android screen's, with
-     * the inner panel shown. The Duo's inner panel is mounted a quarter turn from the device (the
-     * device tree's display1 has display-rotation 270): held upright and open like a book, the
-     * device is upright and the panel lies on its side, wide. An unfolded Android screen held
-     * the same way is a quarter turn from its own natural (portrait) way up.
+     * The quarter turns the picture is shown at for the Android screen's own (DuoTurns), as
+     * PanelView takes them. Notes the size of the screen in use, its own way up, as it goes: the
+     * unfolded one's turns held like a book are found from both (the folded one's not seen yet,
+     * from the unfolded one's shape).
      */
-    static int deviceTurns(Context c, int screenTurns) {
-        return wantsInner(c) ? (screenTurns + 1) & 3 : screenTurns;
+    static int pictureTurns(Context c, int screenTurns) {
+        boolean unfolded = onUnfoldedScreen(c);
+        float[] in = naturalInches(c);
+        android.content.SharedPreferences prefs = c.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        if (in != null) {  // written where it changed only: this runs at every layout
+            if (unfolded && (prefs.getFloat(UNFOLDED_WIDTH, 0f) != in[0]
+                    || prefs.getFloat(UNFOLDED_HEIGHT, 0f) != in[1]))
+                prefs.edit().putFloat(UNFOLDED_WIDTH, in[0]).putFloat(UNFOLDED_HEIGHT, in[1]).apply();
+            else if (!unfolded && prefs.getFloat(FOLDED_LONG, 0f) != Math.max(in[0], in[1]))
+                prefs.edit().putFloat(FOLDED_LONG, Math.max(in[0], in[1])).apply();
+        }
+        int book = DuoTurns.bookTurns(prefs.getFloat(UNFOLDED_WIDTH, 0f), prefs.getFloat(UNFOLDED_HEIGHT, 0f),
+                prefs.getFloat(FOLDED_LONG, 0f));
+        return DuoTurns.pictureTurns(screenTurns, wantsInner(c), unfolded, book);
+    }
+
+    private static final String UNFOLDED_WIDTH = "unfolded-width", UNFOLDED_HEIGHT = "unfolded-height",
+            FOLDED_LONG = "folded-long";
+
+    /** The screen in use's sides its own way up, in inches; null where not known. */
+    private static float[] naturalInches(Context c) {
+        DisplayManager dm = c.getSystemService(DisplayManager.class);
+        Display d = dm != null ? dm.getDisplay(Display.DEFAULT_DISPLAY) : null;
+        Display.Mode mode = d != null ? d.getMode() : null;
+        if (mode == null || mode.getPhysicalWidth() <= 0 || mode.getPhysicalHeight() <= 0) return null;
+        DisplayMetrics m = new DisplayMetrics();
+        d.getRealMetrics(m);
+        float dpi = (m.xdpi + m.ydpi) / 2f;
+        if (!(dpi > 0f)) dpi = m.densityDpi;
+        if (!(dpi > 0f)) return null;
+        return new float[] {mode.getPhysicalWidth() / dpi, mode.getPhysicalHeight() / dpi};
+    }
+
+    /**
+     * The device's quarter turns (as MotionSensors takes them) for the picture's (pictureTurns):
+     * a quarter turn more with the inner panel shown, which is mounted so from the device.
+     */
+    static int deviceTurns(Context c, int pictureTurns) {
+        return wantsInner(c) ? (pictureTurns + 1) & 3 : pictureTurns;
     }
 }

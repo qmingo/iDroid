@@ -422,7 +422,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
      * appears (orientationResync), which a lock must not come before. Any thread.
      */
     boolean orientationSettled() {
-        synchronized (lock) { return quarterTurns == 0 || (orientationSynced && !orientationResyncPosted); }
+        synchronized (lock) { return toldTurns == 0 || (orientationSynced && !orientationResyncPosted); }
     }
 
     /** Told (on the main thread) each time the panel has re-sent its orientation to SpringBoard. */
@@ -463,6 +463,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         portraitLocked = locked;
         syncRotation();
     }
+
+    private int toldTurns;    // guarded by lock: the device's, which iOS is told (PanelLink)
 
     private int displayQuarterTurns(int width, int height) {
         int q = 0;
@@ -684,7 +686,11 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     /** The panel's rectangle, centered in the view. */
     private void layoutScreen(int width, int height) {
-        int q = displayQuarterTurns(width, height);
+        int screenTurns = displayQuarterTurns(width, height);
+        // An iPhone Duo's inner panel on an unfolded screen held its own way up like a book (a MIX
+        // Fold 4's) is shown a quarter turn from the screen's (DuoTurns).
+        int q = duo ? DuoDisplay.pictureTurns(getContext(), screenTurns) : screenTurns;
+        int deviceTurns = duo ? DuoDisplay.deviceTurns(getContext(), q) : q;
         float aspect = defaultAspect;
         int panelWidth = 0, panelHeight = 0;
         long hostSize = 0;  // the host's, where the layout is made for it
@@ -768,6 +774,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             if (panel != duoPanel) otherPanelSince = 0;
             duoPanel = panel;
             quarterTurns = q;
+            toldTurns = deviceTurns;
             target = link;
             screen.set(l, t, r, b);
             nativeSizeLayout = nativeSize;
