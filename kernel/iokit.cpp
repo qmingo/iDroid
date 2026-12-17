@@ -56,6 +56,32 @@ uint32_t g_panel_height = 0;
 uint32_t g_panel_ppi = 0;
 int g_touch_rotate = 0;
 
+// The hinge's angle in degrees, 0 closed through 180 open flat (--hinge-angle; the built-in
+// answer of the hinge sensor). The cover display fronts below the halfway point: its swaps
+// are the ones the framebuffer shows then, and the fold state rides in the DeviceState report.
+double g_hinge_degrees = 180.0;
+
+namespace {
+void update_front_panel_power();
+void device_state_push();
+}
+
+void set_hinge_angle(double deg) {
+  if (deg < 0 || deg > 180) return;
+  const bool was = g_hinge_degrees <= 45.0;
+  g_hinge_degrees = deg;
+  if ((g_hinge_degrees <= 45.0) != was) {
+    update_front_panel_power();
+    // The fold state changed: CMDeviceStateManager (SpringBoard) holds the live state from
+    // these events, and its readers pick the wake display with it.
+    device_state_push();
+  }
+}
+
+bool folded() {
+  return g_hinge_degrees <= 45.0;
+}
+
 namespace {
 std::atomic<bool>* g_panel_on;
 std::atomic<bool>* g_inner_panel_on;
@@ -862,11 +888,11 @@ bool fb_is_inner(int node) {
 
 void fb_geometry(int node, uint32_t* w, uint32_t* h, uint32_t* ppi) {
   if (g_has_inner_panel && identity::duo() && fb_is_inner(node)) {
-    // The vestigial cover context (dispsec): the cover's 466x678 pt @3x = 1398x2034
-    // (SBHScreenType 0x1f), never presented. WindowServer boots on disp0 by name (it
-    // never asks IsMainDisplay), so disp0 carries the panel: the unfolded inner
-    // display's geometry (kPanelWidth x kPanelHeight, SBHScreenType 0x20's exact
-    // 2007x2853@3), which is what the host's one panel shows.
+    // The cover context (dispsec): the cover's 466x678 pt @3x = 1398x2034 (SBHScreenType
+    // 0x1f), the display that fronts once the hinge folds. WindowServer boots on disp0 by
+    // name (it never asks IsMainDisplay), so disp0 carries the unfolded inner display's
+    // geometry (kPanelWidth x kPanelHeight, SBHScreenType 0x20's exact 2007x2853@3), which
+    // is what the host's one panel shows until then.
     *w = 1398;
     *h = 2034;
     *ppi = 460;
@@ -1907,6 +1933,18 @@ void swaps_blank() {
   g_swaps_changed.notify_one();
 }
 
+// The one panel fronts the display the hinge chooses, and that display's power state is the
+// panel's own: a display policy changes the two independently (SpringBoard's auto-lock powers
+// the cover off while the main stays on), and the panel must go dark and stop presenting with
+// the fronted one, not with "any of them on". Defined here for swaps_blank.
+void update_front_panel_power() {
+  if (!g_has_inner_panel) return;
+  const bool on = folded() ? g_inner_panel_on->load(std::memory_order_acquire)
+                           : g_panel_on->load(std::memory_order_acquire);
+  hostlink::power(on);
+  if (!on) swaps_blank();
+}
+
 // The event a port of the caller's names in a swap's state: 0 where it is none of the GPU's.
 uint64_t swap_event_name(uint32_t port) {
   uint64_t data = 0;
@@ -2592,22 +2630,28 @@ void orientation_from_host(HidService& d, uint32_t orientation, uint64_t time_ns
 }
 
 // Duo's CMMagicPoseManager / CLDeviceStateNotifier (in SpringBoard) reads device orientation
-// and hinge state from the 8-byte DeviceState vendor-defined report on usage pair (0xFF0C, 0x1D):
-//   [0] report type (2 = 8-byte DeviceState)
-//   [1..3] orientation, orientation0, orientation1 (1..6 matching UIDeviceOrientation)
-//   [4] hingeState (3 = OpenFlat)
-//   [5] tabletopPose (0 = Ambiguous)
-//   [6] stableOrientationState (1 when upright/landscape 1..4)
-//   [7] reserved
+// and hinge state from the 8-byte DeviceState vendor-defined report on usage pair (0xFF0C, 0x1D).
+// The report's kind byte (2, the only kind the notifier stores) doubles as the MagicPose event's
+// deviceOrientation, and the rest of the report feeds the event's other properties through
+// CMDeviceStateManager's feedDeviceStateEvent:propertyA0Type:...: (CoreMotion 0x1a78373e0
+// passes report[1..5] as propertyA0Type..propertyDType):
+//   [0] 2: report kind / deviceOrientation (the notifier stores kind 2 only)
+//   [1] deviceOrientation0 (1..6 matching UIDeviceOrientation)
+//   [2] deviceOrientation1
+//   [3] hingeState (1 = Closed, 3 = OpenFlat; names from CMMagicPoseManager's table
+//       0 Ambiguous, 1 Closed, 2 PartiallyOpen, 3 OpenFlat, 4 OpenAmbiguous, 5 OpenTransitioning)
+//   [4] tabletopPose (0 = Ambiguous)
+//   [5] stableOrientationState (0 = Ambiguous, 1 = stable upright/landscape)
+//   [6..7] reserved
 void fill_device_state_report(uint8_t data[8], uint32_t orientation) {
   const uint8_t orient = (orientation >= 1 && orientation <= 6) ? static_cast<uint8_t>(orientation) : 1;
   data[0] = 2;
   data[1] = orient;
   data[2] = orient;
-  data[3] = orient;
-  data[4] = 3;  // OpenFlat (180 degrees)
-  data[5] = 0;  // tabletopPose: Ambiguous
-  data[6] = (orient >= 1 && orient <= 4) ? 1 : 0;
+  data[3] = folded() ? 1 : 3;  // the hinge: 1 = Closed (folded), 3 = OpenFlat (180 degrees)
+  data[4] = 0;  // tabletopPose: Ambiguous
+  data[5] = (orient >= 1 && orient <= 4) ? 1 : 0;
+  data[6] = 0;
   data[7] = 0;
 }
 
@@ -2629,9 +2673,9 @@ void device_state_from_host(HidService& d, uint32_t orientation, uint64_t time_n
   q.e.length = 8;
   fill_device_state_report(q.e.data, orientation);
   static int ds_sent = 0;
-  if (ds_sent < 5) {
-    logf("device-state enqueue: orient=%u queue=%p port=%#x", orientation,
-         static_cast<void*>(d.queue), d.notify_port);
+  if (ds_sent < 40) {
+    logf("device-state enqueue: orient=%u hinge=%u queue=%p port=%#x", orientation,
+         folded() ? 1u : 3u, static_cast<void*>(d.queue), d.notify_port);
     ++ds_sent;
   }
   hid_enqueue(d, &q, sizeof q);
@@ -2647,6 +2691,21 @@ struct DeviceStateReports {
 };
 DeviceStateReports* g_device_state;
 pid_t g_device_state_reader;
+
+// The DeviceState report as it stands now, to whoever reads the device-state service. Lock
+// taken. The fold state is 1 (closed) below the halfway angle, 3 (open flat) above it.
+void device_state_push() {
+  std::lock_guard<std::mutex> hold(g_hid_lock);
+  HidService* d = hid_service_for(kUsagePageDeviceState, kUsageDeviceState);
+  if (!d) return;
+  uint32_t orient = 1;
+  if (g_device_state) {
+    shm::Hold shold(g_device_state->lock);
+    if (g_device_state->current_orientation >= 1 && g_device_state->current_orientation <= 6)
+      orient = g_device_state->current_orientation;
+  }
+  device_state_from_host(*d, orient, 0);
+}
 
 void submit_device_state(uint32_t orientation, uint64_t time_ns) {
   if (!g_device_state || orientation < 1 || orientation > 6) return;
@@ -2677,7 +2736,21 @@ void* deliver_device_state(void*) {
       }
     }
     if (!have) {
-      shm::wait(&g_device_state->changed, seen, -1);
+      // Real hinge sensors stream continuously, and a subscriber that joins after the last
+      // orientation change (CoreMotion in SpringBoard starts long after the panel's first
+      // reports) would never see one. Repeat the current state on a timer like hardware does.
+      if (!shm::wait(&g_device_state->changed, seen, 1500000000)) {
+        uint32_t orient;
+        {
+          shm::Hold hold(g_device_state->lock);
+          orient = g_device_state->current_orientation;
+        }
+        if (orient >= 1 && orient <= 6) {
+          std::lock_guard<std::mutex> hold(g_hid_lock);
+          if (auto* d = hid_service_for(kUsagePageDeviceState, kUsageDeviceState))
+            device_state_from_host(*d, orient, 0);
+        }
+      }
       continue;
     }
     std::lock_guard<std::mutex> hold(g_hid_lock);
@@ -2912,6 +2985,9 @@ void panel_key(uint32_t key, bool down) {
                       ? hid_service_for(kUsagePageGenericDesktop, kUsageKeyboard)
                       : nullptr;
   if (!d) d = hid_service_for(kUsagePageConsumer, kUsageConsumerControl);
+  logf("panel_key page %#x usage %#x %s service=%p queue=%p port=%#x", page, usage,
+       down ? "down" : "up", static_cast<void*>(d), d ? static_cast<void*>(d->queue) : nullptr,
+       d ? d->notify_port : 0u);
   if (d) enqueue_key(*d, page, usage, down);
 }
 
@@ -2971,6 +3047,16 @@ void input_from_host(const hostlink::Input& in) {
     return;
   }
   if (in.kind == hostlink::Input::kTouch || in.kind == hostlink::Input::kTrackpad) {
+    if (in.b == 0) {
+      static int down_logs = 0;
+      if (down_logs < 8) {
+        ++down_logs;
+        HidService* d0 = hid_service_for(kUsagePageDigitizer, kUsageTouchScreen);
+        logf("touch in: kind=%u finger=%u hid=%p queue=%p notify=%#x xy=(%.3f,%.3f)", in.kind, in.a,
+             static_cast<void*>(d0), d0 ? static_cast<void*>(d0->queue) : nullptr,
+             d0 ? d0->notify_port : 0u, in.x, in.y);
+      }
+    }
     HidService* d = in.kind == hostlink::Input::kTouch
                         ? hid_service_for(kUsagePageDigitizer, kUsageTouchScreen) : nullptr;
     if (d) {
@@ -3118,6 +3204,11 @@ void input_from_host(const hostlink::Input& in) {
         uint32_t orient = static_cast<uint32_t>(in.x);
         const bool synthetic = in.y != 0.f;
         const bool seed_only = in.z != 0.f;
+        static int orient_logs = 0;
+        if (orient_logs < 40) {
+          ++orient_logs;
+          logf("orientation in: orient=%u seed=%d synthetic=%d", orient, seed_only ? 1 : 0, synthetic ? 1 : 0);
+        }
         if (!synthetic && orient >= 1 && orient <= 6 && g_buttons)
           g_buttons->orientation.store(orient, std::memory_order_release);
         if (!seed_only) {
@@ -3703,7 +3794,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
     case 2862: {  // io_service_open_extended(owningTask, connect_type, ndr, properties)
       if (!need_node()) return true;
       uint32_t type = rd.u32();
-      ILOG(kMissing, "IOServiceOpen %s type %u", g_nodes[node].cls.c_str(), type);
+      ILOG(kMissing, "IOServiceOpen %s(%s) type %u", g_nodes[node].cls.c_str(), g_nodes[node].name.c_str(), type);
       if (conforms(g_nodes[node], gpu::kServiceClass) && type == gpu::kEventClient) {
         // A shared event's port: no connection of this process's, an object every process
         // that is handed it reads the same.
@@ -3973,13 +4064,10 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           const bool on = scalars[0] != 0;
           if (g_has_inner_panel) {
             (is_inner ? g_inner_panel_on : g_panel_on)->store(on, std::memory_order_release);
-            const bool any_on = g_panel_on->load(std::memory_order_acquire) ||
-                                g_inner_panel_on->load(std::memory_order_acquire);
             logf("iomfb %s: power -> %d (cover=%d inner=%d)", g_nodes[cn.node].name.c_str(),
                  on ? 1 : 0, g_panel_on->load(std::memory_order_relaxed) ? 1 : 0,
                  g_inner_panel_on->load(std::memory_order_relaxed) ? 1 : 0);
-            hostlink::power(any_on);
-            if (!any_on) swaps_blank();
+            update_front_panel_power();
           } else {
             g_panel_on->store(on, std::memory_order_release);
             hostlink::power(on);
@@ -3993,6 +4081,19 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           oscal[0] = is_inner ? 0 : 1;
         } else if (selector == 25 && scalar_out >= 1) {  // GetPowerState
           oscal[0] = (is_inner ? g_inner_panel_on : g_panel_on)->load(std::memory_order_acquire);
+          logf("iomfb %s: GetPowerState -> %d", g_nodes[cn.node].name.c_str(), oscal[0] ? 1 : 0);
+        } else if (selector == 6 && scalars.size() >= 3) {
+          // Per-swap plumbing: (token of the previous SwapBegin, 0, flags). Logging only;
+          // the success-with-zeros reply below is what it gets either way.
+          static std::chrono::steady_clock::time_point last[2];
+          auto& since = last[is_inner ? 1 : 0];
+          const auto now = std::chrono::steady_clock::now();
+          if (now - since > std::chrono::seconds(1)) {
+            since = now;
+            logf("iomfb %s: selector 6 (%#llx, %#llx, %#llx)", g_nodes[cn.node].name.c_str(),
+                 (unsigned long long)scalars[0], (unsigned long long)scalars[1],
+                 (unsigned long long)scalars[2]);
+          }
         } else if (selector == 4 && scalar_out >= 1) {  // SwapBegin -> swap id
           static uint32_t swap_id = 0;
           oscal[0] = ++swap_id;
@@ -4030,9 +4131,36 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           const bool cursor_only = active_mask == kCursorLayer;
           Swap swap;
           swap.id = ids[0];
-          // The guest renders on the main pipe (disp0, which carries the panel); dispsec's
-          // vestigial cover context is never presented: its swaps carry no surface.
-          const bool active = !g_has_inner_panel || (!is_inner && g_panel_on->load(std::memory_order_acquire));
+          // The host's one panel shows the display the hinge fronts: disp0's swaps unfolded
+          // (the pipe that carries the panel), the cover context's (dispsec, whose power flag
+          // is the one named inner here) once folded; its swaps only ever carry a surface then.
+          const bool front_cover = folded();
+          const bool want = front_cover ? is_inner : !is_inner;
+          const bool active = !g_has_inner_panel ||
+                              (want && (is_inner ? g_inner_panel_on : g_panel_on)->load(std::memory_order_acquire));
+          if (!active && log_on(Log::kMissing)) {
+            // The swap completes without presenting; note which pipe and what it carried.
+            static std::chrono::steady_clock::time_point last[2];
+            auto& since = last[is_inner ? 1 : 0];
+            const auto now = std::chrono::steady_clock::now();
+            if (now - since > std::chrono::seconds(1)) {
+              since = now;
+              uint32_t w = 0, h = 0;
+              if (ids[1]) {
+                iosurface::Props lay;
+                void* base = nullptr;
+                if (iosurface::hold(ids[1], &lay, &base)) {
+                  w = lay.width;
+                  h = lay.height;
+                  iosurface::unhold(ids[1]);
+                }
+              }
+              logf("iomfb %s: swap %u blocked (surf %u %ux%u, cover=%d inner=%d, folded=%d)",
+                   g_nodes[cn.node].name.c_str(), ids[0], ids[1], w, h,
+                   g_panel_on->load(std::memory_order_relaxed) ? 1 : 0,
+                   g_inner_panel_on->load(std::memory_order_relaxed) ? 1 : 0, folded() ? 1 : 0);
+            }
+          }
           for (int l = 1; active && !cursor_only && l <= 4 && !swap.surface; ++l) {
             if (!ids[l]) continue;
             if (mac && l == 2) continue;
@@ -4085,6 +4213,20 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           if (active_mask & kCursorLayer) update_cursor_layer(inband, ids[2]);
           if (!mac || swap.surface || Composer::composes(swap) || !swap.waits.empty() || !swap.signals.empty()) {
             swap_end(std::move(swap));
+          }
+        } else {
+          // Unhandled selectors answer success with zeros; capability probes hide among
+          // them (rotation support is one the display manager may ask). Log what each
+          // selector asked and the zeros it got, twice each, to see what to answer.
+          static int seen[128] = {};
+          if (selector < 128 && seen[selector]++ < 2) {
+            char line[160] = "";
+            int n = 0;
+            for (uint32_t k = 0; k < scalar_out && k < 8; ++k)
+              n += snprintf(line + n, sizeof line - n, " %#llx", (unsigned long long)oscal[k]);
+            logf("iomfb %s: selector %u unanswered (in %zu/%u, out %u scalars):%s",
+                 g_nodes[cn.node].name.c_str(), selector, inband.size(),
+                 (unsigned)scalars.size(), scalar_out, line);
           }
         }
       } else if (conforms(g_nodes[cn.node], "AppleSMC")) {
@@ -4179,9 +4321,10 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
             // event ref", and SpringBoard holds its cover presentation, which takes every
             // touch. Of the three doubles it reads, the second one is the angle it reports
             // (its onIoHidEvent takes the sample from there); the panel is an inner display
-            // used open, so the hinge is always at 180 degrees. The profile byte rides with
-            // the angle only as a label: the doubles it gets are real, so the per-profile
-            // fallback angle never applies.
+            // used open, so the hinge answers at 180 degrees (--hinge-angle sets it: below 45
+            // the cover display fronts and SpringBoard builds its cover form). The profile byte
+            // rides with the angle only as a label: the doubles it gets are real, so the
+            // per-profile fallback angle never applies.
             struct {
               HidEventHeader h;
               HidSensorEventData e;
@@ -4193,11 +4336,12 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
             q.e.size = sizeof q.e;
             q.e.type = 44;  // sensor
             q.e.options = 2u << 24;  // changed
-            q.e.value1 = q.e.value2 = q.e.value3 = 180.0;
+            q.e.value1 = q.e.value2 = q.e.value3 = g_hinge_degrees;
             q.e.profile = 1;
             static int hinge_asks = 0;
             if (hinge_asks < 3)
-              logf("hinge copyEvent: answered 180 degrees (in %zu bytes, out %u)", inband.size(), inband_out);
+              logf("hinge copyEvent: answered %g degrees (in %zu bytes, out %u)", g_hinge_degrees,
+                   inband.size(), inband_out);
             ++hinge_asks;
             if (ool_addr && ool_out) {
               if (ool_out < sizeof q || !vm::range_in_guest(ool_addr, sizeof q)) { out.ret = kIOReturnBadArgument; return true; }
@@ -4220,14 +4364,14 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           if (page && page->num == kUsagePageDeviceState && usage && usage->num == kUsageDeviceState) {
             // CLDeviceStateNotifier (in SpringBoard) looks the device up by the usage pair
             // and asks for its DeviceState report with copyEvent, whose answer is a
-            // vendor-defined event (type 1) carrying the report: 8 bytes whose first byte
-            // is the fold state. It accepts only state 2, open, and reads the report length
-            // back to know the answer is a DeviceState report at all; until it gets one it
-            // logs "copyEvent returned invalid event ref" (after "null service ref for
-            // usage pair {65292, 29}" when there is no such device), and SpringBoard holds
-            // its cover presentation, which takes every touch. The panel is the inner
-            // display, used open, so the state is always 2. Its parse reads the event's
-            // timestamps besides the report, so they go out filled.
+            // vendor-defined event (type 1) carrying the 8-byte report fill_device_state_report
+            // lays out; its parse (0x1a78fecc8) stores the report only when the first byte
+            // is 2, and CMDeviceStateManager feeds it to the MagicPose event listeners.
+            // Until the answer is accepted it logs "copyEvent returned invalid event ref"
+            // (after "null service ref for usage pair {65292, 29}" when there is no such
+            // device), and SpringBoard holds its cover presentation, which takes every
+            // touch. The hinge state is the report's fourth byte (1 = Closed, 3 = OpenFlat).
+            // Its parse reads the event's timestamps besides the report, so they go out filled.
             struct {
               HidEventHeader h;
               HidVendorDefinedEventData e;

@@ -18,6 +18,13 @@ extern uint32_t g_panel_height;
 extern uint32_t g_panel_ppi;
 extern int g_touch_rotate;  // degrees (0, 90, 180, 270) applied to touch-as-trackpad deltas
 
+// The hinge's angle in degrees (0 = closed, 180 = open flat; --hinge-angle): the hinge sensor
+// answers it, the DeviceState report carries its fold state, and below 45 the cover display
+// (dispsec) is the front one whose swaps the framebuffer shows.
+extern double g_hinge_degrees;
+void set_hinge_angle(double deg);
+bool folded();
+
 // Answers an IOKit MIG request (ids 2800..2899) sent to the main port or to an IOKit
 // object. Returns false if the routine is not one handled here.
 bool serve(mig::Kobj kind, const mig::Request& rq, mig::ReplySpec& out);
