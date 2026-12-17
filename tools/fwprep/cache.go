@@ -711,6 +711,16 @@ var duoCodePatches = []codePatch{
 	{addr: 0x2252649C8, expect: []uint32{0x52800002}, words: []uint32{0x52800022}, keepWithGPU: true},
 	{addr: 0x225264FC4, expect: []uint32{0x52000282}, words: []uint32{0x52800002}, keepWithGPU: true},
 	{addr: 0x225264FD0, expect: []uint32{0x52000282}, words: []uint32{0x52800002}, keepWithGPU: true},
+	// CoreMotion: +[CMAngleManager isAvailable]'s shared tail. Its answer comes from a
+	// per-device availability UUID whose hinge bit the SPU sensor stack fills in, and the
+	// Fold6 has no SPU hinge hardware: CLSPUHIDDriverInterface never attaches to the
+	// hinge-angle service (backboardd logs kIOReturnUnsupported), so the answer is 0. With
+	// it SpringBoard's MagicPose gate ([CMAngleManager isAvailable] &&
+	// [CMMagicPoseManager isAvailable] && alwaysConnectedIdentities.count > 1) never opens,
+	// and the cover display is backlit off as an unused second display. Only hinge-driven
+	// code consults the answer; the fold state itself still flows through the DeviceState
+	// reports the kernel answers. In both CPU and GPU modes.
+	{addr: 0x1A785EAD8, expect: []uint32{0xA9BF7BFD}, words: []uint32{0x52800020, 0xD65F03C0}, keepWithGPU: true},
 }
 
 // macOS 27.2.1 (26B131, MacBookAir10,1): libsystem_malloc's xzone pointer-range reservation
