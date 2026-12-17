@@ -347,7 +347,7 @@ constexpr int kProcCpuType = 0x1ffe;  // sysctl.proc_cputype, optionally followe
 constexpr char kProcCpuTypeName[] = "sysctl.proc_cputype";
 constexpr char kResolve4Name[] = "net.idroid.resolve4";
 constexpr char kGradeCpuTypeName[] = "kern.grade_cputype";
-constexpr int kGradeCpuType = 0x1ffa;  // its OID (sysctl.name2oid), as libc's sysctlbyname asks
+constexpr int kGradeCpuType = 0x1ffc;  // its OID (sysctl.name2oid), as libc's sysctlbyname asks
 
 // kern.grade_cputype: newp is a {cpu_type_t, cpu_subtype_t} pair, oldp an int, the grade the
 // kernel would give a Mach-O of that architecture when it picks a slice to exec (0: it does not
@@ -393,6 +393,18 @@ constexpr int kDns4Oid = 0x1ffa;  // net.idroid.dns4 (bypassing g_dyn)
 constexpr char kDns4Name[] = "net.idroid.dns4";
 constexpr char kMotionName[] = "net.idroid.motion";
 constexpr int kMotionOid = 0x1ffb;
+
+// The OIDs answered here before g_dyn: each its own, or the first in sysctl()'s order answers the
+// others' too (net.idroid.dns4's took kern.grade_cputype's, and an iPhone Duo's apps all "needed
+// to be updated").
+constexpr bool distinct_oids() {
+  constexpr int oids[] = {kLocationWaitOid, kLocationOid, kResolve4Oid, kProcCpuType, kGradeCpuType, kDns4Oid, kMotionOid};
+  for (int i = 0; i < 7; ++i)
+    for (int j = i + 1; j < 7; ++j)
+      if (oids[i] == oids[j]) return false;
+  return true;
+}
+static_assert(distinct_oids(), "two of iDroid's sysctl OIDs are the same");
 
 // One foreground sample, shared by the motion and heading callbacks in the app.
 Sys motion_value(const uint64_t* a) {
