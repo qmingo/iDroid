@@ -100,9 +100,10 @@ Where the device's own driver is below the floor and the package carries Turnip
 hooks and `libidroid_vulkan.so`, which `build-apk.sh` packs as native libraries), the host
 is started again with `--driver` on the package's library directory, and Turnip draws:
 the Adreno 740's case ([docs/gpu/adreno-740-turnip.md](../docs/gpu/adreno-740-turnip.md)).
-`files/gpu-driver` keeps which driver the last host took a device with, tried first at
-the next boot while the package and the system are the same (an update of either tries the
-device's own driver first again). The `driver` part needs Meson, Python's mako, packaging and pyyaml, flex,
+`files/gpu-driver` keeps which driver the last host took a device with (and an optional
+third line, `adapt` or `small`, when the winning attempt used a reduced mode after a
+capability refusal), tried first at the next boot while the package and the system are the
+same (an update of either tries the device's own driver at the normal floor first again). The `driver` part needs Meson, Python's mako, packaging and pyyaml, flex,
 bison, glslangValidator and CMake; `TURNIP=FILE` takes a `libvulkan_freedreno.so` built elsewhere,
 with `TURNIP_NOTICES=FILE`, its notices (its Mesa, and the copyright notices and terms of what is
 built into it).
@@ -143,9 +144,10 @@ scripts/gpu-sources.sh reims-vgpu metal2vulkan libadrenotools
 scripts/build-gpu.sh lib bundle host shim
 ```
 
-For a phone, setup and boot try each driver at the normal floor first. If none
-qualifies, the app retries the system driver with `M2V_SMALL_FLOOR=1` and
-`gpu-host --adapt`. On success it passes `--gpu-not backboardd` to ikernel.
+For a phone, setup and boot try each driver at the normal floor first (unless
+`files/gpu-driver` remembers an earlier `adapt` or `small` winner for the current package
+and system build). If none qualifies, the app retries the system driver with
+`M2V_SMALL_FLOOR=1` and `gpu-host --adapt`. On success it passes `--gpu-not backboardd` to ikernel.
 The CPU compositor needs the same standard-gamut PNG snapshots in this mode
 as in services-only mode.
 
@@ -177,8 +179,97 @@ system's frames when it is opened after the boot and has no firmware of its own
 none of this: the tests and the measurements below take the app's (`IDROID_TARGET=app`).
 
 What the boot switches off, and why, is in `scripts/boot-gpu.sh`: Core Animation's
-precompiled pipelines, compressed images and compute blurs (it blurs with render passes),
-the GPU for `cameracaptured`, SwiftUI's RenderBox on the GPU.
+precompiled pipelines, compressed images and compute blurs and variable blurs (it blurs with
+render passes), the GPU for `cameracaptured`, SwiftUI's RenderBox on the GPU.
+
+## Display timing
+
+Pass `HOST_FLAGS=--trace-frames` to a development boot to log each host display
+request, including timeouts and refused pictures. It is independent of `-v` and
+`--trace`: it adds no command-buffer scan. With the switch off there are no extra
+clock reads, trace allocations or log writes. Use short diagnostic windows and
+measure animation performance again with the switch off.
+
+Each `frame:` line names the request (`swap` or `present`), IOSurface ID, `swap_ns`
+(the kernel's SwapEnd timestamp), wait/release event names and values, and the
+control-ring present `seq`. Reused surface IDs do not identify a frame; use
+`swap_ns` and `seq`. `state` is `drawn`, `refused`, `pending` after a timeout, or
+`none` when no copy was attempted (including a wait that failed). An individual present
+reports wait and release as 0:0. `result` is `gpulink::SwapResult` for a swap,
+or the IOReturn status for an individual present.
+
+Clearing the display: an individual present of surface 0 hides the app's layer and
+clears what was shown, recording the present mutex and the posted present 0
+(`state=none`, result 0, nonzero `seq` when something was shown). A swap or present
+whose display shows nothing falls back to the same clear and records the lock plus
+the posted present 0 (nonzero `seq`) or, when nothing was shown, no post (`seq` 0).
+Its `result` is the request's own status: an individual present reports
+kIOReturnUnsupported (0xe00002c7), and a combined swap reports SwapResult::Panel (0x2,
+the host declined the picture); only a successful release reports 0x5. A clear has no
+copy wait, so its Notified stamp is 0.
+
+The seven `ns` values use CLOCK_MONOTONIC, in this order:
+
+1. Request handling started, after validation and placement for its thread.
+2. Producer event wait returned (immediate for an individual present).
+3. The present mutex was acquired (for a clear, inside `present_none`).
+4. The present was posted to the control ring (for a clear, present 0).
+5. The copy wait returned and its state was observed, holding the mutex again.
+6. Present returned, including frame hints and periodic thread placement.
+7. Request handling finished, including the combined swap's release. The -v swap
+   end time and this stamp are both read before either log line is written, so
+   formatting the -v summary is not part of the release interval.
+
+Zero marks a stage that was never reached. Subtract adjacent nonzero stamps for
+producer wait, prechecks/lock contention, post work, window-copy wait, present
+cleanup/hints, and release work. The copy interval includes scheduling and mutex
+reacquisition; it is not GPU execution time or physical panel presentation. The
+gap from `swap_ns` to the first stamp includes the kernel display queue and IPC.
+`--log frames` retains its existing aggregate and `a+b` format. Pair with the
+command-buffer trace or runtime pass sampling when investigating rendering
+before SwapEnd; this display ledger does not measure walk/begin CPU work.
+
+### Capturing on a device
+
+Keep the diagnostic window short, then remove the option so the next host boot
+is back to its defaults. For the app (its `files/` directory):
+
+```sh
+adb shell -T "run-as dev.idroid.panel sh" <<'EOF'
+set -e
+if [ -e files/gpu-host.args.before ]; then
+  echo 'files/gpu-host.args.before already exists; restore it first' >&2
+  exit 1
+fi
+if [ -e files/gpu-host.args ]; then cp files/gpu-host.args files/gpu-host.args.before; fi
+if [ -s files/gpu-host.args ] && [ -n "$(tr -d '\n' < files/gpu-host.args)" ] && [ "$(tail -c 1 files/gpu-host.args)" != "" ]; then
+  printf '\n' >> files/gpu-host.args
+fi
+printf '%s\n' --trace-frames -v >> files/gpu-host.args
+EOF
+# Restart the app so its host takes the new arguments, then:
+#  - animation: swipe or open/close an app so swaps run;
+#  - blanking or backgrounding: the app hides its display; the requests record
+#    state=none (an explicit clear is surface 0 with result 0; a hidden-display
+#    fallback reports IOReturn 0xe00002c7 for an individual present, or swap 0x2).
+adb shell run-as dev.idroid.panel cat files/gpu-host.log > gpu-host-trace.log
+adb shell "run-as dev.idroid.panel sh -c 'if [ -e files/gpu-host.args.before ]; then mv files/gpu-host.args.before files/gpu-host.args; else rm -f files/gpu-host.args; fi'"
+```
+
+For a development boot, use `HOST_FLAGS='--trace-frames -v' scripts/boot-gpu.sh`
+and collect `/data/local/tmp/idroid-gpu/host.log` instead. The app's host log is
+`files/gpu-host.log`; `-v` is optional and only adds the existing summaries.
+
+Animation produces `op=swap ... state=drawn result=0x5` lines (and individual
+pictures `op=present ... state=drawn result=0`). An explicit clear produces
+`op=present surface=0 ... state=none result=0` with nonzero Locked and Posted
+stamps, whose `seq` names the present 0 posted to the control ring. A swap or
+present whose display shows nothing appears as `state=none`, with `result` 0x2
+for a swap or 0xe00002c7 for an individual present, and `seq` 0 when nothing was
+shown. After removing
+`files/gpu-host.args` and restarting (or booting with `HOST_FLAGS=-v`), the same
+actions produce no `frame:` lines: `grep -c 'frame: ' gpu-host-trace.log` is 0
+while the host's ordinary lines remain.
 
 ## Tests
 
@@ -497,8 +588,9 @@ watch event semaphores or the device cannot export a fence for that submission.
   an Adreno shader compiler crash, and shaders that read the attachment they draw into;
   RenderBox has not yet been re-tested with the in-place read fixes above).
 - Core Animation's compute kernels are slow on Adreno (an imageblock is emulated with
-  threadgroup memory and barriers). Its blurs are switched to render passes for that; the
-  backdrop's capture and the variable blur still run as kernels.
+  threadgroup memory and barriers). Its blurs, and its variable blurs' base-mip copy and
+  downsample, are switched to render passes for that (on a Mali-G715 one variable-blur kernel
+  pass took 9 to 16 ms); the backdrop's capture still runs as a kernel.
   `tests/guest/metalblur.m` times one of the kernels by itself.
 - On Adreno 840, linear sampling of `YCBCR8_444_2P` at 3840 × 2160 can exceed the
   runtime test's tolerance of 1.5/2048 at a texel centre. At (31, 0), a standalone Vulkan

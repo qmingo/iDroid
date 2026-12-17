@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <utility>
 #include <vector>
@@ -41,9 +42,10 @@ namespace idroid {
 char g_exe_path[1024] = {};
 
 static int g_thread_spawns = 0;
-int create_host_thread(pthread_t*, const pthread_attr_t*, void* (*)(void*), void*) {
+int create_host_thread(pthread_t* thread, const pthread_attr_t* attr, void* (*)(void*), void*) {
   ++g_thread_spawns;
-  return 0;
+  // Give the caller a thread it can detach, but leave swaps queued for inspection.
+  return pthread_create(thread, attr, [](void*) -> void* { return nullptr; }, nullptr);
 }
 
 namespace vm {
@@ -158,6 +160,8 @@ static uint8_t g_fake_cursor_bgra[128 * 128 * 4];
 static uint8_t g_fake_desktop_bgra[64 * 64 * 4];
 
 namespace iosurface {
+static int desktop_refs = 0;
+static bool fail_next_desktop_hold = false;
 bool hold(uint32_t id, Props* out, void** base) {
   if (!out || !base) return false;
   if (id == 9) {
@@ -174,6 +178,8 @@ bool hold(uint32_t id, Props* out, void** base) {
     return true;
   }
   if (id == 7) {
+    if (std::exchange(fail_next_desktop_hold, false)) return false;
+    ++desktop_refs;
     *out = Props{};
     out->width = 64;
     out->height = 64;
@@ -188,11 +194,20 @@ bool hold(uint32_t id, Props* out, void** base) {
   }
   return false;
 }
-void unhold(uint32_t) {}
+void unhold(uint32_t id) { if (id == 7) --desktop_refs; }
 void cpu_reads(uint32_t) {}
 void cpu_writes(uint32_t) {}
-int32_t method(uint32_t, const std::vector<uint64_t>&, const std::string&, const Props*,
-               std::vector<uint64_t>&, std::vector<uint8_t>&) { return -1; }
+static int g_surface_create_calls = 0;
+static Props g_last_surface_props{};
+int32_t method(uint32_t selector, const std::vector<uint64_t>&, const std::string&, const Props* props,
+               std::vector<uint64_t>&, std::vector<uint8_t>&) {
+  if (selector == 0 && props) {
+    ++g_surface_create_calls;
+    g_last_surface_props = *props;
+    return 0;
+  }
+  return -1;
+}
 uint64_t trap(uint32_t, const uint64_t*) { return 0; }
 }  // namespace iosurface
 
@@ -229,6 +244,7 @@ struct Val {
   enum Kind { kStr, kNum, kBool, kData, kDict, kArr } kind = kStr;
   std::string s;
   uint64_t n = 0;
+  uint32_t bits = 64;
   bool b = false;
   std::vector<std::pair<std::string, Val>> dict;
   std::vector<Val> arr;
@@ -238,6 +254,20 @@ struct Val {
   Val(uint64_t x) : kind(kNum), n(x) {}
   Val(int x) : kind(kNum), n(static_cast<uint64_t>(x)) {}
   Val(bool x) : kind(kBool), b(x) {}
+  static Val f64(double d) {
+    Val v;
+    v.kind = kNum;
+    v.bits = 63;
+    memcpy(&v.n, &d, 8);
+    return v;
+  }
+  static Val f32(float f) {
+    Val v;
+    v.kind = kNum;
+    v.bits = 31;
+    memcpy(&v.n, &f, 4);
+    return v;
+  }
   static Val data(std::string x) { Val v; v.kind = kData; v.s = std::move(x); return v; }
   static Val dictOf(std::vector<std::pair<std::string, Val>> x) { Val v; v.kind = kDict; v.dict = std::move(x); return v; }
   static Val arrOf(std::vector<Val> x) { Val v; v.kind = kArr; v.arr = std::move(x); return v; }
@@ -262,7 +292,7 @@ static void encode(const Val& v, bool last, std::string& o) {
       putBytes(o, v.s.data(), v.s.size());
       break;
     case Val::kNum:
-      put32(o, 0x04000000u | end | 64);
+      put32(o, 0x04000000u | end | v.bits);
       o.append(reinterpret_cast<const char*>(&v.n), 8);
       break;
     case Val::kBool:
@@ -596,6 +626,15 @@ int main() {
       })},
       {"children", Val::arrOf({})},
   });
+  Val surfaceRoot = Val::dictOf({
+      {"name", Val("IOSurfaceRoot")},
+      {"class", Val("IOSurfaceRoot")},
+      {"chain", Val::arrOf({Val("IOSurfaceRoot"), Val("IOService"), Val("IORegistryEntry"), Val("OSObject")})},
+      {"id", Val(10)},
+      {"planes", Val(1)},
+      {"props", Val::dictOf({})},
+      {"children", Val::arrOf({})},
+  });
   Val rootVal = Val::dictOf({
       {"name", Val("Root")},
       {"class", Val("IORegistryEntry")},
@@ -603,7 +642,7 @@ int main() {
       {"id", Val(1)},
       {"planes", Val(3)},
       {"props", Val::dictOf({})},
-      {"children", Val::arrOf({service, hid_node("pointer", 3, 1, 2), hid_node("touchscreen", 4, 0xD, 4), fb, camera, powerSource, platform, dtRoot})},
+      {"children", Val::arrOf({service, hid_node("pointer", 3, 1, 2), hid_node("touchscreen", 4, 0xD, 4), fb, camera, powerSource, platform, dtRoot, surfaceRoot})},
   });
   std::string registry = std::string("\xd3\x00\x00\x00", 4);
   encode(rootVal, true, registry);
@@ -617,6 +656,7 @@ int main() {
 
   shm::init();
   iokit::init();
+  iokit::init_panel_power();  // as main.cpp does: SwapEnd's present reads the displays' power
   path::set_root(root);
 
   // The registry loads once per process. Check the camera's class chain on
@@ -738,11 +778,34 @@ int main() {
           ipc::kobject_of(fb_opened.ports[0], &fb_conn) != mig::Kobj::kNone) ? 0 : 1,
          0);
 
+  // An unaligned in-band result puts padding before the scalar count, not after it.
+  {
+    std::string req, want;
+    put32(req, 8);  // GetDisplaySize
+    put32(req, 0);  // input scalars
+    put32(req, 0);  // in-band input
+    put64(req, 0); put64(req, 0);  // OOL input
+    put32(req, 3); put32(req, 2);  // in-band and scalar output counts
+    put64(req, 0); put64(req, 0);  // OOL output
+    put32(want, 3);
+    put32(want, 0);  // three zero bytes and one byte of padding
+    put32(want, 2);
+    put64(want, identity::get().panel_width);
+    put64(want, identity::get().panel_height);
+    put64(want, 0);  // OOL output size
+    expect("GetDisplaySize", ask(2865, static_cast<uint32_t>(fb_conn), req, &payload, mig::Kobj::kIoConnect), 0);
+    expect("padded method reply with scalars", payload == want, 1);
+  }
+
   auto sendSwap = [&](const uint32_t ids[5], const int32_t dst[4], uint32_t mask) {
     std::string inband(0x2d0, '\0');
     memcpy(&inband[0x98], ids, 20);
-    memcpy(&inband[0x11c], dst, 16);
-    memcpy(&inband[0x14c], &mask, 4);
+    if (dst) {
+      memcpy(&inband[0x11c], dst, 16);
+      memcpy(&inband[0x14c], &mask, 4);
+    } else {
+      inband.resize(0xac);  // short state: surface IDs only, no rectangles or mask
+    }
     std::string req;
     put32(req, 5);  // SwapEnd
     put32(req, 0);  // 0 input scalars
@@ -795,6 +858,22 @@ int main() {
   expect("SwapEnd cursor hide", sendSwap(h_ids, zero_dst, 2), 0);
   expect("cursor hide did not re-present desktop", g_changed_calls, 2);
   expect("cursor hidden", g_cursor_rec.visible ? 1 : 0, 0);
+  // Isolate the undrained queue. Each eventless desktop swap needs one reference
+  // while it waits, even if its state is short or only another layer was pinned.
+  pid_t child = fork();
+  if (child == 0) {
+    gpu::available = true;
+    const int start = iosurface::desktop_refs;
+    if (sendSwap(d_ids, zero_dst, 1) || iosurface::desktop_refs != start + 1) _exit(1);
+    if (sendSwap(d_ids, nullptr, 0) || iosurface::desktop_refs != start + 2) _exit(2);
+    const uint32_t other_layer[5] = {6, 7, 0, 9, 0};
+    iosurface::fail_next_desktop_hold = true;
+    if (sendSwap(other_layer, zero_dst, 1) || iosurface::desktop_refs != start + 3) _exit(3);
+    _exit(0);
+  }
+  int status = 0;
+  expect("eventless SwapEnd pins the queued surface once",
+         child > 0 && waitpid(child, &status, 0) == child && status == 0, 1);
   g_test_mac = false;
 
   // IOPlatformExpertDevice matching & serial number exposure (libMobileGestalt / AboutSettings).
@@ -903,6 +982,222 @@ int main() {
   iokit::set_serial("");
   checkStr("restored default IOPlatformSerialNumber",
            propXml(pedNode, "IOPlatformSerialNumber"), "<string>F2LXJ0NN0D27</string>");
+
+  // IOSurfaceRoot selector 0 surface_props() parsing of IOSurfacePlaneExtendedPixelsOn*.
+  {
+    std::string matchSurf;
+    putCStr(matchSurf, "<dict><key>IOProviderClass</key><string>IOSurfaceRoot</string></dict>");
+    const uint64_t siter = ask_port(2804, mig::Kobj::kIoObject, 0, matchSurf);
+    const uint64_t snode = ask_port(2802, mig::Kobj::kIoIterator, siter);
+    expect("IOSurfaceRoot node found", snode != ~0ull, 1);
+    auto surf_opened = hid_request(2862, mig::Kobj::kIoObject, snode, 0);
+    uint64_t surf_conn = 0;
+    expect("open IOSurfaceRoot",
+           (!surf_opened.ret && surf_opened.ports.size() == 1 &&
+            ipc::kobject_of(surf_opened.ports[0], &surf_conn) != mig::Kobj::kNone) ? 0 : 1,
+           0);
+
+    auto sendCreate = [&](const Val& dict) {
+      std::string inband("\xd3\x00\x00\x00", 4);
+      encode(dict, true, inband);
+      std::string req;
+      put32(req, 0);  // selector 0: create
+      put32(req, 0);  // 0 input scalars
+      put32(req, static_cast<uint32_t>(inband.size()));
+      req.append(inband);
+      while (req.size() & 3) req.push_back(0);
+      put64(req, 0);  // ool_in
+      put64(req, 0);  // ool_in_size
+      put32(req, 0);  // inband_out
+      put32(req, 0);  // scalar_out
+      put64(req, 0);  // ool_addr
+      put64(req, 0);  // ool_out
+      return ask(2865, static_cast<uint32_t>(surf_conn), req, nullptr, mig::Kobj::kIoConnect);
+    };
+
+    iosurface::g_surface_create_calls = 0;
+    Val valid = Val::dictOf({
+        {"IOSurfaceWidth", Val(1216)},
+        {"IOSurfaceHeight", Val(2633)},
+        {"IOSurfacePixelFormat", Val(0x34323066)},
+        {"IOSurfacePlaneInfo", Val::arrOf({
+            Val::dictOf({
+                {"IOSurfacePlaneWidth", Val(1216)},
+                {"IOSurfacePlaneHeight", Val(2633)},
+                {"IOSurfacePlaneBytesPerRow", Val(1216)},
+                {"IOSurfacePlaneSize", Val(uint64_t{2634} * 1216)},
+                {"IOSurfacePlaneBytesPerElement", Val(1)},
+                {"IOSurfacePlaneExtendedPixelsOnLeft", Val(2)},
+                {"IOSurfacePlaneExtendedPixelsOnRight", Val(3)},
+                {"IOSurfacePlaneExtendedPixelsOnTop", Val(4)},
+                {"IOSurfacePlaneExtendedPixelsOnBottom", Val(5)},
+            }),
+            Val::dictOf({
+                {"IOSurfacePlaneWidth", Val(608)},
+                {"IOSurfacePlaneHeight", Val(1317)},
+                {"IOSurfacePlaneBytesPerRow", Val(1216)},
+                {"IOSurfacePlaneSize", Val(uint64_t{1317} * 1216)},
+                {"IOSurfacePlaneBytesPerElement", Val(2)},
+                {"IOSurfacePlaneExtendedPixelsOnBottom", Val(1)},
+            }),
+        })},
+    });
+    expect("IOSurface create parses IOSurfacePlaneExtendedPixelsOn*", sendCreate(valid), 0);
+    expect("IOSurface create reached iosurface::method", iosurface::g_surface_create_calls, 1);
+    const auto& p0 = iosurface::g_last_surface_props.planes[0];
+    const auto& p1 = iosurface::g_last_surface_props.planes[1];
+    expect("surface_props plane 0 ext left/right/top/bottom",
+           (iosurface::g_last_surface_props.plane_count == 2 && p0.ext_left == 2 && p0.ext_right == 3 &&
+            p0.ext_top == 4 && p0.ext_bottom == 5 && !p0.has_offset) ? 1 : 0,
+           1);
+    expect("surface_props plane 1 ext defaults and bottom=1",
+           (p1.ext_left == 0 && p1.ext_right == 0 && p1.ext_top == 0 && p1.ext_bottom == 1 && !p1.has_offset) ? 1 : 0,
+           1);
+
+    // Explicit IOSurfacePlaneOffset = 0 must set has_offset = true so layout() can distinguish it
+    // from an omitted offset (and reject offset = 0 when ext_top > 0).
+    Val zero_off = Val::dictOf({
+        {"IOSurfaceWidth", Val(64)},
+        {"IOSurfaceHeight", Val(32)},
+        {"IOSurfacePlaneInfo", Val::arrOf({
+            Val::dictOf({
+                {"IOSurfacePlaneWidth", Val(64)},
+                {"IOSurfacePlaneHeight", Val(32)},
+                {"IOSurfacePlaneOffset", Val(0)},
+                {"IOSurfacePlaneExtendedPixelsOnTop", Val(4)},
+            }),
+        })},
+    });
+    expect("IOSurface create parses explicit IOSurfacePlaneOffset = 0", sendCreate(zero_off), 0);
+    const auto& zp = iosurface::g_last_surface_props.planes[0];
+    expect("surface_props IOSurfacePlaneOffset = 0 sets has_offset = true",
+           (zp.offset == 0 && zp.has_offset && zp.ext_top == 4) ? 1 : 0, 1);
+
+    // Floating-point numbers (f64 and f32, as CoreFoundation/Flutter may serialize) parse cleanly.
+    Val flt = Val::dictOf({
+        {"IOSurfaceWidth", Val(64)},
+        {"IOSurfaceHeight", Val(32)},
+        {"IOSurfacePlaneInfo", Val::arrOf({
+            Val::dictOf({
+                {"IOSurfacePlaneWidth", Val(64)},
+                {"IOSurfacePlaneHeight", Val(32)},
+                {"IOSurfacePlaneExtendedPixelsOnLeft", Val::f64(6.0)},
+                {"IOSurfacePlaneExtendedPixelsOnRight", Val::f64(7.0)},
+                {"IOSurfacePlaneExtendedPixelsOnTop", Val::f64(8.0)},
+                {"IOSurfacePlaneExtendedPixelsOnBottom", Val::f64(9.0)},
+            }),
+            Val::dictOf({
+                {"IOSurfacePlaneWidth", Val(32)},
+                {"IOSurfacePlaneHeight", Val(16)},
+                {"IOSurfacePlaneExtendedPixelsOnLeft", Val::f32(10.0f)},
+                {"IOSurfacePlaneExtendedPixelsOnRight", Val::f32(11.0f)},
+                {"IOSurfacePlaneExtendedPixelsOnTop", Val::f32(12.0f)},
+                {"IOSurfacePlaneExtendedPixelsOnBottom", Val::f32(13.0f)},
+            }),
+        })},
+    });
+    expect("IOSurface create accepts f64 and f32 extended pixel counts", sendCreate(flt), 0);
+    const auto& fp0 = iosurface::g_last_surface_props.planes[0];
+    const auto& fp1 = iosurface::g_last_surface_props.planes[1];
+    expect("surface_props f64 ext left/right/top/bottom",
+           (fp0.ext_left == 6 && fp0.ext_right == 7 && fp0.ext_top == 8 && fp0.ext_bottom == 9) ? 1 : 0, 1);
+    expect("surface_props f32 ext left/right/top/bottom",
+           (fp1.ext_left == 10 && fp1.ext_right == 11 && fp1.ext_top == 12 && fp1.ext_bottom == 13) ? 1 : 0, 1);
+
+    // Upper-bound INT32_MAX is accepted for both integer and f64 representations.
+    Val max_ext = Val::dictOf({
+        {"IOSurfaceWidth", Val(64)},
+        {"IOSurfaceHeight", Val(32)},
+        {"IOSurfacePlaneInfo", Val::arrOf({
+            Val::dictOf({
+                {"IOSurfacePlaneWidth", Val(64)},
+                {"IOSurfacePlaneHeight", Val(32)},
+                {"IOSurfacePlaneExtendedPixelsOnLeft", Val(static_cast<uint64_t>(INT32_MAX))},
+                {"IOSurfacePlaneExtendedPixelsOnRight", Val::f64(static_cast<double>(INT32_MAX))},
+                {"IOSurfacePlaneExtendedPixelsOnTop", Val(static_cast<uint64_t>(INT32_MAX))},
+                {"IOSurfacePlaneExtendedPixelsOnBottom", Val::f64(static_cast<double>(INT32_MAX))},
+            }),
+        })},
+    });
+    expect("IOSurface create accepts upper-bound INT32_MAX extended pixel counts", sendCreate(max_ext), 0);
+    const auto& mp = iosurface::g_last_surface_props.planes[0];
+    expect("surface_props INT32_MAX ext left/right/top/bottom",
+           (mp.ext_left == static_cast<uint32_t>(INT32_MAX) &&
+            mp.ext_right == static_cast<uint32_t>(INT32_MAX) &&
+            mp.ext_top == static_cast<uint32_t>(INT32_MAX) &&
+            mp.ext_bottom == static_cast<uint32_t>(INT32_MAX)) ? 1 : 0,
+           1);
+
+    // Non-number types (kBool, kString) on extended pixel keys and offset default cleanly to 0.
+    Val non_num = Val::dictOf({
+        {"IOSurfaceWidth", Val(64)},
+        {"IOSurfaceHeight", Val(32)},
+        {"IOSurfacePlaneInfo", Val::arrOf({
+            Val::dictOf({
+                {"IOSurfacePlaneWidth", Val(64)},
+                {"IOSurfacePlaneHeight", Val(32)},
+                {"IOSurfacePlaneOffset", Val("0")},
+                {"IOSurfacePlaneExtendedPixelsOnLeft", Val(true)},
+                {"IOSurfacePlaneExtendedPixelsOnRight", Val(false)},
+                {"IOSurfacePlaneExtendedPixelsOnTop", Val("4")},
+                {"IOSurfacePlaneExtendedPixelsOnBottom", Val("bad")},
+            }),
+        })},
+    });
+    expect("IOSurface create ignores non-number extended pixel types", sendCreate(non_num), 0);
+    const auto& np = iosurface::g_last_surface_props.planes[0];
+    expect("surface_props non-number ext and offset default to 0 / has_offset=false",
+           (!np.has_offset && np.offset == 0 && np.ext_left == 0 && np.ext_right == 0 &&
+            np.ext_top == 0 && np.ext_bottom == 0) ? 1 : 0,
+           1);
+
+    // Negative and out-of-range values must be rejected with kIOReturnBadArgument.
+    constexpr int32_t kIOReturnBadArgument = static_cast<int32_t>(0xe00002c2);
+    const int calls_before = iosurface::g_surface_create_calls;
+    const char* ext_keys[4] = {
+        "IOSurfacePlaneExtendedPixelsOnLeft",
+        "IOSurfacePlaneExtendedPixelsOnRight",
+        "IOSurfacePlaneExtendedPixelsOnTop",
+        "IOSurfacePlaneExtendedPixelsOnBottom",
+    };
+    const Val bad_vals[] = {
+        Val(static_cast<uint64_t>(-1)),
+        Val(uint64_t{0x80000000ull}),
+        Val(uint64_t{0x100000000ull}),
+        Val(uint64_t{0x100000001ull}),
+        Val::f64(-1.0),
+        Val::f64(-0.5),
+        Val::f64(static_cast<double>(INT32_MAX) + 1.0),
+        Val::f64(std::numeric_limits<double>::quiet_NaN()),
+        Val::f64(std::numeric_limits<double>::infinity()),
+        Val::f64(-std::numeric_limits<double>::infinity()),
+        Val::f32(-1.0f),
+        Val::f32(-0.5f),
+        Val::f32(static_cast<float>(INT32_MAX)),  // rounds up to 2^31 > INT32_MAX
+        Val::f32(std::numeric_limits<float>::quiet_NaN()),
+        Val::f32(std::numeric_limits<float>::infinity()),
+        Val::f32(-std::numeric_limits<float>::infinity()),
+    };
+    bool all_bad_rejected = true;
+    for (const char* k : ext_keys) {
+      for (const Val& bv : bad_vals) {
+        Val bad = Val::dictOf({
+            {"IOSurfaceWidth", Val(64)},
+            {"IOSurfaceHeight", Val(32)},
+            {"IOSurfacePlaneInfo", Val::arrOf({
+                Val::dictOf({
+                    {"IOSurfacePlaneWidth", Val(64)},
+                    {"IOSurfacePlaneHeight", Val(32)},
+                    {k, bv},
+                }),
+            })},
+        });
+        if (sendCreate(bad) != kIOReturnBadArgument) all_bad_rejected = false;
+      }
+    }
+    expect("surface_props rejects negative/out-of-range extended pixel counts",
+           all_bad_rejected && iosurface::g_surface_create_calls == calls_before ? 1 : 0, 1);
+  }
 
   std::string rm = std::string("rm -rf ") + root;
   system(rm.c_str());

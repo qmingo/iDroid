@@ -31,6 +31,7 @@
 namespace idroid { extern char g_exe_path[1024]; }
 namespace idroid::trap {
 Sys resolve4(const uint64_t* a);
+Sys dns4(const uint64_t* a);
 Sys net_mib(const int* name, unsigned n, uint64_t oldp, uint64_t oldlenp);
 namespace {
 
@@ -121,7 +122,7 @@ const Entry kEntries[] = {
     {"kern.exclaves_relaxed_requirements", {0}, [] { return i32(1); }},
     {"kern.initproc_spawned", {0}, [] { return i32(1); }},
     {"kern.minimalboot", {0}, [] { return i32(0); }},
-    {"kern.bootargs", {0}, [] { return str(""); }},
+    {"kern.bootargs", {0}, [] { return str(identity::get().boot_args); }},
     {"kern.osbuildconfig", {0}, [] { return str("user"); }},
     {"kern.dyld_flags", {0}, [] { return i64(0); }},
     {"hw.osenvironment", {0}, [] { return str(""); }},
@@ -150,7 +151,7 @@ const Entry kEntries[] = {
     {"hw.logicalcpu", {0}, [] { return i32(ncpu()); }},
     {"hw.logicalcpu_max", {0}, [] { return i32(ncpu()); }},
     {"hw.cputype", {0}, [] { return i32(0x0100000C); }},
-    {"hw.cpusubtype", {0}, [] { return i32(identity::cpu_subtype()); }},
+    {"hw.cpusubtype", {0}, [] { return i32(static_cast<int32_t>(identity::get().cpu_subtype)); }},
     {"hw.cpu64bit_capable", {0}, [] { return i32(1); }},
     {"hw.cpufamily", {0}, [] { return i32(static_cast<int32_t>(loader::is_macos() ? 0x1b588bb3u : 0xda33d83du)); }},
     {"hw.cpusubfamily", {0}, [] { return i32(2); }},
@@ -168,11 +169,19 @@ const Entry kEntries[] = {
     {"hw.perflevel0.logicalcpu", {0}, [] { return i32(cpu_topo::info().p_cpus); }},
     {"hw.perflevel0.physicalcpu_max", {0}, [] { return i32(cpu_topo::info().p_cpus); }},
     {"hw.perflevel0.logicalcpu_max", {0}, [] { return i32(cpu_topo::info().p_cpus); }},
+    {"hw.perflevel0.cpusperl2", {0}, [] { return i32(cpu_topo::info().p_cpus); }},
+    {"hw.perflevel0.l1icachesize", {0}, [] { return i32(131072); }},
+    {"hw.perflevel0.l1dcachesize", {0}, [] { return i32(65536); }},
+    {"hw.perflevel0.l2cachesize", {0}, [] { return i32(4194304); }},
     {"hw.perflevel1.name", {0}, [] { return str("Efficiency"); }},
     {"hw.perflevel1.physicalcpu", {0}, [] { return i32(cpu_topo::info().e_cpus); }},
     {"hw.perflevel1.logicalcpu", {0}, [] { return i32(cpu_topo::info().e_cpus); }},
     {"hw.perflevel1.physicalcpu_max", {0}, [] { return i32(cpu_topo::info().e_cpus); }},
     {"hw.perflevel1.logicalcpu_max", {0}, [] { return i32(cpu_topo::info().e_cpus); }},
+    {"hw.perflevel1.cpusperl2", {0}, [] { return i32(cpu_topo::info().e_cpus); }},
+    {"hw.perflevel1.l1icachesize", {0}, [] { return i32(131072); }},
+    {"hw.perflevel1.l1dcachesize", {0}, [] { return i32(65536); }},
+    {"hw.perflevel1.l2cachesize", {0}, [] { return i32(4194304); }},
     {"hw.optional.arm64", {0}, [] { return i32(1); }},
     {"hw.optional.neon", {0}, [] { return i32(1); }},
     {"hw.optional.floatingpoint", {0}, [] { return i32(1); }},
@@ -233,6 +242,8 @@ const Entry kEntries[] = {
     {"machdep.wake_abstime", {0}, [] { return i64(0); }},
     {"machdep.wake_conttime", {0}, [] { return i64(0); }},
     {"security.mac.amfi.developer_mode_status", {0}, [] { return i32(1); }},
+    // The package tree survives disabling Sileo. Only the boot option authorizes its service.
+    {"kern.idroid.packages", {0}, [] { return i32(proc::g_sileo_enabled); }},
     {"security.mac.sandbox.sentinel", {0}, [] { return str(".sb-00000000"); }},
 };
 constexpr int kCount = sizeof kEntries / sizeof kEntries[0];
@@ -320,10 +331,41 @@ constexpr int kLocationWaitOid = 0x1ff9;  // net.idroid.location.wait (futex wai
 constexpr int kLocationOid = 0x1ffd;      // net.idroid.location (bypassing g_dyn)
 constexpr int kResolve4Oid = 0x1fff;  // net.idroid.resolve4 (bypassing g_dyn)
 constexpr int kProcCpuType = 0x1ffe;  // sysctl.proc_cputype, optionally followed by a guest PID
-constexpr int kGradeCpuType = 0x1ffd;  // kern.grade_cputype
 constexpr char kProcCpuTypeName[] = "sysctl.proc_cputype";
-constexpr char kGradeCpuTypeName[] = "kern.grade_cputype";
 constexpr char kResolve4Name[] = "net.idroid.resolve4";
+constexpr char kGradeCpuTypeName[] = "kern.grade_cputype";
+constexpr int kGradeCpuType = 0x1ffa;  // its OID (sysctl.name2oid), as libc's sysctlbyname asks
+
+// kern.grade_cputype: newp is a {cpu_type_t, cpu_subtype_t} pair, oldp an int, the grade the
+// kernel would give a Mach-O of that architecture when it picks a slice to exec (0: it does not
+// run here; the higher, the better). libdyld asks it for each slice of /usr/lib/dyld to know the
+// architectures a process can be launched as, and installd from those which apps are
+// compatible: without an answer an arm64e_x1 firmware (an iPhone Duo's) has nothing runnable.
+// Answered there only: the other firmwares ran without it, as they are.
+bool grades_cputype() { return identity::get().cpu_subtype == 12; }
+
+Sys grade_cputype(uint64_t oldp, uint64_t oldlenp, uint64_t newp, uint64_t newlen) {
+  if (!newp || newlen < 8) return Sys::fail(d::EINVAL_);
+  int32_t pair[2];
+  memcpy(pair, reinterpret_cast<const void*>(newp), sizeof pair);
+  const uint32_t subtype = static_cast<uint32_t>(pair[1]) & 0x00ffffffu;  // less CPU_SUBTYPE_MASK
+  int32_t grade = 0;
+  if (pair[0] == 0x0100000C) {  // CPU_TYPE_ARM64
+    if (subtype == 0 || subtype == 1) grade = 1;      // arm64, arm64v8
+    else if (subtype == 2) grade = 2;                 // arm64e
+    else if (subtype == 12) grade = 3;  // arm64e_x1
+  }
+  if (!oldlenp) return Sys::ok();
+  uint64_t cap;
+  memcpy(&cap, reinterpret_cast<const void*>(oldlenp), 8);
+  if (oldp) {
+    if (cap < sizeof grade) return Sys::fail(d::ENOMEM_);
+    memcpy(reinterpret_cast<void*>(oldp), &grade, sizeof grade);
+  }
+  uint64_t l = sizeof grade;
+  memcpy(reinterpret_cast<void*>(oldlenp), &l, 8);
+  return Sys::ok();
+}
 
 Sys read_proc_cputype(int32_t target, uint64_t oldp, uint64_t oldlenp, uint64_t newp) {
   if (newp) return Sys::fail(d::EPERM_);
@@ -334,6 +376,8 @@ Sys read_proc_cputype(int32_t target, uint64_t oldp, uint64_t oldlenp, uint64_t 
   return read_value(cpu_type, oldp, oldlenp);
 }
 
+constexpr int kDns4Oid = 0x1ffa;  // net.idroid.dns4 (bypassing g_dyn)
+constexpr char kDns4Name[] = "net.idroid.dns4";
 constexpr char kMotionName[] = "net.idroid.motion";
 constexpr int kMotionOid = 0x1ffb;
 
@@ -475,34 +519,6 @@ bool copy_out(uint64_t dst, const void* src, size_t n) {
 
 namespace {
 
-// kern.grade_cputype: rates a {cputype, cpusubtype[, flags]} slice for the current host
-// (0 = unsupported, >0 = runnable preference). Used by libmacho / InstalledContentLibrary
-// to decide whether arm64e.x1 (subtype 12) slices are runnable; without it, every Duo
-// system app is marked CompatibilityState=2 (32-bit deprecated).
-Sys grade_cputype(uint64_t oldp, uint64_t oldlenp, uint64_t newp, uint64_t newlen) {
-  if (!newp || (newlen != 8 && newlen != 12)) return Sys::fail(d::EINVAL_);
-  int32_t in[3] = {};
-  if (!copy_in(in, newp, newlen)) return Sys::fail(d::EFAULT_);
-  int32_t grade = 0;
-  constexpr int32_t kCpuTypeArm64 = 0x0100000c;
-  if (in[0] == kCpuTypeArm64) {
-    const int32_t sub = in[1] & 0x00ffffff;
-    const int32_t host_sub = identity::cpu_subtype();
-    if (sub == host_sub) grade = (host_sub == 12) ? 4 : 2;
-    else if (sub == 2 && host_sub == 12) grade = 3;
-    else if (sub == 0 || sub == 1) grade = 1;
-  }
-  if (!oldlenp) return oldp ? Sys::fail(d::EFAULT_) : Sys::ok();
-  uint64_t len = sizeof grade;
-  if (oldp) {
-    uint64_t cap = 0;
-    if (!copy_in(&cap, oldlenp, sizeof cap)) return Sys::fail(d::EFAULT_);
-    if (cap < len) return Sys::fail(d::ENOMEM_);
-    if (!copy_out(oldp, &grade, len)) return Sys::fail(d::EFAULT_);
-  }
-  return copy_out(oldlenp, &len, sizeof len) ? Sys::ok() : Sys::fail(d::EFAULT_);
-}
-
 // KERN_PROC_PID: struct kinfo_proc (LP64, 648 bytes on arm64).
 // Layout: XNU bsd/sys/sysctl.h (kinfo_proc, eproc) and bsd/sys/proc.h (extern_proc),
 // as used by the Darwin 27.2 (xnu-13432.42.3) guest. Fill the fields programs read:
@@ -589,7 +605,10 @@ Sys sysctl(Ctx&, const uint64_t* a) {
     const char* nm = reinterpret_cast<const char*>(a[4]);
     size_t nl = a[5];
     while (nl && nm[nl - 1] == 0) --nl;
-    if (nl == sizeof(kGradeCpuTypeName) - 1 && !memcmp(nm, kGradeCpuTypeName, nl)) {
+    if (nl == sizeof(kProcCpuTypeName) - 1 && !memcmp(nm, kProcCpuTypeName, nl)) {
+      return reply_oid(&kProcCpuType, sizeof kProcCpuType);
+    }
+    if (grades_cputype() && nl == sizeof(kGradeCpuTypeName) - 1 && !memcmp(nm, kGradeCpuTypeName, nl)) {
       if (!a[3]) return a[2] ? Sys::fail(d::EFAULT_) : Sys::ok();
       uint64_t len = sizeof kGradeCpuType, cap = 0;
       if (a[2] && !copy_in(&cap, a[3], 8)) return Sys::fail(d::EFAULT_);
@@ -598,14 +617,15 @@ Sys sysctl(Ctx&, const uint64_t* a) {
       if (cap < len) return Sys::fail(d::ENOMEM_);
       return copy_out(a[2], &kGradeCpuType, len) ? Sys::ok() : Sys::fail(d::EFAULT_);
     }
-    if (nl == sizeof(kProcCpuTypeName) - 1 && !memcmp(nm, kProcCpuTypeName, nl)) {
-      return reply_oid(&kProcCpuType, sizeof kProcCpuType);
-    }
     if (nl == sizeof(kIfCountName) - 1 && !memcmp(nm, kIfCountName, nl)) {
       return reply_oid(kIfCountOid, sizeof kIfCountOid);
     }
     if (nl == sizeof(kResolve4Name) - 1 && !memcmp(nm, kResolve4Name, nl)) {
       int oid = kResolve4Oid;
+      return reply_oid(&oid, sizeof oid);
+    }
+    if (nl == sizeof(kDns4Name) - 1 && !memcmp(nm, kDns4Name, nl)) {
+      int oid = kDns4Oid;
       return reply_oid(&oid, sizeof oid);
     }
     if (nl == sizeof(kMotionName) - 1 && !memcmp(nm, kMotionName, nl))
@@ -645,7 +665,8 @@ Sys sysctl(Ctx&, const uint64_t* a) {
     return reply_oid(oid, on * sizeof(int));
   }
   if (n == 1 && name[0] == kResolve4Oid) return resolve4(a);
-  if (n == 1 && name[0] == kGradeCpuType) return grade_cputype(a[2], a[3], a[4], a[5]);
+  if (n == 1 && name[0] == kDns4Oid) return dns4(a);
+  if (n == 1 && name[0] == kGradeCpuType && grades_cputype()) return grade_cputype(a[2], a[3], a[4], a[5]);
   if ((n == 1 || n == 2) && name[0] == kProcCpuType)
     return read_proc_cputype(n == 2 ? name[1] : proc::self_pid(), a[2], a[3], a[4]);
   if (n == 1 && name[0] == kMotionOid) return motion_value(a);
@@ -689,8 +710,7 @@ Sys sysctlbyname(Ctx&, const uint64_t* a) {
   if (a[1] == sizeof(kIfCountName) - 1 && !memcmp(nm, kIfCountName, a[1]))
     return net_mib(kIfCountOid, 5, a[2], a[3]);
   if (a[1] == sizeof(kResolve4Name) - 1 && !memcmp(nm, kResolve4Name, a[1])) return resolve4(a);
-  if (a[1] == sizeof(kGradeCpuTypeName) - 1 && !memcmp(nm, kGradeCpuTypeName, a[1]))
-    return grade_cputype(a[2], a[3], a[4], a[5]);
+  if (a[1] == sizeof(kDns4Name) - 1 && !memcmp(nm, kDns4Name, a[1])) return dns4(a);
   if (a[1] == sizeof(kProcCpuTypeName) - 1 && !memcmp(nm, kProcCpuTypeName, a[1]))
     return read_proc_cputype(proc::self_pid(), a[2], a[3], a[4]);
   if (a[1] == sizeof(kMotionName) - 1 && !memcmp(nm, kMotionName, a[1])) return motion_value(a);
@@ -698,6 +718,8 @@ Sys sysctlbyname(Ctx&, const uint64_t* a) {
     return location_value(a, false);
   if (a[1] == sizeof(kLocationWaitName) - 1 && !memcmp(nm, kLocationWaitName, a[1]))
     return location_value(a, true);
+  if (grades_cputype() && a[1] == sizeof(kGradeCpuTypeName) - 1 && !memcmp(nm, kGradeCpuTypeName, a[1]))
+    return grade_cputype(a[2], a[3], a[4], a[5]);
   const Entry* e = by_name(nm, a[1]);
   if (!e) {
     Dyn* dv = dyn_find(nm, a[1]);

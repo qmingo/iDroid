@@ -83,6 +83,7 @@ struct Start {
   Worker* worker = nullptr;
   uint32_t sigmask = 0;       // creator's Darwin signal mask (0 for workqueue threads)
   sem_t* ready = nullptr;     // only bsdthread_create waits for a live thread port
+  bool suspended = false;     // PTHREAD_START_SUSPENDED: held until thread_resume
 };
 void park_until_request(Worker* w);
 bool wq_start_regs(Worker* w, uint32_t flags, GuestRegs* r);
@@ -114,7 +115,15 @@ void* host_thread_main(void* arg) {
   th->tsd = s.regs.x18;
   // XNU writes the thread's port into its TSD slot along with the TSD base.
   *reinterpret_cast<uint32_t*>(s.regs.x18 + g_reg.mach_thread_self_offset) = th->thread_port;
+  // pthread_create_suspended_np: the creator sets the thread up and thread_resume's it. The
+  // count is up before the creator learns of the thread, so its thread_resume finds it. A thread
+  // the live table has no room for cannot be found, so it could never be resumed: it starts at
+  // once (as every thread did before), rather than wait for ever.
+  const bool hold = s.suspended && thread_registered(th);
+  if (hold) __atomic_store_n(&th->suspend_count, 1, __ATOMIC_SEQ_CST);
   if (s.ready) sem_post(s.ready);
+  for (int32_t c; hold && (c = __atomic_load_n(&th->suspend_count, __ATOMIC_SEQ_CST)) > 0;)
+    futex(&th->suspend_count, FUTEX_WAIT_PRIVATE, c);
   idroid_enter_guest_regs(&s.regs.x[0]);
 }
 
@@ -469,11 +478,12 @@ void kevent_request(bool manager) {
                                : (0x00040000 | 0x00004000 | 4 | kFlagKevent)});
 }
 
-int spawn(const GuestRegs& r, uint32_t port) {
+int spawn(const GuestRegs& r, uint32_t port, bool suspended) {
   sem_t ready;
   if (sem_init(&ready, 0, 0)) return errno;
   auto* s = new Start{r, port, ipc::kobject_key(port, mig::Kobj::kThread)};
   s->ready = &ready;
+  s->suspended = suspended;
   if (ThreadHost* cur = current_thread()) s->sigmask = cur->guest_sigmask;
   pthread_attr_t attr;
   pthread_attr_init(&attr);
@@ -499,7 +509,8 @@ int spawn(const GuestRegs& r, uint32_t port) {
 trap::Sys bsdthread_create(trap::Ctx& c, const uint64_t* a) {
   uint32_t flags = static_cast<uint32_t>(a[4]);
   if (!(flags & 0x01000000)) return trap::Sys::fail(darwin::EINVAL_);  // PTHREAD_START_CUSTOM
-  flags &= ~0x20000000u;                                               // SUSPENDED
+  const bool suspended = flags & 0x20000000u;                          // PTHREAD_START_SUSPENDED
+  flags &= ~0x20000000u;
   flags |= 0x10000000;                                                 // TSD_BASE_SET
   uint32_t port = ipc::kobject_port(mig::Kobj::kThread, 0);
   GuestRegs r{};
@@ -514,7 +525,7 @@ trap::Sys bsdthread_create(trap::Ctx& c, const uint64_t* a) {
   r.x18 = a[3] + g_reg.tsd_offset;
   ILOG(kTrap, "  bsdthread_create: port %#x pthread %#llx sig %#llx flags %#x", port,
        (unsigned long long)a[3], (unsigned long long)*reinterpret_cast<uint64_t*>(a[3]), flags);
-  if (int err = spawn(r, port)) {
+  if (int err = spawn(r, port, suspended)) {
     ipc::kobject_destroy(port);
     ipc::port_deallocate(port);
     return trap::Sys::fail(darwin::err(err));

@@ -40,7 +40,7 @@ final class GuestClipboard {
                 a.getString(R.string.share_install)};
         Dialogs.builder(a).setTitle(R.string.clip_title)
                 .setItems(items, (dialog, i) -> {
-                    if (i == 2) Installer.manageHelper(a, Device.PHONE);
+                    if (i == 2) Installer.manageHelper(a, Device.current(a));
                     else copy(a, i == 0);
                 }).show();
     }

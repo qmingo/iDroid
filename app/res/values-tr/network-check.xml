@@ -24,4 +24,7 @@
     <string name="net_skipped">Test edilmedi</string>
     <string name="net_http">Bağlandı, sunucu 2xx dışı bir durum döndürdü</string>
     <string name="net_tls">TLS veya sertifika hatası</string>
+    <string name="net_context">VPN · %1$s\nÖzel DNS · %2$s</string>
+    <string name="net_enabled">Açık</string>
+    <string name="net_disabled">Kapalı</string>
 </resources>

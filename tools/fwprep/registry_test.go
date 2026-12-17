@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -301,7 +302,8 @@ func TestMotionServicesAreThePhonesAlone(t *testing.T) {
 	}
 }
 
-// Both the LCD driver and the phone's virtual slider use the product's range.
+// Both the LCD driver and the phone's virtual slider use the product's range. A phone whose
+// backlight node has no marketing table (an iPhone Duo's) gets no driver.
 func TestBacklightControl(t *testing.T) {
 	tree := func(model string, lit bool) *dtNode {
 		light := &dtNode{props: []dtProp{{name: "name", value: []byte("backlight\x00")},
@@ -309,6 +311,9 @@ func TestBacklightControl(t *testing.T) {
 			{name: "LminProduct", value: u32(2 << 16)}}}
 		if lit {
 			light.props = append(light.props, dtProp{name: "milliAmps2DACTablePart1", value: make([]byte, 512)})
+		}
+		if model == "iPhone14,7" {
+			light.props = append(light.props, dtProp{name: "backlight-marketing-table", value: make([]byte, 404)})
 		}
 		return &dtNode{props: []dtProp{{name: "model", value: []byte(model + "\x00")}}, children: []*dtNode{light}}
 	}
@@ -333,6 +338,9 @@ func TestBacklightControl(t *testing.T) {
 	if d := find(buildRegistry(tree("Watch6,1", false), false)); d != nil {
 		t.Error("watch: unexpected brightness control")
 	}
+	if d := find(buildRegistry(tree(duoDevice, false), false)); d != nil {
+		t.Error("iPhone Duo: a brightness control without the tree's marketing table")
+	}
 	d := find(buildRegistry(tree("iPad14,1", true), false))
 	if d == nil {
 		t.Fatal("iPad: no backlight driver")
@@ -350,6 +358,42 @@ func TestBacklightControl(t *testing.T) {
 	cal, _ := d.props.get("backlight-calibration-parameters")
 	if v, _ := cal.(vDict).get("lMaxPanel"); v != vNum(500<<16) {
 		t.Errorf("lMaxPanel = %v, want 500 nits in 16.16", v)
+	}
+}
+
+// A framebuffer on each built-in display pipe (disp0, an iPhone Duo's dispsec), and no pipe
+// without one: IOMobileFramebuffer waits for a framebuffer of each display-subsystem node it
+// counts (a DisplayPort pipe's dispext0 has none).
+func TestAFramebufferOnEachDisplayPipe(t *testing.T) {
+	pipe := func(name, kind string) *dtNode {
+		return &dtNode{props: []dtProp{{name: "name", value: []byte(name + "\x00")},
+			{name: "device_type", value: []byte(kind + "\x00")}}}
+	}
+	armIO := &dtNode{props: []dtProp{{name: "name", value: []byte("arm-io\x00")}}, children: []*dtNode{
+		pipe("disp0", "display-subsystem"), pipe("dispsec", "display-subsystem"),
+		pipe("dispext0", "ext-display-subsystem")}}
+	dt := &dtNode{props: []dtProp{{name: "model", value: []byte(duoDevice + "\x00")}}, children: []*dtNode{armIO}}
+	var pipes, framebuffers []string
+	var walk func(n *regNode)
+	walk = func(n *regNode) {
+		if v, _ := n.props.get("device_type"); v != nil && strings.HasSuffix(cstr(v.(vData)), "display-subsystem") {
+			pipes = append(pipes, n.name)
+			for _, c := range n.children {
+				if c.class == "IOMobileFramebufferShim" {
+					framebuffers = append(framebuffers, n.name+"/"+c.name)
+				}
+			}
+		}
+		for _, c := range n.children {
+			walk(c)
+		}
+	}
+	walk(buildRegistry(dt, false))
+	if !slices.Equal(pipes, []string{"disp0", "dispsec"}) {
+		t.Errorf("display pipes %v, want [disp0 dispsec]", pipes)
+	}
+	if !slices.Equal(framebuffers, []string{"disp0/disp0", "dispsec/dispsec"}) {
+		t.Errorf("framebuffers %v, want one on each pipe, named as it", framebuffers)
 	}
 }
 

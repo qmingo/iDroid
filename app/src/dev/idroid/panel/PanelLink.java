@@ -2,6 +2,8 @@
 
 package dev.idroid.panel;
 
+import android.os.Process;
+
 import java.io.DataInputStream;
 import java.io.File;
 import java.io.IOException;
@@ -44,7 +46,7 @@ final class PanelLink {
     static final int PAGE_KEYBOARD = 0x07, PAGE_CONSUMER = 0x0C;
     static final int USAGE_RETURN = 0x28;  // Keyboard Return (Enter)
     /** HID consumer page usages of the phone's buttons. */
-    static final int USAGE_POWER = 0x30, USAGE_VOLUME_UP = 0xE9, USAGE_VOLUME_DOWN = 0xEA;
+    static final int USAGE_POWER = VolumeKeys.POWER;
     /** A watch's Digital Crown, pressed (a phone's Home button). */
     static final int USAGE_HOME = 0x40;
     // Media keys of the consumer page (HID Usage Tables, 15).
@@ -92,7 +94,7 @@ final class PanelLink {
         this.path = path;
         started = true;
         sensors = new MotionSensors(context, this);
-        sensors.setDisplayQuarterTurns(displayQuarterTurns);
+        sensors.setDisplayQuarterTurns(told(displayQuarterTurns));
         reader = new Thread(this::readLoop, "panel-link-in");
         writer = new Thread(this::writeLoop, "panel-link-out");
         reader.start();
@@ -111,6 +113,7 @@ final class PanelLink {
     }
 
     void stop() {
+        main.removeCallbacks(tellTurns);
         HostSocket s;
         Thread r, w;
         MotionSensors ms;
@@ -172,9 +175,33 @@ final class PanelLink {
     /** Syncs iOS's device orientation sensor with Android's display rotation (0..3). */
     void setDisplayQuarterTurns(int quarterTurns) {
         displayQuarterTurns = quarterTurns & 3;
+        if (Device.current(context) == Device.DUO) {
+            // An iPhone Duo's turn goes with the screen in use: as the foldable moves to the other
+            // screen, the display's rotation and the screen in use change one after the other,
+            // and between them a turn neither screen is at. The turn is told once both settle.
+            main.removeCallbacks(tellTurns);
+            main.postDelayed(tellTurns, TURNS_SETTLE_MS);
+            return;
+        }
+        tellTurns.run();
+    }
+
+    private static final long TURNS_SETTLE_MS = 150;
+    private final android.os.Handler main = new android.os.Handler(android.os.Looper.getMainLooper());
+    private final Runnable tellTurns = () -> {
         MotionSensors ms;
         synchronized (this) { ms = sensors; }
-        if (ms != null) ms.setDisplayQuarterTurns(displayQuarterTurns);
+        if (ms != null) ms.setDisplayQuarterTurns(told(displayQuarterTurns));
+    };
+
+    /** The device's turn iOS is told for the screen's: an iPhone Duo's panels are not both upright (DuoDisplay). */
+    private int told(int quarterTurns) {
+        return Device.current(context) == Device.DUO ? DuoDisplay.deviceTurns(context, quarterTurns) : quarterTurns;
+    }
+
+    /** Tells iOS the device's turn again, where the screen's means another now (an iPhone Duo opened or closed). */
+    void retellQuarterTurns() {
+        setDisplayQuarterTurns(displayQuarterTurns);
     }
 
     /** Re-emits the current display orientation once iOS's Home Screen is up. */
@@ -190,11 +217,30 @@ final class PanelLink {
 
     /** A motion sensor's sample (MotionSensors), taken at `nanos` of the monotonic clock. */
     void sensor(long nanos, int sensor, float x, float y, float z) {
-        // Drop frequent samples when the writer falls behind touches. Keep orientation
-        // events since the next one may not arrive until the phone turns.
+        // Drop frequent samples when the writer falls behind touches. Keep orientation and
+        // hinge events since the next one may not arrive until the phone turns or folds.
         ByteBuffer b = packet(SENSOR).putInt(sensor).putFloat(x).putFloat(y).putFloat(z);
-        if (sensor == MotionSensors.ORIENTATION) sendInput(true, nanos, b);
+        if (sensor == MotionSensors.ORIENTATION || sensor == MotionSensors.HINGE) sendInput(true, nanos, b);
         else sendSensor(nanos, b);
+    }
+
+    private volatile float hingeDegrees = -1;  // what the hinge was last said to be; -1: nothing
+    private volatile boolean hingeInner;       // and the screen in use with it
+
+    /**
+     * How far an iPhone Duo's hinge is open (0 shut, 180 flat), and the screen in use (`inner`:
+     * the unfolded one), the panel iOS is to end on: said now and to each new server.
+     */
+    void hinge(float degrees, boolean inner) {
+        if (degrees == hingeDegrees && inner == hingeInner) return;
+        hingeDegrees = degrees;
+        hingeInner = inner;
+        sendHinge();
+    }
+
+    private void sendHinge() {
+        float degrees = hingeDegrees;
+        if (degrees >= 0) sensor(System.nanoTime(), MotionSensors.HINGE, degrees, hingeInner ? 2 : 1, 0);
     }
 
     /** Device motion: attitude x, y, z, w, rotation rate, user acceleration (hostlink.h). */
@@ -214,11 +260,15 @@ final class PanelLink {
     }
 
     // One outbox entry: a reconnect or batch boundary must not split the two key records.
-    void tapReturn() {
+    void keyPair(int page, int first, boolean firstDown, int second, boolean secondDown) {
         ByteBuffer pair = ByteBuffer.allocate(40).order(ByteOrder.LITTLE_ENDIAN);
-        pair.putInt(KEY).putInt(PAGE_KEYBOARD).putInt(USAGE_RETURN).putInt(1).putInt(0);
-        pair.putInt(KEY).putInt(PAGE_KEYBOARD).putInt(USAGE_RETURN).putInt(0).putInt(0);
+        pair.putInt(KEY).putInt(page).putInt(first).putInt(firstDown ? 1 : 0).putInt(0);
+        pair.putInt(KEY).putInt(page).putInt(second).putInt(secondDown ? 1 : 0).putInt(0);
         send(pair);
+    }
+
+    void tapReturn() {
+        keyPair(PAGE_KEYBOARD, USAGE_RETURN, true, USAGE_RETURN, false);
     }
 
     /** The ring/silent switch's position: at ring, or at silent. Each new server is told it. */
@@ -288,6 +338,7 @@ final class PanelLink {
         // concurrent handoff can drop the cache without interrupting this read.
         frameBuffer = pixels;
         in.readFully(pixels.array(), 0, size);
+        if (!running) return;
         pixels.rewind();
         if (!listener.onFrame(width, height, pixels)) releaseFrameBuffer();
     }
@@ -311,12 +362,16 @@ final class PanelLink {
                 send(packet(CURSOR_OPT_IN).putInt(1).putInt(0).putInt(0).putInt(0));
                 sendRinger();
                 sensors.seedHostOrientation();
+                sendHinge();
                 listener.onConnection(this, true);
                 notified = true;
                 DataInputStream in = new DataInputStream(s.getInputStream());
                 int power = -1, rate = -1, percent = -1;
                 while (running) {
                     in.readFully(header);
+                    // stop() can retire this reader during a read. Don't allocate a
+                    // picture for a retired link, or dispatch pixels it just finished.
+                    if (!running) return;
                     ByteBuffer h = ByteBuffer.wrap(header).order(ByteOrder.LITTLE_ENDIAN);
                     int magic = h.getInt(), a = h.getInt(), b = h.getInt(), c = h.getInt();
                     if (magic == POWER) {
@@ -340,6 +395,7 @@ final class PanelLink {
                             cursorPixels = ByteBuffer.allocate(size);
                         }
                         in.readFully(cursorPixels.array(), 0, size);
+                        if (!running) return;
                         cursorPixels.rewind();
                         listener.onCursorImage(a, b, cursorPixels);
                     } else if (magic == CURSOR_POS) {
@@ -377,6 +433,10 @@ final class PanelLink {
     }
 
     private void writeLoop() {
+        try {
+            Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY);
+        } catch (SecurityException | IllegalArgumentException ignored) {
+        }
         byte[] batch = new byte[1024];
         while (true) {
             int len;

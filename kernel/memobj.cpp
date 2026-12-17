@@ -18,11 +18,13 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <new>
 #include <vector>
 
 #include "entry_maps.h"
 #include "ipc.h"
 #include "isa_compat.h"
+#include "lock.h"
 #include "log.h"
 #include "maps_reader.h"
 #include "path.h"
@@ -88,8 +90,8 @@ struct Table {
 Table* g;
 
 // Per-process cache of memory-entry mappings and write-protected CoW snapshot ranges.
-// Protected by an async-signal-safe spinlock that is NEVER held across guest memory
-// dereferences, so on_write_fault() can safely acquire it from SIGSEGV context.
+// Protected by a futex Lock that is never held across guest memory dereferences, so
+// synchronous SIGSEGV fault handlers on the same thread cannot re-enter it.
 struct LocalMap {
   uint64_t lo, hi;
   int entry_id;       // > 0: mem-<entry_id>; 0: transient write-guard during snapshot copy
@@ -105,15 +107,12 @@ RegionNotes g_regions;
 constexpr int kLocalMaps = 512;
 LocalMap g_local[kLocalMaps];
 int g_local_used = 0;
-std::atomic_flag g_local_lock = ATOMIC_FLAG_INIT;
+Lock g_local_lock;
 std::atomic<uint32_t> g_local_count{0};
 std::atomic<uint32_t> g_cow_count{0};
 
 struct LocalGuard {
-  LocalGuard() {
-    while (g_local_lock.test_and_set(std::memory_order_acquire)) sched_yield();
-  }
-  ~LocalGuard() { g_local_lock.clear(std::memory_order_release); }
+  Hold h{g_local_lock};
 };
 
 // Recently realized remote mappings and CoW ranges made writable. Allows a peer thread whose first-access
@@ -129,12 +128,11 @@ constexpr int kCompletedMapping = 64;
 CompletedMapping g_completed[kCompletedMapping];
 uint32_t g_completed_next = 0;
 uint64_t g_completed_gen = 0;
-std::atomic_flag g_completed_lock = ATOMIC_FLAG_INIT;
+Lock g_completed_lock;
 std::atomic<uint32_t> g_completed_count{0};
 
 struct CompletedGuard {
-  CompletedGuard() { while (g_completed_lock.test_and_set(std::memory_order_acquire)) {} }
-  ~CompletedGuard() { g_completed_lock.clear(std::memory_order_release); }
+  Hold h{g_completed_lock};
 };
 
 void record_completed_mapping(uint64_t lo, uint64_t hi, int access) {
@@ -1367,12 +1365,12 @@ void reset_local() {
   isa_compat::forget_all();
   g_regions.reset(false);
   g_copy_busy.clear(std::memory_order_relaxed);
-  g_local_lock.clear(std::memory_order_relaxed);
+  new (&g_local_lock) Lock();
   memset(g_local, 0, sizeof g_local);
   g_local_used = 0;
   g_local_count.store(0, std::memory_order_relaxed);
   g_cow_count.store(0, std::memory_order_relaxed);
-  g_completed_lock.clear(std::memory_order_relaxed);
+  new (&g_completed_lock) Lock();
   memset(g_completed, 0, sizeof g_completed);
   g_completed_next = 0;
   g_completed_gen = 0;
@@ -1383,8 +1381,8 @@ void reset_lock_after_fork() {
   isa_compat::reset_after_fork();
   g_regions.reset(true);
   g_copy_busy.clear(std::memory_order_relaxed);
-  g_local_lock.clear(std::memory_order_relaxed);
-  g_completed_lock.clear(std::memory_order_relaxed);
+  new (&g_local_lock) Lock();
+  new (&g_completed_lock) Lock();
   memset(g_completed, 0, sizeof g_completed);
   g_completed_next = 0;
   g_completed_gen = 0;

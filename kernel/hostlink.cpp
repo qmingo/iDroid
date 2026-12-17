@@ -12,12 +12,14 @@
 #include <signal.h>
 #include <sys/eventfd.h>
 #include <sys/file.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/un.h>
 #include <unistd.h>
 
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <cstdio>
@@ -47,6 +49,9 @@ int g_port = kDefaultPort;
 const char* g_panel_socket = nullptr;
 const char* g_audio_socket = nullptr;
 int g_refresh_hz = 60;
+
+void ensure_brightness_watch();
+
 namespace {
 
 // Whether there is a panel link at all: a TCP port or a Unix socket.
@@ -86,7 +91,18 @@ uint32_t g_host_changes = 0;  // those of pictures the GPU's host shows itself (
 std::atomic<bool (*)(Picture*)> g_scanout_lock{nullptr};
 std::atomic<void (*)()> g_scanout_unlock{nullptr};
 bool g_power = true;
-uint32_t g_brightness = 0;  // slider + 1, zero until CoreBrightness publishes a position
+uint32_t g_brightness = 0;  // slider + 1, zero until CoreBrightness publishes a position (this process)
+// Guest set_properties runs in children. The framebuffer-owning guest often serves the
+// panel; shm lets brightness() from any guest wake that process's IDPW path.
+struct BrightnessShared {
+  std::atomic<uint32_t> value{0};       // slider + 1; 0 = none yet
+  std::atomic<uint32_t> generation{0};  // bumps on every distinct publish
+};
+BrightnessShared* g_brightness_shm = nullptr;
+// The panel listener (serve_client) often runs in a guest that called start(), not in the
+// first process where init_brightness() ran. Each process that serves IDPW needs its own
+// watcher to copy shm into that process's g_brightness and wake its g_cond.
+std::atomic<bool> g_brightness_watch_started{false};
 uint32_t g_sensor_us[kSensors + 1] = {};  // by Sensor: how often iOS wants its samples, 0 none (under g_lock)
 uint32_t g_cursor_img_seq = 0;  // under g_lock
 uint32_t g_cursor_w = 0, g_cursor_h = 0;  // under g_lock
@@ -117,6 +133,8 @@ bool write_all(int fd, const void* p, size_t n) {
 
 // Reads the client's input until it closes the connection.
 void* touch_main(void* arg) {
+  pthread_setname_np(pthread_self(), "panel-touch");
+  setpriority(PRIO_PROCESS, 0, -8);
   PanelClient* client = static_cast<PanelClient*>(arg);
   const int fd = client->fd;
   PanelReader reader;
@@ -232,6 +250,24 @@ uint64_t scan(std::vector<uint8_t>* out, uint32_t* width, uint32_t* height) {
 #endif
   for (uint32_t y = 0; y < p.height; ++y) {
     const uint8_t* s = p.pixels + y * p.bytes_per_row;
+    if (p.bgr10xr) {
+      // Extended range: 384 is 0 and 894 is 1 (Metal's BGR10_XR), in the sRGB curve already.
+      static const auto kXr = [] {
+        std::array<uint8_t, 1024> t{};
+        for (int v = 0; v < 1024; ++v) t[v] = v <= 384 ? 0 : v >= 894 ? 255 : static_cast<uint8_t>(((v - 384) * 255 + 255) / 510);
+        return t;
+      }();
+      for (uint32_t x = 0; x < p.width; ++x, s += 4, d += 4) {
+        uint32_t px;
+        memcpy(&px, s, 4);
+        d[0] = kXr[(px >> 20) & 0x3ff];
+        d[1] = kXr[(px >> 10) & 0x3ff];
+        d[2] = kXr[px & 0x3ff];
+        d[3] = 0xff;
+        h0 = (h0 ^ px) * kPrime;
+      }
+      continue;
+    }
     if (p.rgba16f) {
       for (uint32_t x = 0; x < p.width; ++x, s += 8, d += 4) {
         __fp16 ch[4];
@@ -467,8 +503,12 @@ void* listen_main(void*) {
   const int ls_tcp = g_port > 0 ? listen_tcp(g_port, 4, "panel") : -1;
   if (ls_unix < 0 && ls_tcp < 0) return nullptr;
   while (true) {
+    // Watcher startup is independent of g_started: a failed create must retry even
+    // after the listener is up, or IDPW never carries a live brightness.
+    ensure_brightness_watch();
     pollfd fds[2] = {{ls_unix, POLLIN, 0}, {ls_tcp, POLLIN, 0}};
-    if (poll(fds, 2, -1) < 0) {
+    const int timeout = g_brightness_watch_started.load(std::memory_order_acquire) ? -1 : 1000;
+    if (poll(fds, 2, timeout) < 0) {
       if (errno == EINTR) continue;
       break;
     }
@@ -480,6 +520,7 @@ void* listen_main(void*) {
         if (errno == EMFILE || errno == ENFILE || errno == ENOBUFS || errno == ENOMEM) usleep(100000);
         continue;
       }
+      ensure_brightness_watch();
       pthread_t thread;
       const int err = create_host_thread(&thread, nullptr, serve_client,
                                          reinterpret_cast<void*>(static_cast<intptr_t>(fd)));
@@ -582,10 +623,11 @@ void* battery_main(void*) {
 
 // ---- Wi-Fi ----
 
-constexpr uint32_t kWifiMagic = 0x46574449;  // 'IDWF'
 std::mutex g_wifi_fds_lock;
 int g_wifi_listener = -1;
 int g_wifi_client = -1;
+int g_wifi_wake = -1;
+std::atomic<bool> g_wifi_stop{false};
 
 bool valid_wifi_report(const wifi::Report& r) {
   return (r.powered == 0 || r.powered == 1) &&
@@ -594,34 +636,173 @@ bool valid_wifi_report(const wifi::Report& r) {
          r.security <= wifi::kSecEap;
 }
 
-void read_wifi_client(int fd) {
-  uint8_t record[4 + sizeof(wifi::Report)];
-  size_t have = 0;
-  while (true) {
-    ssize_t r = recv(fd, record + have, sizeof record - have, 0);
-    if (r < 0 && errno == EINTR) continue;
-    if (r <= 0) break;
-    have += static_cast<size_t>(r);
-    if (have < sizeof record) continue;
-    have = 0;
-    uint32_t magic;
-    memcpy(&magic, record, 4);
-    if (magic != kWifiMagic) break;
-    wifi::Report reading;
-    memcpy(&reading, record + 4, sizeof reading);
-    if (valid_wifi_report(reading)) wifi::report(reading);
+bool valid_wifi_scan_entry(const wifi::ScanEntry& e) {
+  return e.ssid_len <= 32 &&
+         e.security <= wifi::kSecEap &&
+         e.ie_len <= wifi::kMaxScanIeBytes;
+}
+
+struct WifiCmdWatchCtx {
+  int wake_fd;
+  uint32_t start_seq;
+  std::atomic<bool>* stop_flag;
+};
+
+void* wifi_cmd_watch(void* arg) {
+  auto* ctx = static_cast<WifiCmdWatchCtx*>(arg);
+  const int wake = ctx->wake_fd;
+  uint32_t seen = ctx->start_seq;
+  std::atomic<bool>* stop = ctx->stop_flag;
+  delete ctx;
+
+  auto* gen = wifi::cmd_generation();
+  if (!gen) return nullptr;
+  while (!stop->load(std::memory_order_acquire)) {
+    const uint32_t now = gen->load(std::memory_order_acquire);
+    if (now != seen) {
+      seen = now;
+      const uint64_t one = 1;
+      ssize_t w = write(wake, &one, sizeof one);
+      if (w < 0 && errno == EBADF) break;
+      continue;
+    }
+    shm::wait(gen, seen, -1);
   }
+  return nullptr;
+}
+
+void run_wifi_client_session(int fd, int wake, uint32_t* cmd_cursor) {
+  wifi::set_client_connected(true);
+  timeval tv{2, 0};
+  setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+
+  auto flush_commands = [&]() -> bool {
+    wifi::Command cmd{};
+    uint32_t next_seq = *cmd_cursor;
+    while (wifi::next_command(*cmd_cursor, &cmd, &next_seq)) {
+      *cmd_cursor = next_seq;
+      if (!write_all(fd, &cmd, sizeof cmd)) return false;
+    }
+    return true;
+  };
+
+  enum class RxPhase { kMagic, kReport, kScanHdr, kScanBody };
+  RxPhase phase = RxPhase::kMagic;
+  std::vector<uint8_t> buf(4);
+  size_t have = 0;
+  size_t need = 4;
+  uint32_t scan_seq = 0;
+  uint32_t scan_count = 0;
+
+  if (!flush_commands()) {
+    wifi::set_client_connected(false);
+    return;
+  }
+
+  while (true) {
+    pollfd fds[2] = {{fd, POLLIN, 0}, {wake, POLLIN, 0}};
+    int nready = poll(fds, wake >= 0 ? 2 : 1, -1);
+    if (nready < 0) {
+      if (errno == EINTR) continue;
+      break;
+    }
+    if (wake >= 0 && (fds[1].revents & POLLIN)) {
+      uint64_t val = 0;
+      while (read(wake, &val, sizeof val) > 0) {}
+      if (!flush_commands()) break;
+    }
+    if (fds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
+      bool closed = false;
+      while (true) {
+        ssize_t r = recv(fd, buf.data() + have, need - have, MSG_DONTWAIT);
+        if (r == 0) {
+          closed = true;
+          break;
+        }
+        if (r < 0) {
+          if (errno == EINTR) continue;
+          if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+          closed = true;
+          break;
+        }
+        have += static_cast<size_t>(r);
+        if (have < need) continue;
+        have = 0;
+
+        if (phase == RxPhase::kMagic) {
+          uint32_t magic = 0;
+          memcpy(&magic, buf.data(), 4);
+          if (magic == wifi::kReportMagic) {
+            phase = RxPhase::kReport;
+            need = sizeof(wifi::Report);
+            buf.resize(need);
+          } else if (magic == wifi::kScanMagic) {
+            phase = RxPhase::kScanHdr;
+            need = 8;
+            buf.resize(need);
+          } else {
+            closed = true;
+            break;
+          }
+        } else if (phase == RxPhase::kReport) {
+          wifi::Report reading{};
+          memcpy(&reading, buf.data(), sizeof reading);
+          if (valid_wifi_report(reading)) wifi::report(reading);
+          phase = RxPhase::kMagic;
+          need = 4;
+          buf.resize(4);
+        } else if (phase == RxPhase::kScanHdr) {
+          memcpy(&scan_seq, buf.data(), 4);
+          memcpy(&scan_count, buf.data() + 4, 4);
+          if (scan_count > wifi::kMaxScanResults) {
+            closed = true;
+            break;
+          }
+          if (scan_count == 0) {
+            wifi::report_scans(scan_seq, nullptr, 0);
+            phase = RxPhase::kMagic;
+            need = 4;
+            buf.resize(4);
+          } else {
+            phase = RxPhase::kScanBody;
+            need = static_cast<size_t>(scan_count) * sizeof(wifi::ScanEntry);
+            buf.resize(need);
+          }
+        } else if (phase == RxPhase::kScanBody) {
+          const auto* raw = reinterpret_cast<const wifi::ScanEntry*>(buf.data());
+          std::vector<wifi::ScanEntry> clean;
+          clean.reserve(scan_count);
+          for (uint32_t i = 0; i < scan_count; ++i) {
+            if (valid_wifi_scan_entry(raw[i])) clean.push_back(raw[i]);
+          }
+          wifi::report_scans(scan_seq, clean.data(), clean.size());
+          phase = RxPhase::kMagic;
+          need = 4;
+          buf.resize(4);
+        }
+      }
+      if (closed) break;
+    }
+  }
+  wifi::set_client_connected(false);
 }
 
 void* wifi_main(void*) {
   const int ls = g_wifi_listener;
+  const int wake = g_wifi_wake;
   const uid_t uid = getuid();
+  uint32_t cmd_cursor = wifi::latest_command_seq();
   while (true) {
-    pollfd ready{ls, POLLIN, 0};
-    if (poll(&ready, 1, -1) < 0) {
+    pollfd fds[2] = {{ls, POLLIN, 0}, {wake, POLLIN, 0}};
+    if (poll(fds, wake >= 0 ? 2 : 1, -1) < 0) {
       if (errno == EINTR) continue;
       break;
     }
+    if (wake >= 0 && (fds[1].revents & POLLIN)) {
+      uint64_t val = 0;
+      while (read(wake, &val, sizeof val) > 0) {}
+    }
+    if (!(fds[0].revents & POLLIN)) continue;
     int fd;
     {
       std::lock_guard<std::mutex> hold(g_wifi_fds_lock);
@@ -635,14 +816,17 @@ void* wifi_main(void*) {
     ucred peer{};
     socklen_t len = sizeof peer;
     if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &len) == 0 && peer.uid == uid)
-      read_wifi_client(fd);
+      run_wifi_client_session(fd, wake, &cmd_cursor);
     std::lock_guard<std::mutex> hold(g_wifi_fds_lock);
     close(fd);
     g_wifi_client = -1;
   }
+  g_wifi_stop.store(true, std::memory_order_release);
+  wifi::wake_cmd_watchers();
   std::lock_guard<std::mutex> hold(g_wifi_fds_lock);
-  close(ls);
-  g_wifi_listener = -1;
+  if (ls >= 0) close(ls);
+  if (wake >= 0) close(wake);
+  g_wifi_listener = g_wifi_wake = -1;
   return nullptr;
 }
 
@@ -779,6 +963,8 @@ constexpr uint32_t kAudioMagic = 0x55414449;  // 'IDAU'
 // What the guest's driver writes to `in` (one record per write), out to the socket's
 // client. Ends when the guest has closed the device.
 void* audio_main(void* arg) {
+  pthread_setname_np(pthread_self(), "audio-link");
+  setpriority(PRIO_PROCESS, 0, -8);
   const int in = static_cast<int>(reinterpret_cast<intptr_t>(arg));
   const int ls_unix = g_audio_socket ? listen_unix(g_audio_socket, "audio") : -1;
   if (ls_unix >= 0) logf("ikernel: audio link on %s", g_audio_socket);
@@ -1126,6 +1312,8 @@ void start() {
     g_started = false;
     return;
   }
+  // Same process as serve_client: copy guest shm publishes into this process's g_brightness.
+  ensure_brightness_watch();
   pthread_t t;
   pthread_attr_t attr;
   pthread_attr_init(&attr);
@@ -1170,25 +1358,75 @@ void battery_after_fork(bool child) {
   g_battery_fds_lock.unlock();
 }
 
-void serve_wifi_client(int fd) { read_wifi_client(fd); }
+void serve_wifi_client(int fd) {
+  int wake = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+  std::atomic<bool> local_stop{false};
+  uint32_t cursor = wifi::latest_command_seq();
+  uint32_t start_gen = wifi::cmd_generation()
+                           ? wifi::cmd_generation()->load(std::memory_order_acquire)
+                           : 0;
+  pthread_t wt{};
+  bool have_wt = false;
+  if (wake >= 0 && wifi::cmd_generation()) {
+    auto* ctx = new WifiCmdWatchCtx{wake, start_gen, &local_stop};
+    if (create_host_thread(&wt, nullptr, wifi_cmd_watch, ctx) == 0) have_wt = true;
+    else delete ctx;
+  }
+  run_wifi_client_session(fd, wake, &cursor);
+  local_stop.store(true, std::memory_order_release);
+  wifi::wake_cmd_watchers();
+  if (have_wt) pthread_join(wt, nullptr);
+  if (wake >= 0) close(wake);
+}
 
 bool serve_wifi(const char* path) {
   int fd = listen_unix(path, "wifi");
   if (fd < 0) return false;
+  int wake = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+  if (wake < 0) {
+    logf("ikernel: wifi link: cannot create eventfd: errno %d", errno);
+    close(fd);
+    unlink(path);
+    return false;
+  }
+  g_wifi_stop.store(false, std::memory_order_release);
+  uint32_t start_seq = wifi::cmd_generation()
+                           ? wifi::cmd_generation()->load(std::memory_order_acquire)
+                           : 0;
+  g_wifi_listener = fd;
+  g_wifi_wake = wake;
+
+  pthread_t wt{};
+  auto* ctx = new WifiCmdWatchCtx{wake, start_seq, &g_wifi_stop};
+  int err = create_host_thread(&wt, nullptr, wifi_cmd_watch, ctx);
+  if (err != 0) {
+    delete ctx;
+    logf("ikernel: wifi link: cannot start command watcher: errno %d", err);
+    close(wake);
+    close(fd);
+    g_wifi_listener = g_wifi_wake = -1;
+    unlink(path);
+    return false;
+  }
+
   pthread_t t;
   pthread_attr_t attr;
   pthread_attr_init(&attr);
   pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-  g_wifi_listener = fd;
-  int err = create_host_thread(&t, &attr, wifi_main, nullptr);
+  err = create_host_thread(&t, &attr, wifi_main, nullptr);
   pthread_attr_destroy(&attr);
   if (err != 0) {
     logf("ikernel: wifi link: cannot start listener: errno %d", err);
+    g_wifi_stop.store(true, std::memory_order_release);
+    wifi::wake_cmd_watchers();
+    pthread_join(wt, nullptr);
+    close(wake);
     close(fd);
-    g_wifi_listener = -1;
+    g_wifi_listener = g_wifi_wake = -1;
     unlink(path);
     return false;
   }
+  pthread_detach(wt);
   return true;
 }
 
@@ -1198,7 +1436,8 @@ void wifi_after_fork(bool child) {
   if (child) {
     if (g_wifi_client >= 0) close(g_wifi_client);
     if (g_wifi_listener >= 0) close(g_wifi_listener);
-    g_wifi_client = g_wifi_listener = -1;
+    if (g_wifi_wake >= 0) close(g_wifi_wake);
+    g_wifi_client = g_wifi_listener = g_wifi_wake = -1;
   }
   g_wifi_fds_lock.unlock();
 }
@@ -1414,13 +1653,71 @@ void torch_after_fork(bool child) {
 
 void set_input_sink(InputSink sink) { g_sink.store(sink); }
 
-void brightness(uint32_t slider) {
-  pthread_mutex_lock(&g_lock);
-  if (g_brightness != slider + 1) {
-    g_brightness = slider + 1;
-    pthread_cond_broadcast(&g_cond);
+// Framebuffer-owning guest: shm publishes → copy under g_lock → wake panel clients (IDPW).
+void* brightness_watch(void*) {
+  BrightnessShared* s = g_brightness_shm;
+  if (!s) return nullptr;
+  uint32_t seen = 0;
+  while (true) {
+    const uint32_t now = s->generation.load(std::memory_order_acquire);
+    if (now == seen) {
+      shm::wait(&s->generation, seen, -1);
+      continue;
+    }
+    seen = now;
+    const uint32_t value = s->value.load(std::memory_order_acquire);
+    pthread_mutex_lock(&g_lock);
+    if (g_brightness != value) {
+      g_brightness = value;
+      pthread_cond_broadcast(&g_cond);
+      static int logged;
+      if ((logged++ % 20) == 0)
+        logf("ikernel: brightness: panel %.3f",
+             value ? (value - 1) / 65536.f : -1.f);
+    }
+    pthread_mutex_unlock(&g_lock);
   }
-  pthread_mutex_unlock(&g_lock);
+}
+
+void ensure_brightness_watch() {
+  if (!g_brightness_shm || g_brightness_watch_started.load(std::memory_order_acquire)) return;
+  static uint64_t retry_at = 0;
+  if (retry_at && now_ms() < retry_at) return;
+  if (g_brightness_watch_started.exchange(true)) return;
+  pthread_t wt;
+  const int err = create_host_thread(&wt, nullptr, brightness_watch, nullptr);
+  if (err != 0) {
+    retry_at = now_ms() + 1000;
+    g_brightness_watch_started.store(false, std::memory_order_release);
+    logf("ikernel: brightness: cannot start watcher: errno %d", err);
+    return;
+  }
+  pthread_detach(wt);
+}
+
+void init_brightness() {
+  if (g_brightness_shm) return;
+  g_brightness_shm = new (shm::alloc(sizeof(BrightnessShared))) BrightnessShared();
+  // Watcher starts with the panel listener (start): that is often a guest process.
+}
+
+void brightness(uint32_t slider) {
+  const uint32_t value = slider + 1;
+  BrightnessShared* s = g_brightness_shm;
+  if (!s) {
+    // Before init_brightness (should not happen on a normal boot path).
+    pthread_mutex_lock(&g_lock);
+    if (g_brightness != value) {
+      g_brightness = value;
+      pthread_cond_broadcast(&g_cond);
+    }
+    pthread_mutex_unlock(&g_lock);
+    return;
+  }
+  const uint32_t prev = s->value.exchange(value, std::memory_order_acq_rel);
+  if (prev == value) return;
+  s->generation.fetch_add(1, std::memory_order_release);
+  shm::futex_wake_all(&s->generation);
 }
 
 void power(bool on) {

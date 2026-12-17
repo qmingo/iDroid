@@ -131,7 +131,7 @@ int set_guest_mode(const char* host_path, int fd, uint32_t mode, bool follow) {
   if (r != 0) return err(errno);
   if (S_ISLNK(st.st_mode)) return 0;  // symlink modes do not matter on Linux
   uint32_t perms = mode & 07777;
-  uint32_t host_perms = perms | (S_ISDIR(st.st_mode) ? 0700 : 0600);
+  uint32_t host_perms = (perms & 0777) | (S_ISDIR(st.st_mode) ? 0700 : 0600);
   r = fd >= 0 ? fchmod(fd, host_perms) : chmod(host_path, host_perms);
   if (r != 0) return err(errno);
   uint16_t v = static_cast<uint16_t>(perms);
@@ -148,10 +148,10 @@ int set_guest_mode(const char* host_path, int fd, uint32_t mode, bool follow) {
 constexpr const char* kOwnerAttr = "user.idroid.owner";
 constexpr const char* kFlagsAttr = "user.idroid.flags";
 
-// Files on the immutable System volume or /dev never carry user.idroid.* xattrs and are
-// always owned by root (0:0) with host permissions and flags == 0. Skipping xattr queries
-// on them avoids three getxattr syscalls per stat/getattrlist during LaunchServices and
-// dyld scans.
+// Files on the immutable System volume or /dev default to root:wheel and normally carry no
+// user.idroid.* xattrs. Set-ID firmware files are the exception: extraction records their
+// APFS owner/group so exec does not collapse a nonzero setgid group to wheel. Skipping the
+// owner query for ordinary immutable paths avoids xattr syscalls during scans.
 bool is_immutable_system_path(const char* host_path) {
   if (!host_path) return false;
   if (strncmp(host_path, "/dev/", 5) == 0 || strcmp(host_path, "/dev") == 0) return true;
@@ -163,6 +163,9 @@ bool is_immutable_system_path(const char* host_path) {
   auto match = [&](const char* prefix, size_t n) {
     return strncmp(rel, prefix, n) == 0 && (rel[n] == 0 || rel[n] == '/');
   };
+  // /usr/local holds guest-installed programs and tests. Their recorded ownership,
+  // modes and flags must remain visible even though the rest of /usr is firmware.
+  if (match("/usr/local", 10)) return false;
   return match("/System", 7) || match("/Applications", 13) || match("/usr", 4) ||
          match("/bin", 4) || match("/sbin", 5);
 }
@@ -252,6 +255,8 @@ uint32_t default_owner(const char* host_path, int fd) {
     buf[n] = 0;
     host_path = buf;
   }
+  const char* jbm = strstr(host_path, "/private/var/jb/var/mobile");
+  if (jbm && (jbm[26] == 0 || jbm[26] == '/')) return 501;
   const char* m = strstr(host_path, "/private/var/mobile");
   if (m && (m[19] == 0 || m[19] == '/')) return 501;
   const char* u = strstr(host_path, "/Users/");
@@ -335,7 +340,17 @@ void apply_guest_mode(struct ::stat& st, const char* host_path, int fd, bool fol
   }
   if (!need_owner && !need_mode) return;
   if (host_path && is_immutable_system_path(host_path)) {
-    if (need_owner) st.st_uid = st.st_gid = 0;
+    if (need_owner) {
+      st.st_uid = st.st_gid = 0;
+      if (st.st_mode & (S_ISUID | S_ISGID)) {
+        uint32_t own[2];
+        ssize_t on = getxattr(host_path, kOwnerAttr, own, sizeof own);
+        if (on == sizeof own) {
+          st.st_uid = own[0];
+          st.st_gid = own[1];
+        }
+      }
+    }
     return;
   }
   if (need_owner) {

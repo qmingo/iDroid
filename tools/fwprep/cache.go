@@ -56,7 +56,7 @@ type codePatch struct {
 	expect      []uint32
 	words       []uint32
 	sum         string // the SHA-256, in hex, of the bytes that words replaces
-	keepWithGPU bool   // stay patched even when GPU is active (not written to idroid-restore)
+	keep        bool   // made with and without a GPU: not in restoreFile, which ikernel puts back
 }
 
 func branch(from, to uint64) uint32 { return 0x14000000 | uint32(((to-from)>>2)&0x3FFFFFF) }
@@ -64,6 +64,12 @@ func branch(from, to uint64) uint32 { return 0x14000000 | uint32(((to-from)>>2)&
 // cbz64 is `cbz xN, to` at from (to within 1 MiB).
 func cbz64(from uint64, n uint32, to uint64) uint32 {
 	return 0xB4000000 | uint32(((to-from)>>2)&0x7FFFF)<<5 | n&0x1F
+}
+
+func adrpAdd(pc uint64, r uint32, addr uint64) (uint32, uint32) {
+	d := uint32((addr >> 12) - (pc >> 12))
+	return 0x90000000 | (d&3)<<29 | ((d>>2)&0x7ffff)<<5 | r,
+		0x91000000 | uint32(addr&4095)<<10 | r<<5 | r
 }
 
 // Code patches, by unslid address (a patch already made is left; expect, where given, is
@@ -206,6 +212,8 @@ var codePatches = []codePatch{
 	// class list (0x1E181BD08) to search the icon model locally.
 	{addr: 0x1C5B15168, phone: true, sum: "b0c79a243ffeb5d6ee97e482931b92dfe3b5e0f526decef9d8d7066d70e32da5",
 		words: []uint32{0xD00DE828, 0xF9468500}},
+	{addr: layeredIconPC, phone: true, sum: "cbd3a71db7e0779fa7444a14bd29b2471c807d579adf0220b5f9013ff69ca85d",
+		words: layeredIconCache()},
 }
 
 const posterPC = 0x222D56470
@@ -218,10 +226,7 @@ func posterSnapshot() []uint32 {
 	var w []uint32
 	pc := func() uint64 { return posterPC + 4*uint64(len(w)) }
 	emit := func(words ...uint32) { w = append(w, words...) }
-	addr := func(r uint32, a uint64) { // adrp + add
-		d := uint32((a >> 12) - (pc() >> 12))
-		emit(0x90000000|(d&3)<<29|((d>>2)&0x7ffff)<<5|r, 0x91000000|uint32(a&4095)<<10|r<<5|r)
-	}
+	addr := func(r uint32, a uint64) { emit(adrpAdd(pc(), r, a)) }
 	call := func(a uint64) {
 		if delta := int64(a - pc()); delta >= -1<<27 && delta < 1<<27 {
 			emit(branch(pc(), a) | 0x80000000)
@@ -244,6 +249,41 @@ func posterSnapshot() []uint32 {
 	call(0x1849505FC) // UIGraphicsEndImageContext
 	call(0x22813F3D0) // objc_release_x24
 	emit(branch(pc(), 0x222D566B4))
+	return w
+}
+
+const layeredIconPC = 0x1C2059ED8
+
+// 24B156 ISShouldSkipCacheForIcon normally excludes all ISLayeredIcon
+// images. The calendar includes the rendered date in its cache key and
+// the clock hands are drawn separately. Keep the existing exclusions for
+// Siri and other layered icons. Class, selector and type names are from
+// the iPhone cache's Objective-C metadata and constant strings.
+func layeredIconCache() []uint32 {
+	var w []uint32
+	pc := func() uint64 { return layeredIconPC + 4*uint64(len(w)) }
+	emit := func(words ...uint32) { w = append(w, words...) }
+	call := func(a uint64) { emit(branch(pc(), a) | 0x80000000) }
+
+	emit(0xAA1303E0)                                   // x19 holds the icon
+	call(0x1C81195B0)                                  // objc_opt_class
+	emit(adrpAdd(pc(), 8, 0x1EE7F8470))                // ISLayeredIcon
+	emit(0xEB08001F)                                   // cmp x0, x8
+	emit(0x54000001 | uint32((0x1C2059F38-pc())/4)<<5) // b.ne: use cache
+	emit(0xAA1303E0)
+	emit(adrpAdd(pc(), 1, 0x1F62AE070)) // typeIdentifier
+	call(0x1C8000800)                   // objc_msgSend
+	call(0x1C81194C0)                   // objc_claimAutoreleasedReturnValue
+	emit(0xAA0003F4)                    // x20 is released by the existing tail
+	emit(cbz64(pc(), 20, 0x1C2059F40))  // no type: skip cache
+	emit(adrpAdd(pc(), 2, 0x1E6F8A180)) // com.apple.application-icon.clock.base
+	call(0x1C80023B0)                   // compare:
+	emit(cbz64(pc(), 0, 0x1C2059F2C))   // equal: skip the second comparison
+	emit(0xAA1403E0)
+	emit(adrpAdd(pc(), 2, 0x1E8640E68)) // com.apple.application-icon.calendar.base
+	call(0x1C80023B0)
+	emit(0xF100001F, 0x1A9F07F5) // cmp x0, #0; cset w21, ne
+	emit(branch(pc(), 0x1C2059F44))
 	return w
 }
 
@@ -414,10 +454,8 @@ const (
 	autSppcImm     = 0xF380001F // FEAT_PAuth_LR AUTIASPPC/AUTIBSPPC #imm
 	pacSppcMask    = 0xFFFF8000
 	pacSppc        = 0xDAC18000 // FEAT_PAuth_LR PAC*SPPC/AUT*SPPC (dp1)
-	addptMask      = 0xBFE0E000
-	addpt          = 0x9A002000 // FEAT_CPA ADDPT/SUBPT Xd|SP, Xn|SP, Xm{, LSL #imm3}
+	addptMask      = 0xBFE0E000 // addpt, maddpt: the FEAT_CPA block below
 	maddptMask     = 0xFFE00000
-	maddpt         = 0x9B600000 // FEAT_CPA MADDPT/MSUBPT Xd, Xn, Xm, Xa
 	hbcMask        = 0xFF000010
 	hbcBranch      = 0x54000010 // FEAT_HBC BC.cond label
 	insnBr         = 0xD61F0000 // BLR: | 1<<21
@@ -449,7 +487,97 @@ const (
 	pacgaMask      = 0xFFE0FC00
 	pacga          = 0x9AC03000 // PACGA Xd, Xn, Xm|SP
 	udfPacga       = 0x00008000 // UDF #(1<<15 | m<<10 | n<<5 | d): PACGA for ikernel to do
+
+	// FEAT_PAuth_LR (Armv9.5), which an arm64e_x1 cache (an iPhone Duo's) has in most functions'
+	// prologue and return: the PAC instructions that take the PC as a second modifier.
+	insnPaciasp   = 0xD503233F
+	insnPacibsp   = 0xD503237F
+	insnAutiasp   = 0xD50323BF
+	insnAutibsp   = 0xD50323FF
+	insnPacia1716 = 0xD503211F
+	insnPacib1716 = 0xD503215F
+	insnAutia1716 = 0xD503219F
+	insnAutib1716 = 0xD50321DF
+	paciasppc     = 0xDAC1A3FE // PACIASPPC
+	pacibsppc     = 0xDAC1A7FE // PACIBSPPC
+	pacnbiasppc   = 0xDAC183FE // PACNBIASPPC
+	pacnbibsppc   = 0xDAC187FE // PACNBIBSPPC
+	pacia171615   = 0xDAC18BFE // PACIA171615
+	pacib171615   = 0xDAC18FFE // PACIB171615
+	autia171615   = 0xDAC1BBFE // AUTIA171615
+	autib171615   = 0xDAC1BFFE // AUTIB171615
+	pcLabelMask   = 0xFFE0001F
+	autiasppc     = 0xF380001F // AUTIASPPC label (imm16 in bits 20:5)
+	autibsppc     = 0xF3A0001F // AUTIBSPPC label
+	retaasppc     = 0x5500001F // RETAASPPC label
+	retabsppc     = 0x5520001F // RETABSPPC label
+	pcRegAuthMask = 0xFFFFFC1F
+	autiasppcr    = 0xDAC1901E // AUTIASPPCR Xn
+	autibsppcr    = 0xDAC1941E // AUTIBSPPCR Xn
+	pcRegRetMask  = 0xFFFFFFE0
+	retaasppcr    = 0xD65F0BE0 // RETAASPPCR Xm (Xm = 31: RETAA)
+	retabsppcr    = 0xD65F0FE0 // RETABSPPCR Xm (Xm = 31: RETAB)
+
+	// FEAT_CPA (Armv9.5), the checked pointer arithmetic of an arm64e_x1 cache.
+	ptArithMask = 0xFFE0E000
+	addpt       = 0x9A002000 // ADDPT Xd|SP, Xn|SP, Xm, LSL #imm3
+	subpt       = 0xDA002000 // SUBPT Xd|SP, Xn|SP, Xm, LSL #imm3
+	ptMulMask   = 0xFFE00000
+	maddpt      = 0x9B600000 // MADDPT/MSUBPT Xd, Xn, Xm, Xa (o0 in bit 15)
+	addExtUxtx  = 0x8B206000 // ADD Xd|SP, Xn|SP, Xm, UXTX #imm3 (0..4)
+	addShifted  = 0x8B000000 // ADD Xd, Xn, Xm, LSL #imm6
+	maddBase    = 0x9B000000 // MADD/MSUB Xd, Xn, Xm, Xa
 )
+
+// plainPcPauth is the Armv8.3 form of an Armv9.5 PAuth_LR instruction w, or 0 where w is none.
+// The signature only has to agree with its check, so the second modifier, the PC, is dropped
+// from both alike: what signs with SP and the PC becomes what signs with SP. The returns
+// become RET, as RETAA and RETAB do in plainPauth.
+func plainPcPauth(w uint32) uint32 {
+	switch {
+	case w == paciasppc || w == pacnbiasppc:
+		return insnPaciasp
+	case w == pacibsppc || w == pacnbibsppc:
+		return insnPacibsp
+	case w == pacia171615:
+		return insnPacia1716
+	case w == pacib171615:
+		return insnPacib1716
+	case w == autia171615:
+		return insnAutia1716
+	case w == autib171615:
+		return insnAutib1716
+	case w&pcLabelMask == autiasppc, w&pcRegAuthMask == autiasppcr:
+		return insnAutiasp
+	case w&pcLabelMask == autibsppc, w&pcRegAuthMask == autibsppcr:
+		return insnAutibsp
+	case w&pcLabelMask == retaasppc, w&pcLabelMask == retabsppc,
+		w&pcRegRetMask == retaasppcr && w != insnRetaa, w&pcRegRetMask == retabsppcr && w != insnRetab:
+		return insnRet
+	}
+	return 0
+}
+
+// plainCpa is the plain arithmetic of an Armv9.5 checked pointer instruction w, or 0 where w is
+// none or has no one-instruction form. Without the check enabled ADDPT is an ADD: with a shift of
+// up to 4 the extended-register ADD (which takes SP, as ADDPT does), beyond it the shifted one
+// where neither register is SP. MADDPT and MSUBPT are MADD and MSUB.
+func plainCpa(w uint32) uint32 {
+	switch {
+	case w&ptArithMask == addpt, w&ptArithMask == subpt:
+		sub := w & (1 << 30)
+		rm, imm3, rn, rd := (w>>16)&0x1F, (w>>10)&7, (w>>5)&0x1F, w&0x1F
+		if imm3 <= 4 {
+			return addExtUxtx | sub | rm<<16 | imm3<<10 | rn<<5 | rd
+		}
+		if rn != 31 && rd != 31 {
+			return addShifted | sub | rm<<16 | imm3<<10 | rn<<5 | rd
+		}
+	case w&ptMulMask == maddpt:
+		return maddBase | w&^ptMulMask
+	}
+	return 0
+}
 
 // emptySlotCheck is what the word at off becomes on a host without LSE2, or 0 where it stays.
 // A method cache's entry is 16 bytes, the method's address and its selector. libobjc fills an
@@ -632,6 +760,12 @@ func rewriteImage(b []byte, m mapping, h uint64, o Options) int {
 			for off := from; off+4 <= from+ssize; off += 4 {
 				w := le.Uint32(b[off:])
 				p := plainPauth(w)
+				if p == 0 {
+					p = plainPcPauth(w)
+				}
+				if p == 0 {
+					p = plainCpa(w)
+				}
 				if p == 0 && o.NoPauth && w&xpacdMask == xpaci {
 					p = insnNop
 				}
@@ -690,37 +824,59 @@ var watchCodePatches = []codePatch{
 	// anyway.
 	{addr: 0x1C3C03CFC, expect: []uint32{0xD503237F}, words: []uint32{0xD65F03C0}},
 }
-
-// QuartzCore patches for iOS 27.2.1 (24B91034, iPhone19,4).
-// rewriteCode lowers PACIBSPPC at 0x18428D57C to NOP before applyCodePatches runs, so the
-// saved restore word for GPU boots is also NOP (safe on Armv9.2 hosts without FEAT_PAuth_LR).
+// The phone's codePatches for the iPhone Duo's cache: iOS 27.2.1 (24B91034, iPhone19,4), its
+// own build for arm64e_x1, with the same functions at other addresses (the cache's local symbols
+// name them; Context::add_surface is track_surface in this build). Its words at the window
+// server's two are those rewriteCode left (PACIBSP for PACIBSPPC). Kept beside the cache, as
+// a watch's are, and put back by ikernel where the GPU's host runs.
 var duoCodePatches = []codePatch{
-	{addr: 0x18428D57C, expect: []uint32{insnNop}, words: []uint32{branch(0x18428D57C, 0x1845F3BCC)}},
-	{addr: 0x18463BC0C, words: []uint32{0xD2800000, 0xD65F03C0}},
+	// The window server's two (windowServerPatches counts them): AccelServer::renderer() to
+	// Server::sw_renderer(), CAMetalContextCreate() returns NULL.
+	{addr: 0x18428D57C, expect: []uint32{0xD503237F}, words: []uint32{branch(0x18428D57C, 0x1845F3BCC)}},
+	{addr: 0x18463BC0C, expect: []uint32{0xD503237F, 0xA9BE4FF4}, words: []uint32{0xD2800000, 0xD65F03C0}},
+	// PencilKit: +[PKMetalResourceHandler sharedResourceHandlerWithDevice:] returns nil for a
+	// nil device (cbz x1 to -[PKSelectionView editingInteractionConfiguration]: mov x0, #0; ret).
+	{addr: 0x1CA1D8D0C, expect: []uint32{0xD503237F}, words: []uint32{cbz64(0x1CA1D8D0C, 1, 0x1CA210820)}},
+	// CA::OGL::Context::push_surface: the not-found branch tracks the surface (track_surface)
+	// and goes on as found.
+	{addr: 0x1842DA820, sum: "bfff5b033a094171170d69fe4582270ce990d598bb40c2d301fa97e73ea444d7",
+		words: []uint32{0xAA1503E0, 0xAA1403E1, 0x9402945A, branch(0x1842DA82C, 0x1842DA858)}},
+	// NeutrinoCore: -[NUDevice_iOS _newRendererWithOptions:error:]'s failing branch returns
+	// [[NUSoftwareRenderer alloc] initWithOptions:] (the class from the superref at 0x1E16A0C38,
+	// objc_alloc's stub at 0x1C0120C50, initWithOptions:'s at 0x1C006BB00), then the Metal tail.
+	{addr: 0x1BF0DED48, sum: "2ef9afc3592f5a6e7b0d8f9adecbf0b7ad899f0e55e20074afb3b8012e1b44d9",
+		words: []uint32{0xD0112E08, 0xF9461D00, 0x944107C0, 0xAA1303E2, 0x943E336A, branch(0x1BF0DED5C, 0x1BF0DED24)}},
+	// CoreImage: -[CIContext initWithOptions:] makes the CPU context (internalSWContextWithOptions:'s
+	// stub, 0x1A8058D90, beside the GL one's), and keeps on without Metal.
+	{addr: 0x1A54011C0, sum: "d816098026ea731d28657cd5b8cebad25676a78f29c7ec8379b714f80f2da79f",
+		words: []uint32{0x94B15EF4}},
+	{addr: 0x1A5401018, sum: "e6e0c83a03401f664e9075aeed341daf28fddc1292b8a5d2bb47827196dc7c65",
+		words: []uint32{0xD503201F}},
+
+	// ---- iDroid/Fold6 additions (kept from our duo-2 bring-up) ----
 	// -[CASecureIndicatorLayer _copyRenderLayer:layerFlags:commitFlags:]: Android has no
 	// Exclaves secure indicator table, so indicator_id_from_name(@"Camera") raises
 	// CASecureIndicatorLayerInvalidName and crash-loops SpringBoard. Return NULL (skip layer)
 	// in both CPU and GPU modes.
-	{addr: 0x1843E42B4, expect: []uint32{insnNop}, words: []uint32{0xD2800000, 0xD65F03C0}, keepWithGPU: true},
-	// -[SBWindowSceneAuxiliaryContentController ...]: in single-display virtualization on
-	// iPhone19,4 (V68AP), the fullscreen transparent SBWindowSceneAuxiliaryContentWindow
-	// is created with alpha=0 and setHidden:NO (0x2252649C8) above HomeScreen, and never
-	// transitions to passthrough, absorbing all touches before they reach SBHomeScreenWindow.
-	// Keep it hidden on creation (mov w2, #1 -> setHidden:YES) and force w2=0 (touch
-	// passthrough) on updates in both CPU and GPU modes.
-	{addr: 0x2252649C8, expect: []uint32{0x52800002}, words: []uint32{0x52800022}, keepWithGPU: true},
-	{addr: 0x225264FC4, expect: []uint32{0x52000282}, words: []uint32{0x52800002}, keepWithGPU: true},
-	{addr: 0x225264FD0, expect: []uint32{0x52000282}, words: []uint32{0x52800002}, keepWithGPU: true},
+	{addr: 0x1843E42B4, expect: []uint32{0xD503237F}, words: []uint32{0xD2800000, 0xD65F03C0}, keep: true},
+	// -[SBWindowSceneAuxiliaryContentController ...]: the fullscreen transparent
+	// SBWindowSceneAuxiliaryContentWindow is created with alpha=0 and setHidden:NO
+	// (0x2252649C8) above HomeScreen, and never transitions to passthrough, absorbing all
+	// touches before they reach SBHomeScreenWindow. Keep it hidden on creation
+	// (mov w2, #1 -> setHidden:YES) and force w2=0 (touch passthrough) on updates in both
+	// CPU and GPU modes.
+	{addr: 0x2252649C8, expect: []uint32{0x52800002}, words: []uint32{0x52800022}, keep: true},
+	{addr: 0x225264FC4, expect: []uint32{0x52000282}, words: []uint32{0x52800002}, keep: true},
+	{addr: 0x225264FD0, expect: []uint32{0x52000282}, words: []uint32{0x52800002}, keep: true},
 	// CoreMotion: +[CMAngleManager isAvailable]'s shared tail. Its answer comes from a
-	// per-device availability UUID whose hinge bit the SPU sensor stack fills in, and the
-	// Fold6 has no SPU hinge hardware: CLSPUHIDDriverInterface never attaches to the
-	// hinge-angle service (backboardd logs kIOReturnUnsupported), so the answer is 0. With
-	// it SpringBoard's MagicPose gate ([CMAngleManager isAvailable] &&
-	// [CMMagicPoseManager isAvailable] && alwaysConnectedIdentities.count > 1) never opens,
-	// and the cover display is backlit off as an unused second display. Only hinge-driven
-	// code consults the answer; the fold state itself still flows through the DeviceState
-	// reports the kernel answers. In both CPU and GPU modes.
-	{addr: 0x1A785EAD8, expect: []uint32{0xA9BF7BFD}, words: []uint32{0x52800020, 0xD65F03C0}, keepWithGPU: true},
+	// per-device availability UUID whose hinge bit the SPU sensor stack fills in, and a
+	// Fold6 host has no SPU hinge hardware, so the answer is 0. With it SpringBoard's
+	// MagicPose gate ([CMAngleManager isAvailable] && [CMMagicPoseManager isAvailable] &&
+	// alwaysConnectedIdentities.count > 1) never opens, and the cover display is backlit
+	// off as an unused second display. Only hinge-driven code consults the answer; the fold
+	// state itself still flows through the DeviceState reports the kernel answers. In both
+	// CPU and GPU modes.
+	{addr: 0x1A785EAD8, expect: []uint32{0xA9BF7BFD}, words: []uint32{0x52800020, 0xD65F03C0}, keep: true},
 }
 
 // macOS 27.2.1 (26B131, MacBookAir10,1): libsystem_malloc's xzone pointer-range reservation
@@ -736,8 +892,8 @@ var macCodePatches = []codePatch{
 // every other cache gets codePatches, which fail on a cache they were not made for.
 var patchesByCache = map[string][]codePatch{
 	"5d2c3c24243038ad87c8de1e45cab89c": watchCodePatches,
-	"fc6d6d5139133c879f9daff2afe3e936": duoCodePatches,
 	"c208f2eb29b03d9eba5645fd90e37b16": macCodePatches,
+	"fc6d6d5139133c879f9daff2afe3e936": duoCodePatches,
 }
 
 // Caches whose own patches are CPU-only GPU disables that ikernel restores when a GPU is
@@ -745,16 +901,6 @@ var patchesByCache = map[string][]codePatch{
 var restoreForGPUByCache = map[string]bool{
 	"5d2c3c24243038ad87c8de1e45cab89c": true,
 	"fc6d6d5139133c879f9daff2afe3e936": true,
-}
-
-func mainCacheFile(dir string) string {
-	for _, name := range []string{"dyld_shared_cache_arm64e", "dyld_shared_cache_arm64e_x1"} {
-		p := filepath.Join(dir, name)
-		if _, err := os.Stat(p); err == nil {
-			return p
-		}
-	}
-	return filepath.Join(dir, "dyld_shared_cache_arm64e")
 }
 
 // selectCodePatches chooses the patches for the cache in dir, for the calls that follow.
@@ -1055,7 +1201,7 @@ func applyCodePatches(b []byte) (int, error) {
 	replaced.Lock()
 	for _, l := range todo {
 		for i, w := range l.p.words {
-			if replaced.uuid != "" && !l.p.keepWithGPU {
+			if replaced.uuid != "" && !l.p.keep {
 				replaced.words[l.p.addr+uint64(i)*4] = le.Uint32(b[l.off+uint64(i)*4:])
 			}
 			le.PutUint32(b[l.off+uint64(i)*4:], w)
@@ -1138,6 +1284,9 @@ func prepareCache(dir string, o Options, progress func(done, total int)) error {
 	sort.Strings(all)
 	var files []string
 	for _, p := range all {
+		if filepath.Base(p) == islandFile {
+			continue
+		}
 		if discardCacheFile(filepath.Base(p)) {
 			if err := os.Remove(p); err != nil {
 				return err
@@ -1177,6 +1326,9 @@ func prepareCache(dir string, o Options, progress func(done, total int)) error {
 	wg.Wait()
 	if failure != nil {
 		return failure
+	}
+	if err := islandCSSC(dir); err != nil {
+		return err
 	}
 	return saveRestoreFiles(dir)
 }
@@ -1274,6 +1426,9 @@ func patchCache(dir string) error {
 			return fmt.Errorf("%s: %w", filepath.Base(p), err)
 		}
 	}
+	if err := islandCSSC(dir); err != nil {
+		return err
+	}
 	return saveRestoreFiles(dir)
 }
 
@@ -1281,8 +1436,9 @@ func patchCache(dir string) error {
 // (`fwprep job`): the cache's files are patched in place, as `cache -patch-only` does, once for
 // each version of the list (a patch already made is left). The Data volume is not touched.
 const (
-	watchCachePatchVersion = "2\n"               // 1: the empty face gallery; 2: appsRestoreFile
-	phoneCachePatchVersion = "phone-7-library\n" // 1: display gamut; 2: display query retry budget (also iPad); 3: ChronoServices PNG icons; 4: snapshots' gamut; 5: also iPad; 6: SpringBoard snapshot; 7: App Library search
+	watchCachePatchVersion = "2\n"       // 1: the empty face gallery; 2: appsRestoreFile
+	phoneCachePatchVersion = "phone-8\n" // 1: display gamut; 2: display query retry budget (also iPad); 3: ChronoServices PNG icons; 4: snapshots' gamut; 5: also iPad; 6: SpringBoard snapshot; 7: App Library search; 8: Clock and Calendar bases
+	duoCachePatchVersion   = "duo-3\n"   // 1: an iPhone Duo's (arm64e_x1 cache); 3: iDroid/Fold6 additions (CASecureIndicator, SBWindowSceneAuxiliary passthrough, CMAngleManager)
 )
 
 func refreshCachePatches(root string) error {
@@ -1297,13 +1453,16 @@ func refreshCachePatches(root string) error {
 	for _, rel := range []string{"private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld",
 		"System/Library/Caches/com.apple.dyld"} {
 		d := filepath.Join(root, rel)
-		if _, err := os.Stat(filepath.Join(d, "dyld_shared_cache_arm64e")); err == nil {
+		if fileExists(mainCacheFile(d)) {
 			dir = d
 			break
 		}
 	}
 	if dir == "" {
 		return nil // no cache yet: an install prepares it with this list
+	}
+	if strings.HasSuffix(mainCacheFile(dir), "_x1") {
+		version = duoCachePatchVersion // an iPhone Duo's (arm64e_x1)
 	}
 	stamp := filepath.Join(root, "System/Library/Caches/idroid/cache-patches.version")
 	if b, err := os.ReadFile(stamp); err == nil && string(b) == version {
@@ -1430,51 +1589,7 @@ func imageAddresses(main string, names []string) ([]uint64, error) {
 	return at, err
 }
 
-const duoCachePatchVersion = "duo-2\n" // duo-1: SBWindowSceneAuxiliaryContentWindow touch passthrough; duo-2: rebuild LS cache after kern.grade_cputype
-
-func refreshDuoCachePatches(root string) error {
-	var dir string
-	for _, rel := range []string{
-		"System/Cryptexes/OS/System/Library/Caches/com.apple.dyld",
-		"System/Library/Caches/com.apple.dyld",
-	} {
-		cand := filepath.Join(root, rel)
-		if _, err := os.Stat(filepath.Join(cand, "dyld_shared_cache_arm64e_x1")); err == nil {
-			dir = cand
-			break
-		}
-	}
-	if dir == "" {
-		return nil // not a Duo cache (or cache not prepared yet)
-	}
-	stamp := filepath.Join(root, "System/Library/Caches/idroid/cache-patches.version")
-	if b, err := os.ReadFile(stamp); err == nil && string(b) == duoCachePatchVersion {
-		return nil
-	}
-	if err := patchCache(dir); err != nil {
-		return err
-	}
-	// Earlier ikernel builds lacked kern.grade_cputype, causing InstalledContentLibrary
-	// to mark every arm64e.x1 system app as CompatibilityState=2 (32-bit deprecated) in
-	// the LaunchServices store. Drop the stale caches once so installd/lsd re-scan them.
-	for _, pat := range []string{
-		filepath.Join(root, "private/var/mobile/Containers/Data/InternalDaemon/*/Library/Caches/*.csstore"),
-		filepath.Join(root, "private/var/containers/Data/System/*/Library/Caches/*.csstore"),
-		filepath.Join(root, "private/var/installd/Library/MobileInstallation/LastBuildInfo.plist"),
-	} {
-		if matches, _ := filepath.Glob(pat); len(matches) > 0 {
-			for _, m := range matches {
-				_ = os.Remove(m)
-			}
-		}
-	}
-	if err := os.MkdirAll(filepath.Dir(stamp), 0o755); err != nil {
-		return err
-	}
-	return writeFileAtomic(stamp, []byte(duoCachePatchVersion))
-}
-
-const macCachePatchVersion = "mac-3\n" // mac-1: libmalloc fallback; mac-2: .resolve/33, umask perms, 8-bit FB, LaunchAgents prune; mac-3: HW cursor (CAUseSWCursor=false)
+const macCachePatchVersion = "mac-4\n" // mac-1: libmalloc fallback; mac-2: .resolve/33, umask perms, 8-bit FB, LaunchAgents prune; mac-3: HW cursor (CAUseSWCursor=false); mac-4: admin group darwin
 
 func refreshMacCachePatches(root string) error {
 	if !isMac(root) {
@@ -1514,7 +1629,25 @@ func refreshMacCachePatches(root string) error {
 // system has them (APFS: only the blocks the preparation changes take space), for
 // prepareCache to prepare: the main file and its subcaches, not the symbols, the atlas or
 // what other tools leave beside them (ipsw's .a2s).
-var cacheFileName = regexp.MustCompile(`^dyld_shared_cache_arm64e(_x[0-9]+)?(\.[0-9]+(\.dyld[a-z]+)?)?$`)
+var cacheFileName = regexp.MustCompile(`^dyld_shared_cache_arm64e(_x1)?(\.[0-9]+(\.dyld[a-z]+)?)?$`)
+
+// mainCacheFile is the path of the cache's main file in dir: dyld_shared_cache_arm64e, or
+// dyld_shared_cache_arm64e_x1 where the firmware is built for arm64e_x1 (an iPhone Duo's,
+// whose code has Armv9.5's PAuth_LR, CPA and CSSC) and has no plain arm64e cache.
+func mainCacheFile(dir string) string {
+	p := filepath.Join(dir, "dyld_shared_cache_arm64e")
+	if _, err := os.Stat(p); err != nil {
+		if x1 := p + "_x1"; fileExists(x1) {
+			return x1
+		}
+	}
+	return p
+}
+
+func fileExists(p string) bool {
+	_, err := os.Stat(p)
+	return err == nil
+}
 
 func cloneCache(src, dir string) error {
 	all, err := filepath.Glob(filepath.Join(src, "dyld_shared_cache_arm64e*"))
@@ -1525,6 +1658,10 @@ func cloneCache(src, dir string) error {
 		return fmt.Errorf("no dyld_shared_cache_arm64e* in %s", src)
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	// The islands were made for the files replaced here: the new ones' branches go to none yet.
+	if err := os.Remove(filepath.Join(dir, islandFile)); err != nil && !os.IsNotExist(err) {
 		return err
 	}
 	for _, p := range all {

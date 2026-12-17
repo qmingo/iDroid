@@ -20,6 +20,7 @@ A frame crosses the host in stages, each on a thread that wakes for it:
 | `m2v-submit`, `m2v-complete` | the library's submissions and their completions |
 | `gpu-service` | the host's own service thread (the accelerator's interrupt work) |
 | `display-link` | the display relay's |
+| `gpu-client-*` | guest client connection threads |
 
 The library's background shader compile pool shares the window thread's prefix
 (`reims-vgpu.grap…`), so the names are matched as a list, not as a prefix of the process.
@@ -27,13 +28,21 @@ A frame's threads are placed:
 
 - once as the host starts, after the device is up (`perf_.apply_placement()` in `start`, which
   runs once, before the listener accepts its first connection);
-- once for `gpu-service`, as that thread starts;
-- and then on every `QueueCreate` that succeeds, which bursts when the guest's renderer starts.
+- once for `gpu-service`, as that thread starts: it is placed directly after the rename,
+  independent of the scan's 500 ms wait, so a startup scan that saw the thread before it was named
+  cannot leave it unplaced;
+- once for each `gpu-client-*` thread immediately on spawn (`perf_.boost_tid()`), so burst-spawned
+  guest client threads run on performance cores right away;
+- on every `QueueCreate` that succeeds, which bursts when the guest's renderer starts;
+- and periodically during `present()` (every 2 s, or immediately once the 500 ms cooldown elapses
+  when a throttled `apply_placement()` recorded a pending scan).
 
 The scan over `/proc/self/task` is what costs: a phone takes a few milliseconds to walk it, and
 a burst of queue creations would pay that per queue for the same answer. So a full scan waits
-500 ms after the last, the first always scans, and a thread that has taken the placement is not
-asked again unless its TID now names a different thread.
+500 ms after the last (unless `Cpus_allowed_list` / online CPUs changed), records a pending scan
+flag when throttled so the next eligible trigger completes it, and checks each boosted thread's
+current affinity mask (`sched_getaffinity`) so any thread whose affinity drifted after an Android
+background-to-foreground cpuset reset is re-pinned.
 
 ## Reading the clusters
 
@@ -52,15 +61,23 @@ cluster). Two things about that reading decide whether a placement happens at al
   CPU goes offline. A symmetric CPU has no P set, and neither has a CPU whose one faster cluster
   is offline.
 
-The thresholds come from the speeds alone, once the clusters that may run are known:
+The thresholds come from the full hardware `cpufreq` policies first, before intersecting the
+resulting performance-core set with the CPUs that may run (`allowed`):
 
 | Condition | Reading |
 | --- | --- |
-| one cluster may run | no big.LITTLE: a thread runs as fast wherever the kernel puts it |
-| the top speed is within a tenth of the slowest | a symmetric CPU (a tenth is the widest spread one cluster's own turbo bins have) |
-| a cluster within a twentieth of the slowest | an efficiency cluster, left to the guest's own work |
-| the rest | the performance cores, and where the frame threads are pinned |
+| one hardware cluster (or only efficiency CPUs allowed) | no big.LITTLE: a thread runs as fast wherever the kernel puts it |
+| the hardware top speed is within a tenth of the hardware slowest | a symmetric CPU (a tenth is the widest spread one cluster's own turbo bins have) |
+| a hardware cluster within a twentieth of the hardware slowest | an efficiency cluster, left to the guest's own work |
+| the remaining hardware clusters, intersected with `allowed` | the performance cores, and where the frame threads are pinned |
 | fewer than four of them | no pin: the stages wake together, and a set of two or three has them wait for each other |
+
+Classifying efficiency clusters against the full hardware topology prevents a narrowed Android
+cpuset (which commonly excludes the efficiency cores) from reclassifying a mid-tier performance
+cluster as an efficiency cluster. `GpuPerf` also re-evaluates `Cpus_allowed_list` and
+`/sys/devices/system/cpu/online` dynamically rather than latching a single startup plan, clearing
+cached placement state and repairing affinity masks whenever the allowed CPU set changes or a
+thread's affinity drifts after a background-to-foreground cpuset reset.
 
 ## What a Snapdragon 8s Gen 4 says
 
@@ -79,14 +96,36 @@ gpu-host: the CPU placement: the P set is 6 of the 8 CPUs that may run (2035 to 
 the frame threads get nice -8 on cpu 0-5
 ```
 
-with the 2.02 GHz cluster offline (Android sometimes narrows an app's cpuset, and the two
-slowest cores are the first to go) the 2.8 GHz cluster becomes the slowest that may run, and
-the P set is the four cores above it:
+With the 2.02 GHz cluster excluded by Android's cpuset (`0-5` allowed), full-topology
+classification still identifies the 2.035 GHz cluster as the efficiency tier and keeps all six
+performance cores (`0-5`):
 
 ```
-gpu-host: the CPU placement: the P set is 4 of the 6 CPUs that may run (2800 to 3210 MHz);
-the frame threads get nice -8 on cpu 0-3
+gpu-host: the CPU placement: the P set is 6 of the 6 CPUs that may run (2035 to 3210 MHz);
+the frame threads get nice -8 on cpu 0-5
 ```
+
+## What an Exynos 2400e says
+
+Samsung's Exynos 2400e (`s5e9945`, e.g. Galaxy S24 FE / SM-S731N) has ten cores across four
+`cpufreq` policies: four Cortex-A520 efficiency cores at 1.959 GHz (`0-3`), three Cortex-A720 at
+2.592 GHz (`4-6`), two Cortex-A720 at 2.900 GHz (`7-8`), and one Cortex-X4 prime core at
+3.110 GHz (`9`; 3.207 GHz on Exynos 2400).
+
+With all ten cores allowed, the four 1.959 GHz A520s are classified as the efficiency cluster and
+the six faster cores (`4-9`) form the P set:
+
+```
+gpu-host: the CPU placement: the P set is 6 of the 10 CPUs that may run (1959 to 3110 MHz);
+the frame threads get nice -8 on cpu 4-9
+```
+
+When Android narrows the foreground cpuset to exclude the four 1.959 GHz cores (`4-9` allowed),
+classifying against the full hardware policies keeps all six performance cores (`4-9`) instead of
+reclassifying the three 2.592 GHz A720s as efficiency cores (which would leave only three cores
+`7-9` and disable pinning). If Android temporarily cages the process to the background cpuset
+(`0-3`), pinning pauses and then automatically resumes — repairing every frame thread's affinity
+mask — as soon as the foreground cpuset is restored.
 
 The test's arrangement names each cluster's CPUs low to high, with the prime core on CPU 0, so
 the numbers above are the CPUs of that arrangement. A phone may name them otherwise, and the

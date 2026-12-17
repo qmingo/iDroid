@@ -9,4 +9,8 @@
     <string name="phone_match_screen">适配当前屏幕 · 宽 %1$d 点（%2$s）</string>
     <string name="phone_next_boot">已保存。在安卓应用设置中强行停止 iDroid，再重新打开即可生效。默认宽度为 390 点，倍率为 3×。</string>
     <string name="phone_quality_auto">自动 · 启动时安卓处于省电模式用 2×，否则用 3×</string>
+    <string name="duo_panel">屏幕</string>
+    <string name="duo_panel_auto">跟随屏幕 · 折叠时用外屏，展开时用内屏</string>
+    <string name="duo_panel_outer">外屏</string>
+    <string name="duo_panel_inner">内屏</string>
 </resources>

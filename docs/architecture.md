@@ -140,8 +140,10 @@ and the phone's code patches (chosen by the cache's UUID; the functions are the 
   tree's `backlight` node where the node has an LCD's current table, with the brightness
   range and calibration from the tree's own product values. The phone publishes the same
   virtual control on its OLED panel so CoreBrightness can track the slider. The last word
-  of IDPW carries its 16.16 position plus one (zero means unavailable). An opt-in setting
-  applies it to the iDroid window only, leaving Android system brightness alone.
+  of IDPW carries its 16.16 position plus one (zero means unavailable). Guest IOKit
+  `set_properties` runs in forked children, so the published value lives in shm; the
+  process that serves the panel link copies it for IDPW. An opt-in setting applies it to
+  the iDroid window only, leaving Android system brightness alone.
 
 From the shell, boot an iPad's root with `ikernel` itself, as the app does:
 
@@ -202,7 +204,7 @@ benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep
   right edge is Android's for this, so an iOS app's own swipe from that edge (Safari's
   forward) does not reach it.
   macOS uses native touchscreen input by default, including app-supported multi-finger
-  gestures. **Settings → macOS touch input** can switch to **Trackpad** without rebooting.
+  gestures. **Settings → Navigation and input → macOS touch input** can switch to **Trackpad** without rebooting.
   When macOS is shown on an external display, the device running the app acts as a trackpad
   regardless of this setting.
 - **Motion sensors (`MotionSensors.java`).** Android's accelerometer, gyroscope and
@@ -279,7 +281,8 @@ the app's network access:
 - The optional `idroid-dns` daemon uses Android's resolver for IPv4 lookups. It answers
   `Network.framework` on `com.apple.dnssd.service`. For libc's `getaddrinfo`, it answers
   `mDNSResponder` on the guest's private UDP port `127.0.0.1:53`. It starts at boot so a
-  libc lookup can be the first request.
+  libc lookup can be the first request. If the private UDP listener fails to start,
+  the daemon retries it every 10 seconds while continuing to serve DNS-SD over XPC.
 - Once that socket is listening, the daemon publishes `en0`'s IPv4 and DNS service keys
   in configd's store. Its entitlement allows writes to those two keys. With a gateway,
   configd can select the primary service. On a direct route, the daemon publishes a

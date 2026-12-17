@@ -208,6 +208,11 @@
     <string name="stop_on_remove">Matikan iOS saat digeser keluar</string>
     <string name="stop_on_remove_detail">Menghapus iPhone dari aplikasi terbaru Android mengakhiri sesi. Data yang belum disimpan bisa hilang. Kembali ke layar utama tetap menjalankan iOS.</string>
     <string name="settings_pip_off">Pindahkan %1$s ke latar belakang saat Anda kembali ke layar utama Android</string>
+    <string name="settings_island">Potongan atas</string>
+    <string name="settings_island_off">Nonaktif</string>
+    <string name="settings_island_island">Dynamic Island</string>
+    <string name="settings_island_notch">Notch</string>
+    <string name="settings_island_note">Hanya tampilan: menggambar notch atau Dynamic Island di atas panel. Area aman dan interaksi island tamu tidak berubah.</string>
     <string name="settings_watch_charger">Jam di pengisi daya</string>
     <string name="settings_watch_charger_on">Mengisi daya bersama ponsel ini, dan menampilkan Mode Nakas saat dibiarkan</string>
     <string name="settings_watch_charger_off">Di pergelangan tangan, berjalan dengan baterainya sendiri</string>
@@ -261,7 +266,6 @@
     <string name="logs_text_detail">Jika unggahan ZIP gagal, tinjau detail perangkat dan cuplikan log. Hapus informasi pribadi sebelum berbagi.</string>
     <string name="logs_collecting">Mengumpulkan log…</string>
     <string name="logs_failed">Tidak dapat mengumpulkan log: %1$s</string>
-    <string name="settings_about">Tentang</string>
     <string name="settings_licenses">Lisensi</string>
     <string name="about_body">iDroid menjalankan sistem iPhone, yaitu iOS, di dalam aplikasi Android, langsung di prosesor perangkat ini.</string>
     <string name="about_site">Situs web</string>

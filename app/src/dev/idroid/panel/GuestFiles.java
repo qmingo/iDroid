@@ -29,7 +29,7 @@ final class GuestFiles {
 
     private GuestFiles() { }
 
-    static void install(Context c, File root, boolean enableCamera) {
+    static void install(Context c, File root, boolean enableCamera, boolean enableSileo) {
         Device device = Device.current(c);
         if (device == Device.MAC) {
             copyCached(c, "assets/audio-mac/iDroidAudio.driver/", new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"));
@@ -54,6 +54,12 @@ final class GuestFiles {
         timeZone(root, device);
         registry(c, root);
         if (enableCamera) camera(c, root);
+        try {
+            SileoBootstrap.installOrRefresh(
+                    new File(c.getApplicationInfo().sourceDir), root, enableSileo, GuestFiles::setGuestMode);
+        } catch (IOException e) {
+            Log.w(TAG, "cannot prepare rootless bootstrap", e);
+        }
     }
 
     private static void camera(Context c, File root) {
@@ -80,7 +86,7 @@ final class GuestFiles {
                     new File(staging, "ISP.mediacapture").getPath(), inventory.getPath())
                     .redirectErrorStream(true)
                     .redirectOutput(new File(c.getFilesDir(), "fwprep-camera.log")).start();
-            if (!p.waitFor(30, java.util.concurrent.TimeUnit.SECONDS)) {
+            if (!BootWait.exited(p, 30)) {
                 p.destroyForcibly();
                 Log.w(TAG, "Camera preparation timed out");
             } else if (p.exitValue() != 0) Log.w(TAG, "Camera preparation failed (files/fwprep-camera.log)");
@@ -147,7 +153,7 @@ final class GuestFiles {
                     .redirectErrorStream(true)
                     .redirectOutput(new File(root.getParentFile(), "fwprep-registry.log"))
                     .start();
-            if (!p.waitFor(30, java.util.concurrent.TimeUnit.SECONDS)) p.destroy();
+            if (!BootWait.exited(p, 30)) p.destroy();
             else if (p.exitValue() != 0) Log.w(TAG, "fwprep registry failed (files/fwprep-registry.log)");
         } catch (IOException e) {
             Log.w(TAG, "cannot make the registry again", e);
@@ -203,12 +209,38 @@ final class GuestFiles {
                     .redirectErrorStream(true)
                     .redirectOutput(new File(root.getParentFile(), "fwprep-job.log"))
                     .start();
-            if (!p.waitFor(30, java.util.concurrent.TimeUnit.SECONDS)) p.destroy();
+            if (!BootWait.exited(p, 30)) p.destroy();
             else if (p.exitValue() != 0) Log.w(TAG, "fwprep job failed (files/fwprep-job.log)");
         } catch (IOException e) {
             Log.w(TAG, "cannot register guest daemons", e);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
+        }
+    }
+
+    /**
+     * Applies host owner-writable permissions while persisting restrictive guest modes (e.g. 0440
+     * read-only configuration files) in user.idroid.mode, matching kernel/darwin.cpp.
+     */
+    static void setGuestMode(File f, int mode, boolean directory) throws IOException {
+        int guestPerms = mode & 07777;
+        int hostPerms = (guestPerms & 0777) | (directory ? 0700 : 0600);
+        chmod(f, hostPerms);
+        try {
+            if (guestPerms != hostPerms) {
+                byte[] raw = new byte[] {
+                    (byte) (guestPerms & 0xff),
+                    (byte) ((guestPerms >> 8) & 0xff),
+                };
+                android.system.Os.setxattr(f.getPath(), "user.idroid.mode", raw, 0);
+            } else {
+                try {
+                    android.system.Os.removexattr(f.getPath(), "user.idroid.mode");
+                } catch (android.system.ErrnoException ignored) {
+                }
+            }
+        } catch (android.system.ErrnoException e) {
+            throw new IOException("setxattr user.idroid.mode " + Integer.toOctalString(guestPerms) + " " + f, e);
         }
     }
 

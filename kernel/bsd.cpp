@@ -28,6 +28,7 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <new>
 #include <utility>
 #include <vector>
 
@@ -46,7 +47,9 @@
 #include "darwin.h"
 #include "download.h"
 #include "loader.h"
+#include "lock.h"
 #include "log.h"
+#include "lock.h"
 #include "memobj.h"
 #include "path.h"
 #include "shm.h"
@@ -392,7 +395,7 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
   if (avc::requested && (!strcmp(host_path, avc::kDevice) || !strcmp(host_path, avc::kHevcDevice))) {
     unsigned codec = !strcmp(host_path, avc::kDevice) ? avc::kAvc : avc::kHevc;
     if (!(avc::registered.load() & codec)) return Sys::fail(d::EACCES_);
-    if (strcmp(g_exe_path, avc::kService) || (lflags & O_ACCMODE) != O_RDWR)
+    if (!avc::is_service(g_exe_path) || (lflags & O_ACCMODE) != O_RDWR)
       return Sys::fail(d::EACCES_);
     return open_bridge(lflags | O_CLOEXEC, "avc.sock", 0, codec);
   }
@@ -633,6 +636,12 @@ ssize_t pipe_write(int fd, Write op, ShortWrite short_write) {
   return result;
 }
 
+// Keep validation and hole punching on one description. Closing even a
+// private dup would discard POSIX record locks held by the guest process.
+// Stripe by destination so unrelated close/dup calls can proceed.
+Lock fd_slots[256];
+Lock& fd_slot(int fd) { return fd_slots[static_cast<unsigned>(fd) % std::size(fd_slots)]; }
+
 Sys do_fcntl(const uint64_t* a) {
   int fd = static_cast<int>(a[0]);
   int cmd = static_cast<int>(a[1]);
@@ -700,6 +709,24 @@ Sys do_fcntl(const uint64_t* a) {
       memcpy(gp<char>(arg), guest, len);
       gp<char>(arg)[len] = '\0';
       return Sys::ok();
+    }
+    case 99: {  // F_PUNCHHOLE, fpunchhole_t from Darwin sys/fcntl.h
+      struct Range { uint32_t flags, reserved; int64_t offset, length; } range;
+      Hold guard(fd_slot(fd));
+      int flags = fcntl(fd, F_GETFL);
+      if (flags < 0) return Sys::fail(d::err(errno));
+      if (!copy_in(&range, arg, sizeof range)) return Sys::fail(d::EFAULT_);
+      if ((flags & O_ACCMODE) == O_RDONLY || range.flags || is_log_file(fd)) return Sys::fail(d::EPERM_);
+      if (d::is_macos_sealed_fd(fd)) return Sys::fail(d::EROFS_);
+      struct stat st;
+      if (fstat(fd, &st)) return Sys::fail(d::err(errno));
+      // Use the guest volume's block size (fill_statfs), independent of
+      // the host page size. Linux would silently zero a partial block.
+      if (!S_ISREG(st.st_mode) || fd_is_disk(fd, &st) || range.reserved || range.offset < 0 || range.length < 0 ||
+          range.offset > INT64_MAX - range.length || (range.offset | range.length) % 4096)
+        return Sys::fail(d::EINVAL_);
+      if (!range.length || range.offset >= st.st_size) return Sys::ok();
+      return host(fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, range.offset, range.length));
     }
     case 48:   // F_NOCACHE
     case 44:   // F_RDADVISE
@@ -1068,12 +1095,10 @@ struct RwQueue {
 constexpr int kRwQueues = 512;
 constexpr int64_t kRwIdleSeconds = 10;  // XNU frees a queue nobody used for this long
 RwQueue g_rw_queues[kRwQueues];
-std::atomic<int> g_rw_lock{0};
+Lock g_rw_lock;
 
-void rw_table_lock() {
-  while (g_rw_lock.exchange(1, std::memory_order_acquire)) sched_yield();
-}
-void rw_table_unlock() { g_rw_lock.store(0, std::memory_order_release); }
+void rw_table_lock() { g_rw_lock.lock(); }
+void rw_table_unlock() { g_rw_lock.unlock(); }
 
 // The lock's queue, made if it has none. Null when every queue has waiters.
 RwQueue* rw_queue(uint64_t addr) {
@@ -1290,9 +1315,17 @@ struct UlockWaiters {
 };
 constexpr int kUlockSlots = 512;
 UlockWaiters g_ulock_waiters[kUlockSlots];
-std::atomic<int> g_ulock_waiters_lock{0};
+Lock g_ulock_waiters_lock;
 
 }  // namespace
+
+bool synthetic_device(const char* host_path) {
+  bool raw;
+  uint32_t rdev;
+  return !strcmp(host_path, torch::kDevice) || disk_node(host_path, &raw, &rdev, nullptr);
+}
+
+bool is_anonymous_pipe(int fd) { return anonymous_pipe(fd); }
 
 void init_status_lock() { g_status_lock = new (shm::alloc(sizeof(shm::Lock))) shm::Lock(); }
 
@@ -1301,13 +1334,27 @@ void reset_sync_after_fork() {
   memobj::reset_lock_after_fork();
   vm::reset_reclaim_lock_after_fork();
   for (auto& w : g_ulock_waiters) w = {0, 0};
-  g_ulock_waiters_lock.store(0);
+  new (&g_ulock_waiters_lock) Lock();
   for (auto& g : g_mutex_grants) {
     g.addr.store(0);
     g.grants.store(0);
   }
   for (auto& q : g_rw_queues) q = RwQueue{};
-  g_rw_lock.store(0);
+  new (&g_rw_lock) Lock();
+}
+
+void reset_fd_slots_after_fork() {
+  for (auto& slot : fd_slots) new (&slot) Lock();
+}
+
+int close_guest_slot(int fd) {
+  Hold guard(fd_slot(fd));
+  return close(fd);
+}
+
+int replace_guest_slot(int from, int to, int flags) {
+  Hold guard(fd_slot(to));
+  return flags ? dup3(from, to, flags) : dup2(from, to);
 }
 
 namespace {
@@ -1333,36 +1380,28 @@ Sys psynch_mutexdrop(uint64_t m) {
   return Sys::ok(0);
 }
 
-void ulock_waiters_lock() {
-  while (g_ulock_waiters_lock.exchange(1, std::memory_order_acquire)) sched_yield();
-}
-void ulock_waiters_unlock() { g_ulock_waiters_lock.store(0, std::memory_order_release); }
-
 void ulock_waiter_enter(uint64_t addr) {
-  ulock_waiters_lock();
+  Hold h(g_ulock_waiters_lock);
   int free_slot = -1;
   for (int i = 0; i < kUlockSlots; ++i) {
     if (g_ulock_waiters[i].n > 0 && g_ulock_waiters[i].addr == addr) {
       ++g_ulock_waiters[i].n;
-      ulock_waiters_unlock();
       return;
     }
     if (free_slot < 0 && g_ulock_waiters[i].n == 0) free_slot = i;
   }
   if (free_slot >= 0) g_ulock_waiters[free_slot] = {addr, 1};
-  ulock_waiters_unlock();
 }
 
 // Leaves and returns the waiters that remain.
 int ulock_waiter_leave(uint64_t addr) {
-  ulock_waiters_lock();
+  Hold h(g_ulock_waiters_lock);
   int left = 0;
   for (auto& w : g_ulock_waiters)
     if (w.n > 0 && w.addr == addr) {
       left = --w.n;
       break;
     }
-  ulock_waiters_unlock();
   return left;
 }
 
@@ -1633,11 +1672,17 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         net_fd_closed(fd);
       }
       int lo = fd >= 0 ? net_lo_closing(fd) : -1;
-      Sys r = host(close(fd));
+      Sys r = host(close_guest_slot(fd));
       net_lo_closed(lo);
       return r;
     }
-    case B_lseek: return host(lseek(static_cast<int>(a[0]), static_cast<off_t>(a[1]), static_cast<int>(a[2])));
+    case B_lseek: {
+      // Darwin unistd.h assigns SEEK_HOLE and SEEK_DATA in the opposite order to Linux.
+      int whence = static_cast<int>(a[2]);
+      if (whence == 3) whence = SEEK_HOLE;
+      else if (whence == 4) whence = SEEK_DATA;
+      return host(lseek(static_cast<int>(a[0]), static_cast<off_t>(a[1]), whence));
+    }
     // Guarded descriptors (path, guard*, guardflags, flags, mode): the guard only makes
     // misuse of the fd fatal, so they are plain descriptors here.
     case B_change_fdguard_np: {
@@ -1675,12 +1720,14 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_dup2: {
       int from = static_cast<int>(a[0]), to = static_cast<int>(a[1]), lo = -1;
       if (to == kLogFd || fileport::is_endpoint(to) || proc::is_image_fd(to)) return Sys::fail(d::EBADF_);
-      if (from != to && to >= 0 && fcntl(from, F_GETFD) >= 0) {
+      bool replacing = from != to && to >= 0 && fcntl(from, F_GETFD) >= 0;
+      kevent::FdReplacement reserve(replacing ? to : -1);
+      if (replacing) {
         if (int err = kevent::fd_closed(to)) return Sys::fail(err);
         net_fd_closed(to);
         lo = net_lo_closing(to);
       }
-      Sys r = duplicated(from, dup2(from, to));
+      Sys r = duplicated(from, replace_guest_slot(from, to, 0));
       net_lo_closed(lo);
       return r;
     }
@@ -1689,12 +1736,14 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (flags & ~(d::O_CLOEXEC_ | d::O_CLOFORK_)) return Sys::fail(d::EINVAL_);
       if (from == to) return Sys::fail(d::EINVAL_);
       if (to == kLogFd || fileport::is_endpoint(to) || proc::is_image_fd(to)) return Sys::fail(d::EBADF_);
-      if (to >= 0 && fcntl(from, F_GETFD) >= 0) {
+      bool replacing = to >= 0 && fcntl(from, F_GETFD) >= 0;
+      kevent::FdReplacement reserve(replacing ? to : -1);
+      if (replacing) {
         if (int err = kevent::fd_closed(to)) return Sys::fail(err);
         net_fd_closed(to);
         lo = net_lo_closing(to);
       }
-      Sys r = duplicated(from, dup3(from, to, (flags & d::O_CLOEXEC_) ? O_CLOEXEC : 0),
+      Sys r = duplicated(from, replace_guest_slot(from, to, (flags & d::O_CLOEXEC_) ? O_CLOEXEC : 0),
                          flags & d::O_CLOFORK_);
       net_lo_closed(lo);
       return r;
@@ -2065,7 +2114,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_geteuid: return Sys::ok(proc::cred().euid);
     case B_getgid: return Sys::ok(proc::cred().rgid);
     case B_getegid: return Sys::ok(proc::cred().egid);
-    case B_issetugid: return Sys::ok(0);
+    case B_issetugid: return Sys::ok(proc::cred().sugid ? 1 : 0);
     case B_thread_selfid: return Sys::ok(static_cast<uint64_t>(gettid()));
     case B_getentropy: return getrandom(gp<void>(a[0]), a[1], 0) < 0 ? Sys::fail(d::EIO_) : Sys::ok();
     case B_getitimer:
@@ -2328,10 +2377,10 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
           proc::Cred cr{};
           if (!proc::cred_of_pid(pid, &cr)) return Sys::fail(d::ESRCH_);
           if (args[2]) {
-            int32_t asid = proc::asid_of_pid(pid);
-            int32_t tok[8] = {trap::audit_auid_of(asid), static_cast<int32_t>(cr.euid),
+            auto audit = trap::audit_identity_of_pid(pid);
+            int32_t tok[8] = {audit.auid, static_cast<int32_t>(cr.euid),
                               static_cast<int32_t>(cr.egid), static_cast<int32_t>(cr.ruid),
-                              static_cast<int32_t>(cr.rgid), pid, asid, 1};
+                              static_cast<int32_t>(cr.rgid), pid, audit.asid, 1};
             if (!copy_out(args[2], tok, sizeof tok)) return Sys::fail(d::EFAULT_);
           }
           if (args[3] && args[4]) {
@@ -2575,7 +2624,8 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       int fd = -1;
       int err = d::ENOENT_;
       bool stale = true;
-      if (lookup_inode_path(fsid, ino, guest, sizeof guest)) {
+      const bool cached = lookup_inode_path(fsid, ino, guest, sizeof guest);
+      if (cached) {
         fd = try_open(guest, &err, &stale);
         if (fd < 0 && stale && lookup_local_inode_path(fsid, ino, local, sizeof local) &&
             strcmp(local, guest) != 0) {
@@ -2583,7 +2633,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         }
       }
       if (fd < 0 && stale) {
-        if (find_inode_path(fsid, ino, guest, sizeof guest)) {
+        if (find_inode_path(fsid, ino, guest, sizeof guest, cached ? guest : nullptr)) {
           fd = try_open(guest, &err, &stale);
         } else {
           ILOG(kMissing, "openbyid_np dev %#x ino %llu: not seen", fsid, (unsigned long long)ino);
@@ -2686,6 +2736,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
           [](int dsig) {
             int lsig = proc::darwin_signal_to_linux(dsig);
             if (lsig <= 0) return;
+            proc::post_signal(proc::self_pid(), dsig);
             if (!guest_signal_is_caught(dsig)) {
               ILOG(kMissing, "aio signal %d: guest signal has no handler", dsig);
               return;

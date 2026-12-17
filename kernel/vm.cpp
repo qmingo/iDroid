@@ -15,9 +15,11 @@
 #include <unistd.h>
 
 #include <mutex>
+#include <new>
 
 #include "commpage.h"
 #include "identity.h"
+#include "lock.h"
 #include "log.h"
 #include "memobj.h"
 #include "shm.h"
@@ -32,11 +34,11 @@ struct ReclaimRing {
   uint32_t max_len = 0;
 };
 ReclaimRing g_reclaim;
-std::atomic_flag g_reclaim_lock = ATOMIC_FLAG_INIT;
+Lock g_reclaim_lock;
 
 constexpr uint64_t kMaxPages = (kGuestHiMax - kGuestLo) / kPage;
 uint64_t g_bits[kMaxPages / 64];  // 1 = used
-std::atomic_flag g_lock = ATOMIC_FLAG_INIT;
+Lock g_lock;
 uint64_t g_alloc_cur = 0;  // next-fit page cursor for kAllocHint
 uint64_t g_heap_cur = 0;   // next-fit page cursor for kHeapRangeLo
 std::atomic<uint64_t> g_used_pages{0};  // total 1-bits in g_bits (includes nesting range)
@@ -83,14 +85,7 @@ bool any_used(uint64_t lo_addr, uint64_t hi_addr) {
 }
 
 struct Guard {
-  Guard() {
-    while (g_lock.test_and_set(std::memory_order_acquire)) {
-#if defined(__aarch64__)
-      asm volatile("yield" ::: "memory");
-#endif
-    }
-  }
-  ~Guard() { g_lock.clear(std::memory_order_release); }
+  Hold h{g_lock};
 };
 
 // Returns the first used page index in [p, p + n), or UINT64_MAX if all n pages are free.
@@ -201,9 +196,9 @@ void reset() {
   set_range((kNestingStart - kGuestLo) / kPage, (kNestingEnd - kNestingStart) / kPage, true);
   g_alloc_cur = 0;
   g_heap_cur = 0;
-  g_lock.clear();
+  new (&g_lock) Lock();
   g_reclaim = {};
-  g_reclaim_lock.clear();
+  new (&g_reclaim_lock) Lock();
   memobj::bump_maps_gen();
 }
 
@@ -229,9 +224,9 @@ void reset_keeping(const Range* kept, int nkept) {
   }
   g_alloc_cur = 0;
   g_heap_cur = 0;
-  g_lock.clear();
+  new (&g_lock) Lock();
   g_reclaim = {};
-  g_reclaim_lock.clear();
+  new (&g_reclaim_lock) Lock();
   set_range((kNestingStart - kGuestLo) / kPage, (kNestingEnd - kNestingStart) / kPage, true);
   for (int i = 0; i < nkept; ++i)
     set_range((kept[i].lo - kGuestLo) / kPage, (kept[i].hi - kept[i].lo) / kPage, true);
@@ -381,7 +376,7 @@ int map_anon(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags, in
   if (!len) return 4;
   uint64_t addr = *addr_io;
   uint64_t align = kPage;
-  if (mask >= kPage) {
+  if ((flags & 1) && mask >= kPage) {  // only the allocator needs an alignment
     const uint64_t addr_bits = (1ull << (64 - __builtin_clzll(g_guest_hi - 1))) - 1;
     const uint64_t eff_mask = mask & addr_bits;
     if (eff_mask >= kPage) {
@@ -399,7 +394,7 @@ int map_anon(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags, in
       addr = 0;
     }
     if (!addr) return 3;  // KERN_NO_SPACE
-  } else if (addr < kGuestLo || (addr & (kPage - 1))) {
+  } else if (addr < kGuestLo || (addr & (kPage - 1)) || (addr & mask)) {
     return 1;  // KERN_INVALID_ADDRESS
   } else if (!range_in_guest(addr, len)) {
     return 3;  // KERN_NO_SPACE (e.g. macOS libmalloc 40-bit fixed pointer-range probe)
@@ -738,8 +733,7 @@ bool write_held(uint64_t addr) {
 namespace {
 
 struct ReclaimGuard {
-  ReclaimGuard() { while (g_reclaim_lock.test_and_set(std::memory_order_acquire)) {} }
-  ~ReclaimGuard() { g_reclaim_lock.clear(std::memory_order_release); }
+  Hold h{g_reclaim_lock};
 };
 
 bool all_used(uint64_t addr, uint64_t len) {
@@ -912,6 +906,10 @@ int reclaim_update_accounting(uint64_t* bytes_reclaimed_out, uint64_t* timestamp
   return 0;
 }
 
-void reset_reclaim_lock_after_fork() { g_reclaim_lock.clear(); }
+void before_fork() { g_lock.lock(); }
+
+void after_fork() { g_lock.unlock(); }
+
+void reset_reclaim_lock_after_fork() { new (&g_reclaim_lock) Lock(); }
 
 }  // namespace idroid::vm

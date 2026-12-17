@@ -128,6 +128,23 @@ int main() {
   check(darwin::set_owner(lnk, -1, 0, 1, false) == 0, "set_owner(nofollow) on symlink");
   check(darwin::set_guest_flags(lnk, -1, 0x20, false) == 0, "set_guest_flags(nofollow) on symlink");
 
+  // Restrictive guest modes (e.g. 0440 read-only package files) keep host files owner-writable,
+  // allowing subsequent set_owner xattr updates and persisting 0440 across stat/apply_guest_mode.
+  check(darwin::set_guest_mode(reg, -1, 0440) == 0, "set_guest_mode 0440");
+  check(stat(reg, &st) == 0 && (st.st_mode & 0600) == 0600,
+        "host inode keeps 0600 owner-writable");
+  check(darwin::set_owner(reg, -1, 0, 0) == 0 && darwin::set_owner(reg, -1, 501, 501) == 0,
+        "set_owner xattr succeeds on 0440 guest-mode file");
+  check(stat(reg, &st) == 0, "stat 0440 file");
+  darwin::apply_guest_mode(st, reg, -1);
+  check((st.st_mode & 07777) == 0440 && st.st_uid == 501 && st.st_gid == 501,
+        "apply_guest_mode restores 0440 and uid 501");
+
+  check(darwin::default_owner("/root/private/var/jb/usr/bin/dpkg", -1) == 0,
+        "/private/var/jb defaults to root (0)");
+  check(darwin::default_owner("/root/private/var/jb/var/mobile/Library", -1) == 501,
+        "/private/var/jb/var/mobile defaults to mobile (501)");
+
   // Error handling for missing paths and invalid descriptors is preserved.
   check(darwin::set_owner(missing, -1, 0, 1, false) == darwin::ENOENT_, "set_owner ENOENT on missing path");
   check(darwin::set_owner(nullptr, 9999, 0, 1) == darwin::EBADF_, "set_owner EBADF on bad fd");

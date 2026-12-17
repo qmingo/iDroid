@@ -11,8 +11,8 @@ import java.nio.file.Files;
 
 /**
  * Each device has its own firmware (tools/fwprep/install.go lists the same members).
- * The iPhone uses files/ itself. Apple Watch, iPad and Mac use files/watch/, files/pad/
- * and files/mac/ respectively. The guide's welcome step or Settings selects one device at
+ * The iPhone uses files/ itself. iPhone Duo, Apple Watch, iPad and Mac use files/duo/,
+ * files/watch/, files/pad/ and files/mac/ respectively. The guide's welcome step or Settings selects one device at
  * a time and records its model in files/device, absent for the phone.
  */
 enum Device {
@@ -24,11 +24,17 @@ enum Device {
             new long[] {51588L, 2415919104L, 8388608000L},
             new long[] {14_487_942_246L, 6_388_701_698L, 10_000_000L, 10_000_000L, 300_000_000L},
             50_000_000_000L, 1170f / 2532f, 1170),
-    /** iPhone Duo (V68AP), foldable inner main display (1854 x 2160 @ 430 ppi); installed from a local IPSW. */
+    /**
+     * iPhone Duo (V68AP, T8160): its own build of iOS 27.2.1, for arm64e_x1, laid out as the
+     * phone's. Two panels, the outer one and the inner one it unfolds to (DuoDisplay); the
+     * shape here is the inner one's, which a boot unfolded shows. Installed from a local IPSW.
+     */
     DUO("iPhone19,4", "iPhone Duo", "iPhone", "iOS", "27.2.1", "24B91034", "duo",
-            null,
+            "https://updates.cdn-apple.com/2026FallFCS/a553d457-a2b6-4b9d-86f9-2f9d67631fd6/"
+                    + "iPhone19,4_27.2.1_24B91034_Restore.ipsw",
             13445557143L,
             new String[] {"Firmware/all_flash/DeviceTree.v68ap.im4p", "141-28400-104.dmg.aea", "141-28898-100.dmg.aea"},
+            // The ZIP stores 74466 bytes for the tree. fwprep checks its 74522 bytes after inflation.
             new long[] {74466L, 2415919104L, 9529458688L},
             new long[] {16_000_000_000L, 7_641_786_443L, 1_800_000_000L, 10_000_000L, 300_000_000L},
             55_000_000_000L, 1854f / 2160f, 1854),
@@ -125,8 +131,8 @@ enum Device {
         return this == PHONE || this == PAD || this == DUO;
     }
 
-    /** Phone-class devices (standard iPhone and foldable iPhone Duo). */
-    boolean phone() {
+    /** Whether the device is an iPhone: the phone's own controls (quick actions, picture in picture). */
+    boolean iphone() {
         return this == PHONE || this == DUO;
     }
 

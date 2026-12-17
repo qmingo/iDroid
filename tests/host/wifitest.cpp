@@ -237,10 +237,41 @@ wifi::Report make_report(const char* ssid, uint8_t sec, uint32_t freq, uint32_t 
 
 bool send_framed_report(int fd, const wifi::Report& r) {
   uint8_t pkt[4 + sizeof(wifi::Report)];
-  uint32_t magic = 0x46574449u;
+  uint32_t magic = wifi::kReportMagic;
   memcpy(pkt, &magic, 4);
   memcpy(pkt + 4, &r, sizeof r);
   return send(fd, pkt, sizeof pkt, 0) == static_cast<ssize_t>(sizeof pkt);
+}
+
+bool send_framed_scans(int fd, uint32_t seq, const std::vector<wifi::ScanEntry>& entries) {
+  std::vector<uint8_t> pkt(12 + entries.size() * sizeof(wifi::ScanEntry), 0);
+  uint32_t magic = wifi::kScanMagic;
+  uint32_t count = static_cast<uint32_t>(entries.size());
+  memcpy(pkt.data() + 0, &magic, 4);
+  memcpy(pkt.data() + 4, &seq, 4);
+  memcpy(pkt.data() + 8, &count, 4);
+  if (!entries.empty())
+    memcpy(pkt.data() + 12, entries.data(), entries.size() * sizeof(wifi::ScanEntry));
+  size_t off = 0;
+  while (off < pkt.size()) {
+    ssize_t n = send(fd, pkt.data() + off, pkt.size() - off, 0);
+    if (n <= 0) return false;
+    off += static_cast<size_t>(n);
+  }
+  return true;
+}
+
+bool recv_command(int fd, wifi::Command* out, int timeout_ms = 1000) {
+  uint8_t* p = reinterpret_cast<uint8_t*>(out);
+  size_t off = 0;
+  while (off < sizeof(*out)) {
+    pollfd pfd{fd, POLLIN, 0};
+    if (poll(&pfd, 1, timeout_ms) <= 0) return false;
+    ssize_t n = recv(fd, p + off, sizeof(*out) - off, 0);
+    if (n <= 0) return false;
+    off += static_cast<size_t>(n);
+  }
+  return true;
 }
 
 void test_socket_and_security() {
@@ -474,6 +505,165 @@ void test_events_and_handover() {
   close(fd_inet);
 }
 
+void test_scans_and_commands() {
+  int pair[2];
+  check(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) == 0,
+        "wifi full-duplex client socketpair");
+  std::thread session([fd = pair[0]]() {
+    hostlink::serve_wifi_client(fd);
+    close(fd);
+  });
+
+  // Send initial associated report so the session is live and client_connected is set.
+  wifi::Report init_r = make_report("HomeNet", wifi::kSecWpa2Psk, 5240, htonl(0xc0a80132u));
+  check(send_framed_report(pair[1], init_r), "send initial report on full-duplex link");
+  std::this_thread::sleep_for(std::chrono::milliseconds(40));
+
+  int fd_80211 = open_filtered_kev(6, 1);
+  KevMsg msg{};
+  check(recv_kev(fd_80211, &msg) && msg.event_code == 4,
+        "initial LINK_CHANGED delivered for scan/command test");
+
+  // 1. SCAN_REQ completes immediately even before Android supplies scan results (so denied
+  //    scan permission never stalls the guest) and debounces kCmdScan within 4s.
+  check(!a80211_set(10, nullptr, 0).err, "SCAN_REQ succeeds");
+  check(recv_kev(fd_80211, &msg, 200) && msg.event_code == 10,
+        "SCAN_DONE delivered immediately when no scan table exists yet");
+  wifi::Command cmd{};
+  check(recv_command(pair[1], &cmd) && cmd.magic == wifi::kCommandMagic &&
+            cmd.op == wifi::kCmdScan && cmd.seq > 0,
+        "host receives kCmdScan over full-duplex socket");
+  // Fallback yields associated network when no scan table exists; empty IDWS batches during
+  // fallback enumeration must not reset scan_index before terminating EIO.
+  std::vector<uint8_t> fallback_scan(2280, 0);
+  check(!a80211_get(11, fallback_scan.data(), static_cast<uint32_t>(fallback_scan.size())).err &&
+            fallback_scan[0x60] == 7 && memcmp(fallback_scan.data() + 0x61, "HomeNet", 7) == 0,
+        "SCAN_RESULT falls back to associated network before scan table arrives");
+  check(send_framed_scans(pair[1], 10, {}), "send empty IDWS batch before fallback EIO");
+  std::this_thread::sleep_for(std::chrono::milliseconds(40));
+  check(!recv_kev(fd_80211, &msg, 60), "no extra SCAN_DONE on empty IDWS during fallback");
+  check(a80211_get(11, fallback_scan.data(), static_cast<uint32_t>(fallback_scan.size())).err ==
+            darwin::EIO_,
+        "fallback SCAN_RESULT returns EIO despite empty IDWS before EIO");
+  check(!a80211_set(10, nullptr, 0).err, "follow-up SCAN_REQ without scan table succeeds");
+  check(recv_kev(fd_80211, &msg, 200) && msg.event_code == 10,
+        "follow-up SCAN_REQ still emits SCAN_DONE without scan table");
+  check(!recv_command(pair[1], &cmd, 80),
+        "kCmdScan debounced within 4s even when scan table is still empty");
+  check(!a80211_get(11, fallback_scan.data(), static_cast<uint32_t>(fallback_scan.size())).err,
+        "follow-up fallback SCAN_RESULT yields associated network");
+  check(a80211_get(11, fallback_scan.data(), static_cast<uint32_t>(fallback_scan.size())).err ==
+            darwin::EIO_,
+        "follow-up fallback SCAN_RESULT drains to EIO");
+
+  // 2. Host replies with multi-AP 'IDWS' batch carrying raw HT (45) + RSN (48) IEs (no IE 0).
+  wifi::ScanEntry ap1{};
+  ap1.rssi = -45;
+  ap1.frequency = 5240;  // ch 48
+  ap1.security = wifi::kSecWpa2Psk;
+  ap1.ssid_len = 7;
+  memcpy(ap1.ssid, "HomeNet", 7);
+  uint8_t b1[6] = {0x02, 0xd2, 0x7a, 0x11, 0x22, 0x33};
+  memcpy(ap1.bssid, b1, 6);
+  // Raw IEs: HT Capabilities (ID 45, 4 bytes) + RSN (ID 48, 20 bytes, AKM PSK=2 + 2B RSN caps).
+  static constexpr uint8_t kRawIes[] = {
+      45, 4, 0xef, 0x01, 0x17, 0xff,
+      48, 20, 0x01, 0x00, 0x00, 0x0f, 0xac, 0x04,
+      0x01, 0x00, 0x00, 0x0f, 0xac, 0x04,
+      0x01, 0x00, 0x00, 0x0f, 0xac, 0x02,
+      0x00, 0x00,
+  };
+  ap1.ie_len = sizeof kRawIes;
+  memcpy(ap1.ies, kRawIes, sizeof kRawIes);
+
+  wifi::ScanEntry ap2{};
+  ap2.rssi = -62;
+  ap2.frequency = 2437;  // ch 6
+  ap2.security = wifi::kSecOpen;
+  ap2.ssid_len = 8;
+  memcpy(ap2.ssid, "GuestAP2", 8);
+  uint8_t b2[6] = {0x02, 0xd2, 0x7a, 0x44, 0x55, 0x66};
+  memcpy(ap2.bssid, b2, 6);
+
+  check(send_framed_scans(pair[1], 1, {ap1, ap2}), "send 2-AP IDWS scan batch");
+  bool saw_scan_done = false;
+  while (recv_kev(fd_80211, &msg, 300)) {
+    if (msg.event_code == 10) saw_scan_done = true;
+  }
+  check(saw_scan_done, "SCAN_DONE delivered after IDWS batch");
+
+  std::vector<uint8_t> scan(2280, 0);
+  check(!a80211_get(11, scan.data(), static_cast<uint32_t>(scan.size())).err,
+        "SCAN_RESULT yields first AP from IDWS table");
+  uint16_t ie_len = 0;
+  uint8_t akm = 0;
+  memcpy(&ie_len, scan.data() + 0x8a, 2);
+  const uint8_t* ie_ptr = scan.data() + 0x8c;
+  check(scan[0x60] == 7 && memcmp(scan.data() + 0x61, "HomeNet", 7) == 0 &&
+            ie_len == 2 + 7 + sizeof kRawIes &&
+            ie_ptr[0] == 0 && ie_ptr[1] == 7 && memcmp(ie_ptr + 2, "HomeNet", 7) == 0 &&
+            memcmp(ie_ptr + 9, kRawIes, sizeof kRawIes) == 0 &&
+            has_ie(ie_ptr, ie_len, 45) &&
+            has_ie(ie_ptr, ie_len, 48, &akm) && akm == 2,
+        "first AP prepends missing SSID IE before exact raw HT+RSN IEs");
+
+  // 3. An IDWS update arriving mid-iteration must not reset scan_index or corrupt AP2.
+  wifi::ScanEntry ap3{};
+  ap3.rssi = -50;
+  ap3.frequency = 5180;
+  ap3.security = wifi::kSecOpen;
+  ap3.ssid_len = 7;
+  memcpy(ap3.ssid, "LaterAP", 7);
+  uint8_t b3[6] = {0x02, 0xd2, 0x7a, 0x77, 0x88, 0x99};
+  memcpy(ap3.bssid, b3, 6);
+  check(send_framed_scans(pair[1], 2, {ap3}), "send mid-iteration IDWS update");
+  std::this_thread::sleep_for(std::chrono::milliseconds(40));
+  check(!recv_kev(fd_80211, &msg, 60), "no extra SCAN_DONE emitted mid-iteration");
+
+  std::fill(scan.begin(), scan.end(), 0);
+  check(!a80211_get(11, scan.data(), static_cast<uint32_t>(scan.size())).err,
+        "SCAN_RESULT still yields second AP from active snapshot");
+  check(scan[0x60] == 8 && memcmp(scan.data() + 0x61, "GuestAP2", 8) == 0,
+        "second AP matches GuestAP2 despite mid-iteration IDWS update");
+  check(a80211_get(11, scan.data(), static_cast<uint32_t>(scan.size())).err == darwin::EIO_,
+        "SCAN_RESULT returns EIO after last AP");
+
+  // 4. Next SCAN_REQ adopts the single-AP batch (ap3); IDWS updates arriving before the first
+  //    SCAN_RESULT and between the last result and EIO must keep the snapshot pinned.
+  check(!a80211_set(10, nullptr, 0).err, "next SCAN_REQ succeeds");
+  check(recv_kev(fd_80211, &msg, 200) && msg.event_code == 10,
+        "cached SCAN_DONE emitted immediately on next SCAN_REQ");
+  check(!recv_command(pair[1], &cmd, 80), "kCmdScan debounced within 4s window");
+  check(send_framed_scans(pair[1], 3, {ap1}), "send IDWS before first SCAN_RESULT");
+  std::this_thread::sleep_for(std::chrono::milliseconds(40));
+  check(!recv_kev(fd_80211, &msg, 60), "no duplicate SCAN_DONE when IDWS arrives before first result");
+  std::fill(scan.begin(), scan.end(), 0);
+  check(!a80211_get(11, scan.data(), static_cast<uint32_t>(scan.size())).err &&
+            scan[0x60] == 7 && memcmp(scan.data() + 0x61, "LaterAP", 7) == 0,
+        "single-AP snapshot stays pinned to LaterAP despite IDWS before first result");
+  check(send_framed_scans(pair[1], 4, {ap2}), "send IDWS between last single-AP result and EIO");
+  std::this_thread::sleep_for(std::chrono::milliseconds(40));
+  check(!recv_kev(fd_80211, &msg, 60), "no duplicate SCAN_DONE when IDWS arrives before EIO");
+  check(a80211_get(11, scan.data(), static_cast<uint32_t>(scan.size())).err == darwin::EIO_,
+        "single-AP SCAN_RESULT still terminates with EIO despite IDWS before EIO");
+
+  // 5. Following EIO, the next SCAN_REQ snapshots the newest cached batch (ap2).
+  check(!a80211_set(10, nullptr, 0).err, "post-EIO SCAN_REQ succeeds");
+  check(recv_kev(fd_80211, &msg, 200) && msg.event_code == 10,
+        "post-EIO SCAN_REQ emits SCAN_DONE");
+  std::fill(scan.begin(), scan.end(), 0);
+  check(!a80211_get(11, scan.data(), static_cast<uint32_t>(scan.size())).err &&
+            scan[0x60] == 8 && memcmp(scan.data() + 0x61, "GuestAP2", 8) == 0,
+        "post-EIO SCAN_REQ enumerates latest GuestAP2 batch");
+  check(a80211_get(11, scan.data(), static_cast<uint32_t>(scan.size())).err == darwin::EIO_,
+        "post-EIO SCAN_RESULT drains cleanly to EIO");
+
+  close(pair[1]);
+  session.join();
+  wifi::on_fd_closed(fd_80211);
+  close(fd_80211);
+}
+
 }  // namespace
 
 int main() {
@@ -484,6 +674,7 @@ int main() {
 
   test_socket_and_security();
   test_events_and_handover();
+  test_scans_and_commands();
 
   if (g_failures) {
     fprintf(stderr, "wifitest: %d failure(s)\n", g_failures);

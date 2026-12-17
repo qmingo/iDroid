@@ -25,7 +25,8 @@ struct Registration {
 extern Registration g_reg;
 
 // Publishes a guest thread's port before returning, or returns a host pthread error.
-int spawn(const GuestRegs& r, uint32_t thread_port);
+// `suspended`: the thread waits for thread_resume before it runs guest code (PTHREAD_START_SUSPENDED).
+int spawn(const GuestRegs& r, uint32_t thread_port, bool suspended = false);
 
 trap::Sys bsdthread_create(trap::Ctx& c, const uint64_t* a);
 trap::Sys bsdthread_terminate(trap::Ctx& c, const uint64_t* a);

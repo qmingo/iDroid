@@ -86,6 +86,7 @@ void apply_guest_mode(struct ::stat& st, const char* host_path, int fd, bool fol
 // Guest file owner (kept in an xattr; the host's is the App's). A new file is its creator's.
 // Returns 0 or a Darwin errno when the owner could not be recorded (a symbolic link's
 // cannot: Linux gives a link no user xattrs, and answers EPERM).
+uint32_t default_owner(const char* host_path, int fd = -1);
 int set_owner(const char* host_path, int fd, uint32_t uid, uint32_t gid, bool follow = true, bool is_new = false);
 // Whether mobile may not remove, rename or replace the entry at host_path, which is in an
 // installed app's directory: EACCES_ where the guest's owner and mode of its parent forbid it,

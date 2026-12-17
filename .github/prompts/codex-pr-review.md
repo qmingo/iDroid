@@ -176,29 +176,58 @@ Inspect enough implementation context to judge the approach before hunting bugs.
   Cite evidence and recommend a concrete alternative direction.
 - `needs_clarification`: an essential design choice cannot be evaluated without
   missing information. Ask specific questions rather than guessing.
+- `needs_evidence`: the direction is viable and nothing about it is in question.
+  What is missing is a run or a screenshot that the rules below require. Do not
+  use `needs_clarification` for this.
 
 What a PR claims to do has to be shown where its effect appears. A run
 establishes only what it exercised: a compile, a host test or a simulated
 environment says nothing about the rest.
 
-- For anything users see or operate, the evidence is a run on a physical device
-  with a real guest: which device, what was done, what was observed. A run of an
+- For a change in what users see or operate, the evidence is a run on a
+  physical device: which device, what was done, what was observed. A run of an
   earlier revision still counts where the commits since (a merge of the base, a
   change elsewhere) leave what was exercised as it was. Where the description
-  lacks such a run, the approach is `needs_clarification`: ask for it and name
-  the parts to exercise.
+  lacks such a run, the approach is `needs_evidence`.
+- The run needs a real guest where the change takes effect in a running guest.
+  What happens before the guest boots (the setup guide, Settings, a refused
+  boot) is shown by reaching that state on a device, however it was reached.
+- **A change to how the interface looks needs a screenshot** (or a recording, for
+  motion) in the PR description, taken from a device running the PR: a new or
+  changed screen, dialog, settings row, layout, overlay, or anything the app
+  draws over the guest. Where the PR alters something that existed, it shows
+  before and after. The maintainer judges the look from the picture and should
+  not have to build the PR to see it. Check only that the description carries an
+  image or video for each changed screen (an attachment or `![...](...)`/`<img>`
+  /`<video>` markup); do not open it. Where one is missing, the approach is
+  `needs_evidence`: name the screens to capture. A picture of an earlier
+  revision counts while the look has not changed since.
 - A PR exposes to users only what works. A part the author reports as not
   working is taken out of the PR, not shipped with a note: `needs_changes`.
 - A part the author had no means to exercise (a guest or a device they do not
   have) is no objection when the description says so. List it under `testing`
   for the maintainer.
 
-For changes with no surface of their own (kernel, fwprep, the GPU path), weigh
-the stated testing as described under "Project context and review rules".
+No device run and no screenshot is owed by a change that leaves what users see
+and operate as it was. List what was not exercised under `testing` and pass:
 
-When the approach is `needs_clarification` only for want of evidence or an
-answer, and the direction itself is viable, go on to stage 3: the author should
-get the code findings in the same round as the question.
+- wording and translations of existing text (a screenshot only where a layout
+  was changed to fit them);
+- a refactor or an optimisation that is meant to keep behaviour, where the diff
+  bears that out;
+- what only developers reach: a command-line flag, logging, diagnostics, scripts,
+  tests, documentation;
+- changes with no surface of their own (kernel, fwprep, the GPU path). Weigh
+  their stated testing as described under "Project context and review rules".
+
+Ask for the least that settles it: the behaviour the PR changes and, where the
+change could plainly break a neighbouring path, that one path. Not a regression
+matrix, and not a guest, a device or an accessibility mode the PR is not about.
+Each request goes into `questions`, one per run or set of screenshots.
+
+With `needs_evidence`, go on to stage 3: the author should get the code findings
+in the same round as the request. Do the same with `needs_clarification` when
+the direction itself is viable and only an answer is missing.
 
 Separate a structural design problem from an ordinary implementation defect that
 can be fixed within a sound approach. The latter belongs in stage 3. If this stage
@@ -284,8 +313,13 @@ These illustrate the threshold, not findings to copy into unrelated reviews:
   whatever its quality: requirement `needs_changes`, keep it out of tree.
 - An addition that meets a real need of the app's users through an existing
   mechanism, in proportion to its size, passes even without an issue behind it.
-- A PR whose own description reports a part as not working, or whose final
-  change was never run where users would run it, does not pass the approach.
+- A PR whose own description reports a part as not working does not pass the
+  approach: `needs_changes`. One whose change was never run where users would
+  run it, or that adds a settings page without a screenshot of it, is
+  `needs_evidence`.
+- A completed translation, or a loop hoisted out of a draw call with the output
+  unchanged, passes without a device run; what was not exercised goes under
+  `testing`.
 - A change that commits firmware-derived data, or code copied from XNU, needs an
   approach adjustment before a line-by-line bug review.
 
@@ -323,17 +357,18 @@ The object must have this shape (replace example content with actual evidence):
 ```
 
 - `requirement.status`: `pass`, `needs_changes`, or `needs_clarification`.
-- `approach.status`: the same values, plus `not_reviewed` when requirement did not
-  pass. Otherwise approach must be reviewed.
-- `code.status`: `reviewed` when both earlier stages passed, and when the
-  requirement passed and the approach is `needs_clarification` with a viable
-  direction; otherwise `not_reviewed`, with an empty `findings` array.
+- `approach.status`: the same values, plus `needs_evidence`, and `not_reviewed`
+  when requirement did not pass. Otherwise approach must be reviewed.
+- `code.status`: `reviewed` when both earlier stages passed, when the approach is
+  `needs_evidence`, and when the requirement passed and the approach is
+  `needs_clarification` with a viable direction; otherwise `not_reviewed`, with
+  an empty `findings` array.
 - Every stage requires a non-empty `summary`. Skipped stages explain the stop
   reason; their evidence/suggestions/findings arrays must be empty.
 - A `pass` or `needs_changes` assessment needs at least one evidence item.
   `needs_changes` also needs at least one actionable suggestion.
-- `needs_clarification` requires at least one concrete question in `questions`;
-  at most four questions overall. Do not fill it with optional preference polls.
+- `needs_clarification` and `needs_evidence` require at least one concrete entry
+  in `questions`; at most four overall. Do not fill it with optional preference polls.
 - `evidence`, `suggestions`, `questions`, and `testing` are arrays of non-empty
   strings. Use empty arrays when there is nothing relevant to add.
 - Each code finding has exactly these fields:
@@ -352,5 +387,5 @@ The object must have this shape (replace example content with actual evidence):
 
 Do not add a signature, review mode header, input marker, or GitHub API payload.
 The publisher supplies them, checks freshness and diff anchors, and submits one
-atomic `COMMENT` review. An advisory `needs_changes` or `needs_clarification`
-verdict does not fail Actions; invalid output or a publishing error does.
+atomic `COMMENT` review. An advisory `needs_changes`, `needs_clarification` or
+`needs_evidence` verdict does not fail Actions; invalid output or a publishing error does.
