@@ -221,16 +221,21 @@ final class Gpu {
                 } else if (drawn != null) {
                     Collections.addAll(cmd, "--mode", drawn.mode());
                 } else if (device == Device.DUO) {
-                    Collections.addAll(cmd, "--mode", DuoDisplay.OUTER[0] + "x" + DuoDisplay.OUTER[1]);
+                    // The host's display is the inner panel's (the kernel's --gpu-display names
+                    // it, the options below): the inner display's frames are drawn there at
+                    // their own size. The outer display's pictures stay on the panel link, so
+                    // its own size is none of the window's.
+                    Collections.addAll(cmd, "--mode", DuoDisplay.INNER[0] + "x" + DuoDisplay.INNER[1]);
                 } else if (device != Device.WATCH) {
                     int[] panel = panel(home);
                     if (panel != null)
                         Collections.addAll(cmd, "--mode", panel[0] + "x" + panel[1]);
                 }
                 // The Duo's two panels differ in size, and the host's display has one window, of
-                // the first one's (--mode): its pictures come over the panel link instead, which
-                // shows the panel of the screen in use (kernel/iokit.cpp's present).
-                if (a.probe != Probe.SERVICES && device != Device.DUO)
+                // the inner one's (--mode): only the inner display's presents reach it (the
+                // kernel's --gpu-display), the outer one's pictures come over the panel link,
+                // which shows the panel of the screen in use (kernel/iokit.cpp's present).
+                if (a.probe != Probe.SERVICES)
                     Collections.addAll(cmd, "--display", libs + "/libidroidrelay.so");
                 cmd.add(SOCKET);
                 long from = log.length();
@@ -257,7 +262,17 @@ final class Gpu {
                         return serviceOptions(home, true, device == Device.PHONE && enableCamera);
                     List<String> o = options(c, home, a, enableCamera);
                     if (a.probe == Probe.APPS) Collections.addAll(o, "--gpu-not", "backboardd");
+                    // On non-Turnip drivers without ordered attachment reads, Duo's TwoPlaneBlend
+                    // pipelines abort backboardd; under Turnip, let backboardd composite on the GPU.
+                    if (device == Device.DUO && a.driver != Driver.TURNIP)
+                        Collections.addAll(o, "--gpu-not", "backboardd");
                     if (device == Device.DUO) Collections.addAll(o, "--gpu-not", "MercuryPosterExtension");
+                    // The host's display (its --mode, the inner panel's size above) shows the
+                    // inner display's frames: the kernel sends only its presents there, and a
+                    // fold's other display's stay on the panel link (kernel/iokit.cpp's
+                    // present). The inner panel is the identity's panel2, so the kernel's
+                    // display 1 (0 is the phone's one-panel case).
+                    if (device == Device.DUO) Collections.addAll(o, "--gpu-display", "1");
                     return o;
                 }
                 if (p.isAlive()) timedOut = true;

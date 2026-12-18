@@ -65,6 +65,12 @@ int g_touch_rotate = 0;
 uint32_t g_panel2_width = 0;
 uint32_t g_panel2_height = 0;
 
+// The display whose frames the GPU host's display (--display) shows (--gpu-display N; 0, the
+// main display's, is the phone's one-panel case). A fold's other display keeps its frames off
+// the host: its window is of this display's size, and the other's pictures the panel link
+// reads, whose window is of the panel in use's own (present).
+int g_gpu_display = 0;
+
 namespace {
 // The built-in displays: disp0's framebuffer, the main display, and an iPhone Duo's second
 // one (its inner panel, dispsec). Each is switched on and off by itself; the panel link
@@ -1770,8 +1776,12 @@ bool present(int display, uint32_t swap_id, uint32_t surface_id, Swap* swap = nu
   hostlink::Picture picture{};
   const bool valid = surface_id && (!changed || prepare_picture(swap_id, surface_id, &picture));
   const uint64_t period_ns = hostlink::g_refresh_hz > 0 ? 1000000000ull / hostlink::g_refresh_hz : 0;
+  // Whether the host's display shows this display's frames (g_gpu_display): a fold's other
+  // display's frames never reach it — its window is of the GPU display's size, and a swap's
+  // combined wait, present and release would put them there — so they stay the panel link's.
+  const bool gpu_shows_this = display == g_gpu_display;
   Result result = Result::Separate;
-  if (swap && valid && combine && swap->waits.size() == 1 && swap->signals.size() == 1) {
+  if (swap && gpu_shows_this && valid && combine && swap->waits.size() == 1 && swap->signals.size() == 1) {
     const auto& w = swap->waits.front();
     const auto& s = swap->signals.front();
     result = gpu::swap_surface(surface_id, swap->queued_ns, period_ns, w.name, w.value, kSwapWaitMs, s.name, s.value);
@@ -1823,11 +1833,18 @@ bool present(int display, uint32_t swap_id, uint32_t surface_id, Swap* swap = nu
   hostlink::set_scanout(front_lock, front_unlock);
   bool copied = result == Result::Copied || result == Result::Released;
   bool on_host = copied || result == Result::Held;
-  if (swap && (result == Result::Separate || result == Result::WaitFailed))
+  if (swap && gpu_shows_this && (result == Result::Separate || result == Result::WaitFailed))
     on_host = gpu::present_surface(surface_id, &copied, swap->queued_ns, period_ns);
   // A picture the panel link carries (one the CPU made: the host holds no texture of it) is
-  // shown only where the host's display lets go of the GPU picture it showed before.
-  if (!swap && g_front_on_host.load()) gpu::present_surface(0);
+  // shown only where the host's display lets go of the GPU picture it showed before. So is
+  // the fold's other display's first one: the host's window keeps the GPU display's last
+  // frame under the panel link's otherwise (present_surface(0) has it hidden).
+  if ((!swap || !gpu_shows_this) && g_front_on_host.load()) gpu::present_surface(0);
+  // A present the host took without drawing it (its draw refused, or the 50 ms wait it gives
+  // a frame spent) is not a picture on the host: the panel link shows the frame then, rather
+  // than a window that keeps the last one under it. A held surface is the host's to show
+  // still: it answers for itself when it is drawn.
+  on_host = on_host && (!swap || result == Result::Held || copied);
   g_front_on_host.store(on_host);
   if (!on_host) hostlink::changed();
   return copied;

@@ -20,6 +20,10 @@ extern uint32_t g_panel_ppi;
 // registry has a framebuffer for it: --panel2 WxH, or the identity's panel2 (0: its own).
 extern uint32_t g_panel2_width;
 extern uint32_t g_panel2_height;
+// The display whose frames the GPU host's display (--display) shows: --gpu-display N (0, the
+// main display's, is the phone's one-panel case). A fold's other display keeps its frames on
+// the panel link, which shows the panel in use's own (iokit.cpp's present).
+extern int g_gpu_display;
 extern int g_touch_rotate;  // degrees (0, 90, 180, 270) applied to touch-as-trackpad deltas
 
 // Answers an IOKit MIG request (ids 2800..2899) sent to the main port or to an IOKit

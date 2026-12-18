@@ -57,7 +57,7 @@ void usage() {
           "usage: ikernel --root DIR [--log trap,missing,load,vm,path] [-e KEY=VALUE]... "
           "[--phone-display WxH@SCALE] [--panel-port N] [--panel-socket PATH] [--audio-socket PATH] [--panel WxH[@PPI]] [--panel2 WxH] [--touch-rotate DEG] [--refresh HZ] [--serial SERIAL] [--sileo] [--tweaks] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... [--gpu-only PROGRAM]... "
           "[--scratch DIR] [--pacga-trap] [--battery-socket PATH] [--torch-socket PATH] [--wifi-socket PATH] "
-          "[--avc-decoder] [--hevc-decoder] [--vp9-decoder] [--av1-decoder] "
+          "[--avc-decoder] [--hevc-decoder] [--vp9-decoder] [--av1-decoder] [--gpu-display N] "
           "/guest/program [args...]\n");
   exit(2);
 }
@@ -190,6 +190,12 @@ int main(int argc, char** argv) {
     }
     else if (!strcmp(argv[i], "--gpu-record") && i + 1 < argc) gpu_record = argv[++i];
     else if (!strcmp(argv[i], "--gpu") && i + 1 < argc) gpu_host = argv[++i];
+    else if (!strcmp(argv[i], "--gpu-display") && i + 1 < argc) {
+      // The display whose frames the GPU host's display (--display) shows: a fold's other
+      // display keeps its frames on the panel link, whose window is of the panel in use's own
+      // (iokit.cpp's present). The app's window is of the GPU display's size (--mode).
+      iokit::g_gpu_display = atoi(argv[++i]);
+    }
     else if (!strcmp(argv[i], "--gpu-only") && i + 1 < argc) gpu::allow_only(argv[++i]);
     else if (!strcmp(argv[i], "--gpu-not") && i + 1 < argc) gpu::keep_from(argv[++i]);
     else if (!strcmp(argv[i], "--scratch") && i + 1 < argc) scratch = argv[++i];

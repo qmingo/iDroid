@@ -396,6 +396,11 @@ struct Client {
 constexpr int kPresentDrawnMs = 50;
 // PanVK submits in bursts, so a frame's picture can arrive after the default wait.
 constexpr int kPresentDrawnPanVkMs = 250;
+// Consecutive presents of one surface without a picture (present_drawn_ms each) before its
+// presents are refused until another surface draws (present): a draw the display refuses
+// every time must not hold the guest's swaps forever. Three: a frame the GPU draws slowly
+// misses once, a systematic refusal misses every frame.
+constexpr int kPresentNoDrawRefuseAfter = 3;
 
 class Host {
  public:
@@ -3618,11 +3623,25 @@ class Host {
     copies_.erase(pending);
     if (state == CopyState::kRefused) return kIOReturnUnsupported;
     const bool drawn = state == CopyState::kDrawn;
-    if (drawn)
+    if (drawn) {
       *copied = 1;
-    else if (++presents_not_drawn_ <= 10 || presents_not_drawn_ % 256 == 0)
+      presents_not_drawn_ = 0;
+    } else if (++presents_not_drawn_ <= 10 || presents_not_drawn_ % 256 == 0) {
       say("the display: no copy of surface %u's present after %d ms (%llu so far)", surface, present_drawn_ms_,
           (unsigned long long)presents_not_drawn_.load());
+    }
+    if (!drawn && presents_not_drawn_ >= kPresentNoDrawRefuseAfter) {
+      // The display keeps the frame it shows, and the present's surface is still the host's
+      // (its copy never finished): a swap of it comes back Held each time, whose release only
+      // a draw signals, so the guest's swaps would pile up on a window that draws nothing.
+      // Refuse the surface's presents from here on, so its swaps come back declined and the
+      // panel link reads its frames; a present of another surface that draws clears this.
+      refused_surface_ = surface;
+      presents_not_drawn_ = 0;
+      say("the display: no picture of surface %u's presents in %d waits of %d ms; refusing them until another is shown",
+          surface, kPresentNoDrawRefuseAfter, present_drawn_ms_);
+      return kIOReturnUnsupported;
+    }
     hold.unlock();
     // Placement also needs the measured work when performance hints are disabled.
     const uint64_t now = since_ns ? record_now_ns() : 0;
