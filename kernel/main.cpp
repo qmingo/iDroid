@@ -19,6 +19,7 @@
 #include "battery.h"
 #include "cpu_topo.h"
 #include "darwin.h"
+#include "diskimage.h"
 #include "fileport.h"
 #include "sensors.h"
 #include "gpu.h"
@@ -297,6 +298,9 @@ int main(int argc, char** argv) {
   trap::init_status_lock();  // serialize file status flag updates across guest processes
   hostlink::init_brightness();  // before fork: guest backlight publishes into shm for the panel
   trap::init_ino_cache();  // before the first fork: shared fsgetpath/openbyid inode cache
+  // The disk images' volumes an earlier boot left: gone. Only by the macOS system's own boot
+  // (not a --scratch run or a single program beside a running guest, whose volumes they are).
+  if (identity::mac() && !scratch && !strcmp(program, "/sbin/launchd")) diskimage::boot();
   trap::init_boot_session_uuid();  // before the first fork: single boot-wide kern.bootsessionuuid
   iokit::init_panel_power();
   battery::init();  // before the first fork: every guest process reads the same report

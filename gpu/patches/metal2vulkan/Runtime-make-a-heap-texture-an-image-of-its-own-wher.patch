@@ -22,7 +22,7 @@ Signed-off-by: tiiime <kjxstar@gmail.com>
  1 file changed, 45 insertions(+), 3 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index 830ea1a77c04f8e6e133aa6efa26670ff66a8d89..1b0997ed98dcec442c52a6083634fcffdc889dc3 100644
+index 69a98f1098a39600e8403da92ef0e63f56ef7ffc..afb07931c700eb647a758dd087d0c4669a8b6539 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
 @@ -1767,7 +1767,31 @@ impl Device {

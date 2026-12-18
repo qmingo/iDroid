@@ -84,6 +84,7 @@ EXPECTED_HOST_ORDER = [
     "clipboardrestoretest",
     "coalitionpolicytest",
     "systemeventtest",
+    "diskimagetest",
     "mmaptailtest",
     "workqueue_pending",
     "sandboxtest",

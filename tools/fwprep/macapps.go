@@ -117,15 +117,9 @@ func unpackMacApps(home, name string) error {
 	if !info.Mode().IsRegular() || info.Size() > 4<<30 {
 		return errDMGFormat
 	}
-	q := make([]byte, 65536)
-	n, err := unix.Fgetxattr(fd, quarantineAttr, q)
-	if err != nil && err != noXattr && err != unix.ENOTSUP {
-		return err
-	}
+	q, err := imageQuarantine(fd)
 	if err != nil {
-		q = nil
-	} else {
-		q = q[:n]
+		return err
 	}
 
 	vol, err := appImage(file, info.Size())
@@ -274,6 +268,20 @@ type appWriter struct {
 	links      []string
 	entries    int
 	seen       map[uint64]bool
+}
+
+// imageQuarantine is shared by Downloads import and Finder attachments. Read
+// from the opened image so a pathname replacement cannot change its provenance.
+func imageQuarantine(fd int) ([]byte, error) {
+	q := make([]byte, 65536)
+	n, err := unix.Fgetxattr(fd, quarantineAttr, q)
+	if err == noXattr || err == unix.ENOTSUP {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return q[:n], nil
 }
 
 func (w *appWriter) mark(f *os.File) error {

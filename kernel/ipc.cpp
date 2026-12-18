@@ -1189,7 +1189,16 @@ bool copyin_in(int t, uint32_t name, uint32_t disposition, uint32_t* id_out, uin
       break;
     case 17:  // MOVE_SEND
       if (!e->send_urefs) return false;
-      if (--e->send_urefs == 0 && !e->recv && !e->sonce) free_name_in(t, name);
+      if (e->send_urefs == 1 && p.kind == Kind::kKobj && p.kobj == mig::Kobj::kTask &&
+          p.kobj_data == static_cast<uint64_t>(t)) {
+        // The task's own port is pinned, as XNU pins task self: its last reference moves as
+        // a copy, and the name stays (tests/abi/taskselfrefs.c). Chromium's helpers
+        // send mach_task_self() with MOVE_SEND; losing the name, every later MIG call to it
+        // failed with MACH_SEND_INVALID_DEST and they ended at their first shared memory.
+        p.srights++;
+      } else if (--e->send_urefs == 0 && !e->recv && !e->sonce) {
+        free_name_in(t, name);
+      }
       *right_out = R_SEND;
       break;
     case 18:  // MOVE_SEND_ONCE
