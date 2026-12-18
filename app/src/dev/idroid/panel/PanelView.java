@@ -1132,7 +1132,9 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 if (c != null) {
                     try {
                         synchronized (lock) {
-                            c.drawColor(Color.BLACK);
+                            // A Duo's frame letterboxes on a Fold6's panel: fill the bars with the
+                            // desktop wallpaper's edge (sampled #74A7FF) rather than black.
+                            c.drawColor(duo ? 0xFF74A7FF : Color.BLACK);
                             c.save();
                             boolean turned = canPose();  // under the GPU's layer the panel lies flat
                             if (posed && turned) c.concat(pose);
