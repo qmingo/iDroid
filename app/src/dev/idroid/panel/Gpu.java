@@ -218,6 +218,7 @@ final class Gpu {
                         return serviceOptions(home, true, device == Device.PHONE && enableCamera);
                     List<String> o = options(c, home, a.small, enableCamera);
                     if (a.probe == Probe.APPS) Collections.addAll(o, "--gpu-not", "backboardd");
+                    if (device == Device.DUO) Collections.addAll(o, "--gpu-not", "MercuryPosterExtension");
                     return o;
                 }
                 if (p.isAlive()) timedOut = true;

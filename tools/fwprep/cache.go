@@ -1425,7 +1425,7 @@ func refreshCachePatches(root string) error {
 // arm64e.x1 app CompatibilityState=2 (32-bit deprecated, SpringBoard's "update required"
 // alert). Drop the stale stores and installd's build record once, so lsd and installd
 // re-scan the apps against the working answer.
-const duoLSVersion = "1\n"
+const duoLSVersion = "2\n"
 
 func clearDuoLaunchServicesCaches(root string) error {
 	stamp := filepath.Join(root, "System/Library/Caches/idroid/ls-cache.version")
