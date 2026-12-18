@@ -19,6 +19,11 @@ inline constexpr uint32_t kHostPrivName = 0x303;
 inline constexpr uint32_t kClockName = 0x403;
 
 inline constexpr int kMaxTasks = 512;
+// Per-task allocation threshold on live Kind::kNormal receive ports for non-launchd tasks
+// (pid != 1): enforced on port_allocate and port_construct so a leaking daemon gets
+// KERN_NO_SPACE instead of exhausting the global port table. Incoming MOVE_RECEIVE and
+// PORT_DESTROYED transfers still deliver above this threshold so in-flight rights are not lost.
+inline constexpr uint32_t kMaxTaskRecvPorts = 16384;
 void processor_set_counts(uint32_t& tasks, uint32_t& threads);
 bool port_space_basic_info(int t, uint32_t& table_size, uint32_t& inuse);
 
@@ -33,6 +38,7 @@ void notify_fileport_drop(int task);
 // switch to it in the new process, and its teardown when the process ends.
 // The guest pid of task t (-1: none).
 int32_t pid_of_task(int t);
+void set_task_comm(int task, const char* path_or_comm);
 int task_create_for_spawn(int32_t pid, int parent_task, bool inherit_vm = false);
 void become_task(int task);
 // A late reaper must not destroy another process that reused the slot.
@@ -91,6 +97,8 @@ bool audit_session_has_port(int32_t asid);
 uint32_t io_object_port(uint32_t node);
 // Ends the kernel object of this task that `name` stands for (a thread, a semaphore).
 void kobject_destroy(uint32_t name);
+// The same for the thread port of kobject_key `key`, whatever names it has now.
+void kobject_destroy_key(uint64_t key);
 // The kernel object behind a name (kNone if it is not one).
 mig::Kobj kobject_of(uint32_t name, uint64_t* data = nullptr);
 // Stable identity of an alive `kind` kernel object owned by this task behind `name` (0 if not).
@@ -105,7 +113,10 @@ enum : uint32_t {
   MACH_SEND_INVALID_DATA = 0x10000002,
   MACH_SEND_INVALID_DEST = 0x10000003,
   MACH_SEND_TIMED_OUT = 0x10000004,
+  MACH_SEND_MSG_TOO_SMALL = 0x10000008,
   MACH_SEND_INVALID_RIGHT = 0x1000000a,
+  MACH_SEND_TOO_LARGE = 0x1000000e,
+  MACH_SEND_INVALID_TYPE = 0x1000000f,
   MACH_SEND_INVALID_HEADER = 0x10000010,
   MACH_RCV_INVALID_NAME = 0x10004002,
   MACH_RCV_TIMED_OUT = 0x10004003,
@@ -125,7 +136,7 @@ enum : uint32_t {
 };
 
 // --- name space -------------------------------------------------------------------
-uint32_t port_allocate(uint32_t right);  // MACH_PORT_RIGHT_RECEIVE 1, PORT_SET 3, DEAD_NAME 4
+uint32_t port_allocate(uint32_t right, int* kr_out = nullptr);  // MACH_PORT_RIGHT_RECEIVE 1, PORT_SET 3, DEAD_NAME 4
 // mach_port_allocate in the space `task` (a name in this task's space) stands for: another
 // task's through its task port, else this task's. A kern_return_t; *name is in that space.
 int port_allocate_task(uint32_t task, uint32_t right, uint32_t* name);
@@ -164,7 +175,7 @@ int port_insert_right_task(uint32_t task, uint32_t name, uint32_t poly, uint32_t
 int port_type_task(uint32_t task, uint32_t name, uint32_t* type);
 int port_request_notification_task(uint32_t task, uint32_t name, int32_t msgid, uint32_t sync,
                                    uint32_t notify, uint32_t disposition, uint32_t* previous);
-uint32_t port_construct(uint64_t options_ptr, uint64_t context);
+uint32_t port_construct(uint64_t options_ptr, uint64_t context, int* kr_out = nullptr);
 int port_destruct(uint32_t name, int32_t srdelta, uint64_t guard);
 int port_destroy(int task, uint32_t name, int32_t expected_pid = -1);
 int port_deallocate(uint32_t name);

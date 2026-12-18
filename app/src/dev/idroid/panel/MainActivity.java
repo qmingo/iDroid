@@ -46,6 +46,7 @@ public final class MainActivity extends Activity {
     private volatile boolean linkDecided;  // this link's answer to whose volume is newer is in
     private volatile boolean muteReplay;  // the answer's: the level from before it is not applied
     private PanelView panel;
+    private int appliedThemeMode = ThemePrefs.SYSTEM;
     private GuestQuickActions quickActions;
     private PerformanceOverlay performance;
     private HomeReady homeReady;
@@ -54,6 +55,13 @@ public final class MainActivity extends Activity {
     private DisplayManager displayManager;
     private android.os.PowerManager powerManager;
     private Object thermalListener;
+    private boolean powerSave;
+    private int thermalStatus;
+    private boolean hasSyncedRefresh;
+    private int lastRefreshDisplayId;
+    private float lastRefreshModeHz;
+    private float lastRefreshLiveHz;
+    private boolean lastRefreshCapped;
     private int lastDisplayRotationState = -1;
     private final DisplayManager.DisplayListener displayListener = new DisplayManager.DisplayListener() {
         @Override public void onDisplayAdded(int displayId) { }
@@ -95,7 +103,15 @@ public final class MainActivity extends Activity {
     @android.annotation.TargetApi(29)
     private void registerThermalListener() {
         if (powerManager == null) return;
-        android.os.PowerManager.OnThermalStatusChangedListener l = status -> syncDisplayRefreshRate();
+        android.os.PowerManager.OnThermalStatusChangedListener l =
+                new android.os.PowerManager.OnThermalStatusChangedListener() {
+                    @Override
+                    public void onThermalStatusChanged(int status) {
+                        if (thermalListener != this) return;
+                        thermalStatus = status;
+                        syncDisplayRefreshRate();
+                    }
+                };
         powerManager.addThermalStatusListener(getMainExecutor(), l);
         thermalListener = l;
     }
@@ -110,15 +126,22 @@ public final class MainActivity extends Activity {
     }
 
     @android.annotation.TargetApi(29)
+    private int currentThermalStatus() {
+        return powerManager != null ? powerManager.getCurrentThermalStatus() : 0;
+    }
+
+    @android.annotation.TargetApi(29)
     private boolean isThermallyThrottled() {
-        return powerManager != null
-                && powerManager.getCurrentThermalStatus() >= android.os.PowerManager.THERMAL_STATUS_MODERATE;
+        return thermalStatus >= android.os.PowerManager.THERMAL_STATUS_MODERATE;
+    }
+
+    private void refreshPowerState() {
+        powerSave = powerManager != null && powerManager.isPowerSaveMode();
+        thermalStatus = Build.VERSION.SDK_INT >= 29 ? currentThermalStatus() : 0;
     }
 
     private boolean isDisplayRateCapped() {
-        if (powerManager == null) return false;
-        return powerManager.isPowerSaveMode()
-                || (Build.VERSION.SDK_INT >= 29 && isThermallyThrottled());
+        return powerSave || (Build.VERSION.SDK_INT >= 29 && isThermallyThrottled());
     }
 
     @SuppressWarnings("deprecation")
@@ -146,9 +169,23 @@ public final class MainActivity extends Activity {
         android.view.Display.Mode mode = d.getMode();
         float modeHz = mode != null ? mode.getRefreshRate() : 0f;
         float liveHz = d.getRefreshRate();
-        if (modeHz > 0f || liveHz > 0f) {
-            DisplayLink.displayRefreshRate(d.getDisplayId(), modeHz, liveHz, isDisplayRateCapped());
-        }
+        if (!(modeHz > 0f || liveHz > 0f)) return;
+        int displayId = d.getDisplayId();
+        boolean capped = isDisplayRateCapped();
+        boolean unchanged = hasSyncedRefresh
+                && displayId == lastRefreshDisplayId
+                && Float.floatToIntBits(modeHz) == Float.floatToIntBits(lastRefreshModeHz)
+                && Float.floatToIntBits(liveHz) == Float.floatToIntBits(lastRefreshLiveHz)
+                && capped == lastRefreshCapped;
+        // Re-check native frame flow when uncapped and liveHz is a valid rate below modeHz,
+        // since silent vendor caps can start while idle and only latch once frames flow.
+        if (unchanged && (capped || !(modeHz > 0f && liveHz >= 30f && liveHz < modeHz))) return;
+        hasSyncedRefresh = true;
+        lastRefreshDisplayId = displayId;
+        lastRefreshModeHz = modeHz;
+        lastRefreshLiveHz = liveHz;
+        lastRefreshCapped = capped;
+        DisplayLink.displayRefreshRate(displayId, modeHz, liveHz, capped);
     }
 
     private Kernel.EndListener end;  // Kernel.onEnd while this activity is the one
@@ -202,7 +239,7 @@ public final class MainActivity extends Activity {
     }
 
     private MacControls newMacControls() {
-        MacControls controls = new MacControls(this, () -> link);
+        MacControls controls = new MacControls(this, () -> link, () -> GuestClipboard.macMenu(this));
         if (macExternal != null) controls.setOnExternalToggle(macExternal::toggle);
         controls.setOnBarChange(() -> syncPerformanceOverlay(isInPictureInPictureMode()));
         return controls;
@@ -257,7 +294,10 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void attachBaseContext(android.content.Context base) {
-        super.attachBaseContext(AppLanguage.wrap(base));
+        appliedThemeMode = ThemePrefs.mode(base);
+        // Theme first sets uiMode, then the language wrapper copies that configuration and
+        // applies the selected locale, so both choices survive on the same Context.
+        super.attachBaseContext(AppLanguage.wrap(ThemePrefs.wrap(base)));
     }
 
     @Override
@@ -354,6 +394,7 @@ public final class MainActivity extends Activity {
         if (device.iphone()) quickActions = new GuestQuickActions(this, panel);
         if (device == Device.PHONE) bootHelp = new BootHelp(this);
         if (savedInstanceState == null) handleQuickActions(getIntent());
+        else pendingQuickActions = savedInstanceState.getBoolean("pending_quick_actions", false);
         UpdateCheck.onLaunch(this);  // a newer release on GitHub: offered in a dialog
     }
 
@@ -376,6 +417,7 @@ public final class MainActivity extends Activity {
     }
 
     private boolean pendingQuickActions;
+    private boolean recreatePendingQuickActions;
 
     /** A completed back with no left-edge gesture closes macOS IME, takes iOS Home, or leaves the app. */
     private void backWithoutGesture() {
@@ -853,13 +895,20 @@ public final class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
-        if (!isFinishing() && AppLanguage.needsRefresh(this)) {
+        if (!isFinishing() && (AppLanguage.needsRefresh(this)
+                || appliedThemeMode != ThemePrefs.mode(this))) {
+            if (pendingQuickActions) {
+                recreatePendingQuickActions = true;
+                pendingQuickActions = false;
+            }
             recreate();
             return;
         }
         resumed = true;
+        refreshPowerState();
         syncMacDisplay();
         followDuoFold();
+        syncDisplayRefreshRate();
         if (quickActions != null) quickActions.setActive(!isInPictureInPictureMode());
         if (mic != null) mic.focus(hasWindowFocus() && !isInPictureInPictureMode());
         if (mac && panel != null) panel.reloadMacPrefs();
@@ -872,6 +921,12 @@ public final class MainActivity extends Activity {
         applyPanelBrightness();
         applyImmersiveMode();
         syncPerformanceOverlay(isInPictureInPictureMode());
+    }
+
+    @Override
+    protected void onSaveInstanceState(android.os.Bundle out) {
+        super.onSaveInstanceState(out);
+        out.putBoolean("pending_quick_actions", pendingQuickActions || recreatePendingQuickActions);
     }
 
     @Override
@@ -934,6 +989,10 @@ public final class MainActivity extends Activity {
             else displayManager.registerDisplayListener(displayListener, volumeHandler);
         }
         if (Build.VERSION.SDK_INT >= 29) registerThermalListener();
+        android.content.IntentFilter powerSaveFilter = new android.content.IntentFilter(android.os.PowerManager.ACTION_POWER_SAVE_MODE_CHANGED);
+        if (Build.VERSION.SDK_INT >= 33) registerReceiver(powerSaveMode, powerSaveFilter, android.content.Context.RECEIVER_NOT_EXPORTED);
+        else registerReceiver(powerSaveMode, powerSaveFilter);
+        refreshPowerState();
         if (orientationLock != null) orientationLock.start();
         android.view.Display startDisplay = currentDisplay();
         lastDisplayRotationState = displayRotationState(startDisplay);
@@ -951,9 +1010,22 @@ public final class MainActivity extends Activity {
         new Thread(() -> {  // (it looks for a running system at its panel socket first)
             boolean first = Setup.firstBoot(app);  // before the boot: it makes what tells
             BootStats previous = Kernel.stats;
-            Kernel.State state = Kernel.boot(app);
+            // The service follows the guest, not the Activity connection. Keep the
+            // decision with boot so an old failure cannot stop a newer guest.
+            synchronized (Kernel.class) {
+                Kernel.State state = Kernel.boot(app);
+                if (state != Kernel.State.RUNNING) {
+                    BackgroundService.stop();
+                    boolean gpu = state == Kernel.State.FAILED && Kernel.gpuRequired();
+                    runOnUiThread(() -> showBootFailure(startLink, state, gpu));
+                    return;
+                }
+                BackgroundService.start(app);
+            }
+            // The Mac has no SendToAndroid poller. Refresh Android's cached roots after repair.
+            if (Device.current(app) == Device.MAC) IosFiles.rootsChanged(app);
             // A reconnect skips GuestFiles.install. Never create input for a running guest.
-            if (state == Kernel.State.RUNNING && MicLink.available(app)) {
+            if (MicLink.available(app)) {
                 runOnUiThread(() -> {
                     if (link != startLink) return;  // onStop retired this connection
                     mic = new MicLink(this);
@@ -963,10 +1035,8 @@ public final class MainActivity extends Activity {
             BootStats current = Kernel.stats;
             panel.observe(startLink, current, previous != current);
             if (orientationLock != null) orientationLock.onBootObserved(current, previous != current);
-            if (state != Kernel.State.FAILED) {
-                startLink.start(PanelLink.socketPath(app));
-                startSound.start(app, AudioLink.socketPath(app));
-            }
+            startLink.start(PanelLink.socketPath(app));
+            startSound.start(app, AudioLink.socketPath(app));
             if (homeReady != null) {
                 // A new boot has now removed the previous marker. onStop retires the link
                 // before stopping these watches; check it under the same lock as stop().
@@ -974,28 +1044,10 @@ public final class MainActivity extends Activity {
                     if (!startLink.stopped()) homeReady.start();
                 }
             }
-            if (state == Kernel.State.FAILED) {
-                panel.setStatus(Device.current(app).words(app.getString(R.string.status_failed)).toString(),
-                        Kernel.gpuRequired() ? Device.current(app).words(app.getString(R.string.gpu_required)).toString()
-                                : app.getString(R.string.status_failed_detail));
-                // The guide's GPU step says what the device lacks, and is where CPU rendering
-                // can be chosen: a system installed by a version that drew on the CPU unasked.
-                if (Kernel.gpuRequired()) runOnUiThread(() -> {
-                    if (isFinishing() || isDestroyed()) return;
-                    startActivity(new android.content.Intent(app, SetupActivity.class).putExtra(SetupActivity.GPU_STEP, true)
-                            .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK
-                                    | android.content.Intent.FLAG_ACTIVITY_CLEAR_TASK));
-                    finish();
-                });
-            } else if (first) {
-                panel.clearFailure();  // a first boot on its way is not the failure the last one left
+            panel.clearFailure(first || Kernel.started());
+            if (first)
                 panel.setStatus(app.getString(R.string.status_first_boot), app.getString(R.string.status_first_boot_detail));
-            }
-            else if (Kernel.started())
-                panel.clearFailure();  // a new system: the failure the last boot ended with is not its own
-            if (state == Kernel.State.RUNNING) BackgroundService.start(app);  // iOS keeps running while the app is elsewhere
-            else BackgroundService.stop();
-            if (state == Kernel.State.RUNNING && Kernel.started()) watchBoot(app);
+            if (Kernel.started()) watchBoot(app);
         }, "boot").start();
         if (!isInPictureInPictureMode()) openCameraLink();
         haptics = HapticLink.open(this, startSound::outputLatencyMs);
@@ -1010,14 +1062,31 @@ public final class MainActivity extends Activity {
         android.content.IntentFilter ringer = new android.content.IntentFilter(android.media.AudioManager.RINGER_MODE_CHANGED_ACTION);
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(ringerMode, ringer, android.content.Context.RECEIVER_NOT_EXPORTED);
         else registerReceiver(ringerMode, ringer);
-        android.content.IntentFilter powerSave = new android.content.IntentFilter(android.os.PowerManager.ACTION_POWER_SAVE_MODE_CHANGED);
-        if (Build.VERSION.SDK_INT >= 33) registerReceiver(powerSaveMode, powerSave, android.content.Context.RECEIVER_NOT_EXPORTED);
-        else registerReceiver(powerSaveMode, powerSave);
         if (macExternal != null) macExternal.start();
         if (Device.current(this) == Device.PHONE) motionLink = MotionLink.start(this);
         if (Device.current(this).ios()) LocationLink.start(this);  // while iDroid is in front (where the permission is granted)
         // What iOS puts in On My iPhone > Send to Android, in Download/iOS.
         if (Device.current(this).ios()) SendToAndroid.start(this);
+    }
+
+    private void showBootFailure(PanelLink startLink, Kernel.State state, boolean gpu) {
+        if (link != startLink || isFinishing() || isDestroyed()) return;
+        Device device = Device.current(this);
+        String detail;
+        if (state == Kernel.State.NO_FIRMWARE)
+            detail = getString(R.string.first_boot_no_firmware);
+        else if (gpu)
+            detail = device.words(getString(R.string.gpu_required)).toString();
+        else
+            detail = getString(R.string.settings_title) + " → " + getString(R.string.settings_logs);
+        panel.showFailure(device.words(getString(R.string.status_failed)).toString(), detail);
+        if (gpu) {
+            // The guide explains what's missing and lets the user choose CPU rendering.
+            startActivity(new android.content.Intent(this, SetupActivity.class).putExtra(SetupActivity.GPU_STEP, true)
+                    .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK
+                            | android.content.Intent.FLAG_ACTIVITY_CLEAR_TASK));
+            finish();
+        }
     }
 
     /**
@@ -1034,6 +1103,7 @@ public final class MainActivity extends Activity {
     private final android.content.BroadcastReceiver powerSaveMode = new android.content.BroadcastReceiver() {
         @Override
         public void onReceive(android.content.Context context, android.content.Intent intent) {
+            powerSave = powerManager != null && powerManager.isPowerSaveMode();
             syncDisplayRefreshRate();
         }
     };
@@ -1230,6 +1300,9 @@ public final class MainActivity extends Activity {
         link.stop();
         if (homeReady != null) homeReady.stop();
         if (macExternal != null) macExternal.stop();
+        hasSyncedRefresh = false;
+        powerSave = false;
+        thermalStatus = 0;
         link = new PanelLink(panel, this);
         panel.setLink(link);
         super.onStop();

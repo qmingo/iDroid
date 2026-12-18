@@ -303,11 +303,6 @@ jobs:
           path: build/gpu/driver
           key: ${{ steps.driver.outputs.cache-primary-key }}
 
-      - name: Sileo and Procursus rootless bootstrap
-        run: |
-          command -v zstd >/dev/null || { sudo apt-get update -q && sudo apt-get install -y -q zstd; }
-          scripts/build-sileo.sh
-
       - name: Signing key
         id: key
         env:

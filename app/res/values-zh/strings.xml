@@ -187,6 +187,8 @@
 
     <!-- 设置（SettingsActivity），长按 App 图标进入。 -->
     <string name="settings_title">设置</string>
+<string name="settings_search_hint">搜索设置项</string>
+<string name="settings_search_empty">没有匹配的设置项</string>
     <string name="settings_version">版本 %1$s</string>
     <string name="settings_update">检查更新</string>
     <string name="settings_beta">接收测试版</string>
@@ -199,6 +201,11 @@
     <string name="settings_language_guest">客体系统语言</string>
     <string name="settings_language_guest_system">跟随 Android</string>
     <string name="settings_language_guest_note">客体系统将在下次启动时使用此语言。</string>
+    <string name="settings_appearance">外观</string>
+    <string name="settings_theme">主题模式</string>
+    <string name="theme_system">跟随系统</string>
+    <string name="theme_light">浅色</string>
+    <string name="theme_dark">深色</string>
     <string name="settings_device">设备</string>
     <string name="settings_cat_display">显示与图形</string>
     <string name="settings_cat_controls">导航与输入</string>
@@ -289,6 +296,7 @@
     <string name="settings_gpu_driver">GPU 驱动</string>
     <string name="settings_gpu_driver_auto">自动</string>
     <string name="settings_gpu_driver_turnip">Turnip</string>
+    <string name="settings_gpu_driver_panvk">PanVK</string>
     <string name="settings_gpu_driver_system">系统驱动</string>
     <string name="settings_turnip_mode">Turnip GPU 模式</string>
     <string name="settings_turnip_detail">%1$s · 下次启动时生效</string>
@@ -371,15 +379,17 @@
     <string name="running_title">iOS 正在运行</string>
     <string name="running_text">在后台保持运行，以便通知和计时器继续工作。</string>
     <string name="settings_sileo">Sileo 与 rootless 环境</string>
-    <string name="settings_sileo_detail">在 /var/jb 下安装 Procursus 命令行工具、dpkg/apt 与 Sileo</string>
+    <string name="settings_sileo_detail">下载并在 /var/jb 下安装 Procursus 命令行工具、dpkg/apt 与 Sileo</string>
     <string name="settings_sileo_confirm">启用 Sileo？</string>
     <string name="settings_sileo_enable">启用</string>
-    <string name="settings_sileo_warning">仅供学习。Sileo 默认关闭。首次启用后，下次启动将安装 Sileo 和 Procursus。再次启用会沿用现有环境，不会恢复已卸载的软件包。软件包能运行脚本并修改虚拟设备中的文件，请只安装可信的软件包。\n\n插件注入需单独开启开关并安装注入器。关闭 Sileo 后，已安装的软件包和图标仍会保留。</string>
+    <string name="settings_sileo_warning">仅供学习。Sileo 默认关闭。Sileo 和 Procursus 引导环境不属于 iDroid：启用时会从各自项目（github.com/Sileo 与 apt.procurs.us）下载（约 23 MB），它们按各自的许可证提供，并在下次启动时安装。再次启用会沿用现有环境，不会恢复已卸载的软件包。软件包能运行脚本并修改虚拟设备中的文件，请只安装可信的软件包。\n\n插件注入需单独开启开关并安装注入器。关闭 Sileo 后，已安装的软件包和图标仍会保留。</string>
+    <string name="settings_sileo_downloading">正在下载 Sileo 和 Procursus 引导环境… %1$d%%</string>
+    <string name="settings_sileo_download_failed">无法下载 Sileo 和 Procursus 引导环境，Sileo 保持关闭。\n\n%1$s</string>
     <string name="settings_tweaks">启用插件注入</string>
-    <string name="settings_tweaks_detail">下次启动时将已安装的插件加载到 SpringBoard 和客体应用</string>
+    <string name="settings_tweaks_detail">下次启动时将已安装的插件加载到 SpringBoard、客体应用及插件指定的系统守护进程</string>
     <string name="settings_tweaks_confirm">启用插件注入？</string>
     <string name="settings_tweaks_enable">启用注入</string>
-    <string name="settings_tweaks_warning">默认关闭。此设置在下次启动时生效，且仅在安装了兼容的注入器和插件后才会加载插件。插件在 SpringBoard 和客体应用中运行，可读取或修改客体数据，也可能导致崩溃或无法启动。请只安装可信且兼容此 iOS 版本的插件。\n\nSpringBoard 连续崩溃后，iDroid 会尝试不加载插件启动并显示安全模式提醒；此措施无法解决所有故障。若需恢复，请关闭此开关并重启客体系统，再到 Sileo 中移除有问题的插件。关闭开关不会卸载软件包或撤销其改动。</string>
+    <string name="settings_tweaks_warning">默认关闭。此设置在下次启动时生效，且仅在安装了兼容的注入器和插件后才会加载插件。插件在 SpringBoard、客体应用及其指定的系统守护进程中运行，可读取或修改客体数据，也可能导致崩溃或无法启动。请只安装可信且兼容此 iOS 版本的插件。\n\nSpringBoard 连续崩溃后，iDroid 会尝试不加载插件启动并显示安全模式提醒；此措施无法解决所有故障。若需恢复，请关闭此开关并重启客体系统，再到 Sileo 中移除有问题的插件。关闭开关不会卸载软件包或撤销其改动。</string>
     <string name="safemode_channel">安全模式提醒</string>
     <string name="safemode_title">SpringBoard 已进入安全模式</string>
     <string name="safemode_body_culprit">启用插件后 SpringBoard 反复崩溃，已临时禁用插件。\n\n疑似插件：%1$s\n\n请打开 Sileo 卸载该插件，然后注销桌面。</string>

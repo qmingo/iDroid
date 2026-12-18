@@ -13,4 +13,5 @@
     <string name="gpu_cpu_wait">Use anyway (%1$d)</string>
     <string name="settings_cpu_rendering">CPU rendering (not supported)</string>
     <string name="settings_cpu_rendering_detail">iOS starts although this device\'s GPU cannot draw for it. Slow; problems of speed or drawing are expected.</string>
+    <string name="settings_cpu_rendering_lighter">To spare the processor, the iPhone is drawn at 2× and iOS\'s Reduce Transparency is turned on. Applies at the next iPhone boot.</string>
 </resources>

@@ -30,6 +30,7 @@
 #include <new>
 
 #include "avc.h"
+#include "iokit.h"
 #include "commpage.h"
 #include "darwin.h"
 #include "ipc.h"
@@ -40,6 +41,7 @@
 #include "log.h"
 #include "memobj.h"
 #include "proc.h"
+#include "threads.h"
 #include "trap.h"
 #include "vm.h"
 
@@ -61,7 +63,8 @@ thread_local ThreadHost* g_tls_th = nullptr;
 
 // Darwin POSIX signals that ikernel safely maps to Linux signals for guest delivery/masking.
 // Fault signals (SIGILL/SIGTRAP/SIGFPE/SIGBUS/SIGSEGV/SIGSYS), uncatchable signals
-// (SIGKILL/SIGSTOP), and ikernel internal signals (kDumpSignal/kSuspendSignal) are excluded.
+// (SIGKILL/SIGSTOP), and ikernel internal signals (kDumpSignal/kSuspendSignal/kTerminateSignal)
+// are excluded.
 static constexpr int kDeliverableDarwinSigs[] = {
     1 /*SIGHUP*/,  2 /*SIGINT*/,   3 /*SIGQUIT*/,  6 /*SIGABRT*/,  13 /*SIGPIPE*/,
     14 /*SIGALRM*/, 15 /*SIGTERM*/, 16 /*SIGURG*/,  18 /*SIGTSTP*/, 19 /*SIGCONT*/,
@@ -78,7 +81,8 @@ static bool is_deliverable_darwin_sig(int dsig) {
 
 static int deliverable_linux_to_darwin(int lsig) {
   if (lsig == SIGSYS || lsig == SIGSEGV || lsig == SIGBUS || lsig == SIGILL ||
-      lsig == SIGTRAP || lsig == SIGFPE || lsig == kDumpSignal || lsig == kSuspendSignal)
+      lsig == SIGTRAP || lsig == SIGFPE || lsig == kDumpSignal || lsig == kSuspendSignal ||
+      lsig == kTerminateSignal)
     return 0;
   int dsig = proc::linux_signal_to_darwin(lsig);
   return is_deliverable_darwin_sig(dsig) ? dsig : 0;
@@ -91,6 +95,7 @@ int create_host_thread(pthread_t* t, const pthread_attr_t* attr, void* (*main)(v
   sigemptyset(&set);
   sigaddset(&set, kDumpSignal);
   sigaddset(&set, kSuspendSignal);
+  sigaddset(&set, kTerminateSignal);
   for (int dsig : kDeliverableDarwinSigs) {
     int lsig = proc::darwin_signal_to_linux(dsig);
     if (lsig > 0) sigaddset(&set, lsig);
@@ -109,6 +114,7 @@ static void dump_signal_mask(int how) {
   sigemptyset(&set);
   sigaddset(&set, kDumpSignal);
   sigaddset(&set, kSuspendSignal);
+  sigaddset(&set, kTerminateSignal);
   pthread_sigmask(how, &set, nullptr);
 }
 extern char g_exe_path[1024];
@@ -176,13 +182,32 @@ ThreadHost* live_find(uint32_t port) {
     ThreadHost* th = slot.load(std::memory_order_acquire);
     if (th && __atomic_load_n(&th->thread_port, __ATOMIC_ACQUIRE) == port) return th;
   }
-  // task_threads can hand out another name for a thread whose own name was dropped: it
-  // names the same port, whose stable key the thread keeps.
+  // task_threads can hand out another name for a thread whose own name was dropped, and a
+  // right moved through a message (thread_create_running's reply) comes back under a new one:
+  // each names the same port, whose stable key the thread keeps.
   uint64_t key = ipc::kobject_key(port, mig::Kobj::kThread);
   if (!key) return nullptr;
   for (auto& slot : g_live) {
     ThreadHost* th = slot.load(std::memory_order_acquire);
     if (th && __atomic_load_n(&th->thread_port_key, __ATOMIC_ACQUIRE) == key) return th;
+  }
+  return nullptr;
+}
+
+// The live thread whose port has the stable key `key`. A thread's own name can be stale (a
+// thread_create_running thread's is moved away by the reply, and the name can later stand for
+// another port), so only the key says which thread a port is. A thread with no key yet has
+// its own name's, as live_threads derives it.
+ThreadHost* live_find_key(uint64_t key) {
+  for (auto& slot : g_live) {
+    ThreadHost* th = slot.load(std::memory_order_acquire);
+    if (!th) continue;
+    uint64_t k = __atomic_load_n(&th->thread_port_key, __ATOMIC_ACQUIRE);
+    if (!k) {
+      uint32_t own = __atomic_load_n(&th->thread_port, __ATOMIC_ACQUIRE);
+      if (own) k = ipc::kobject_key(own, mig::Kobj::kThread);
+    }
+    if (k == key) return th;
   }
   return nullptr;
 }
@@ -193,18 +218,37 @@ long futex(int32_t* word, int op, int32_t val, const struct timespec* ts = nullp
 
 int32_t load(const int32_t* w) { return __atomic_load_n(w, __ATOMIC_SEQ_CST); }
 
-// Stands still with the guest registers `uc` while the thread is suspended.
+// thread_terminate: the thread ends here, never back in guest code. Its port dies, as
+// bsdthread_terminate's does.
+[[noreturn]] void thread_end(ThreadHost* th) {
+  ipc::kobject_destroy_key(__atomic_load_n(&th->thread_port_key, __ATOMIC_ACQUIRE));
+  __atomic_store_n(&th->stopped, 1, __ATOMIC_SEQ_CST);
+  futex(&th->stopped, FUTEX_WAKE_PRIVATE, INT32_MAX);
+  // The main thread: a host leader that exits turns the process into a zombie in /proc.
+  if (gettid() == getpid())
+    for (;;) pause();
+  thread_retire();
+  pthread_exit(nullptr);
+}
+
+// Stands still with the guest registers `uc` while the thread is suspended. Where it would
+// stand, a thread thread_terminate asked to end ends (the request is taken here, so the caller
+// can no longer take it back).
 void park(ThreadHost* th, ucontext_t* uc) {
   int saved = errno;
   for (;;) {
+    int32_t asked = 1;
+    if (__atomic_compare_exchange_n(&th->terminating, &asked, 2, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+      thread_end(th);
     th->stopped_uc = uc;
     __atomic_store_n(&th->stopped, 1, __ATOMIC_SEQ_CST);
     futex(&th->stopped, FUTEX_WAKE_PRIVATE, INT32_MAX);
-    for (int32_t c; (c = load(&th->suspend_count)) > 0;) futex(&th->suspend_count, FUTEX_WAIT_PRIVATE, c);
+    for (int32_t c; (c = load(&th->suspend_count)) > 0 && !load(&th->terminating);)
+      futex(&th->suspend_count, FUTEX_WAIT_PRIVATE, c);
     __atomic_store_n(&th->stopped, 0, __ATOMIC_SEQ_CST);
     // A suspend between the count reaching 0 and `stopped` clearing saw the thread stopped:
     // it stays so.
-    if (load(&th->suspend_count) == 0) break;
+    if (load(&th->suspend_count) == 0 && !load(&th->terminating)) break;
   }
   errno = saved;
 }
@@ -547,7 +591,7 @@ inline void call_leave(ThreadHost* th, ucontext_t* uc) {
 }  // namespace
 
 void stop_if_suspended(ThreadHost* th, ucontext_t* uc) {
-  if (load(&th->suspend_count) > 0) park(th, uc);
+  if (load(&th->suspend_count) > 0 || load(&th->terminating)) park(th, uc);
 }
 
 int thread_suspend_port(uint32_t port) {
@@ -573,6 +617,68 @@ int thread_suspend_port(uint32_t port) {
   futex(&th->suspend_count, FUTEX_WAKE_PRIVATE, INT32_MAX);
   return 5;  // KERN_FAILURE
 }
+
+int thread_terminate_port(uint32_t port) {
+  ThreadHost* th;
+  int32_t tid;
+  {
+    // Held while the block is looked at: a thread that ends meanwhile keeps its block (no new
+    // thread takes it over), so the request is the thread's that the port names.
+    const uint64_t key = ipc::kobject_key(port, mig::Kobj::kThread);
+    RetiredHold h;
+    th = key ? live_find_key(key) : nullptr;
+    if (!th) return 4;             // KERN_INVALID_ARGUMENT
+    if (th->pthread_made) return 53;  // KERN_DENIED: XNU ends no pthread's thread (workqueue's included)
+    int32_t none = 0;
+    if (!__atomic_compare_exchange_n(&th->terminating, &none, 1, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+      return 37;  // KERN_TERMINATED
+    // Where a suspended thread would stand, it ends instead (one parked already, now).
+    __atomic_fetch_add(&th->suspend_count, 1, __ATOMIC_SEQ_CST);
+    futex(&th->suspend_count, FUTEX_WAKE_PRIVATE, INT32_MAX);
+    tid = th->host_tid;
+  }
+  if (th == g_tls_th) return 0;  // ends as this call returns
+  // Gone, or its block another thread's now: it has ended.
+  auto ended = [&] { return !live_has(th) || th->host_tid != tid || load(&th->stopped); };
+  for (int tries = 0; tries < 500; ++tries) {
+    {
+      RetiredHold h;
+      if (ended()) return 0;
+      // In a system call it stops as the call returns (call_leave), and the signal ends the
+      // wait the call is blocked in; in guest code it stops in the signal's handler. The last
+      // 100 ms send none, so none is still on its way if the request is taken back.
+      int32_t in = 1;
+      __atomic_compare_exchange_n(&th->call_state, &in, 2, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+      if (tries < 450 && syscall(SYS_tgkill, getpid(), tid, kTerminateSignal) != 0 && errno == ESRCH)
+        return 0;
+    }
+    struct timespec ts = {0, 2 * 1000 * 1000};
+    futex(&th->stopped, FUTEX_WAIT_PRIVATE, 0, &ts);
+  }
+  {
+    RetiredHold h;
+    if (ended()) return 0;
+    int32_t asked = 1;
+    if (__atomic_compare_exchange_n(&th->terminating, &asked, 0, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
+      // Taken back: a wait it is in did not end when interrupted. The thread goes on as before.
+      __atomic_fetch_sub(&th->suspend_count, 1, __ATOMIC_SEQ_CST);
+      futex(&th->suspend_count, FUTEX_WAKE_PRIVATE, INT32_MAX);
+      logf("ikernel: thread_terminate: thread %d did not stop in a second", tid);
+      return 5;  // KERN_FAILURE
+    }
+  }
+  // It took the request just now: it is on its way out.
+  for (;;) {
+    {
+      RetiredHold h;
+      if (ended()) return 0;
+    }
+    struct timespec ts = {0, 2 * 1000 * 1000};
+    futex(&th->stopped, FUTEX_WAIT_PRIVATE, 0, &ts);
+  }
+}
+
+bool thread_ending() { return g_tls_th && __atomic_load_n(&g_tls_th->terminating, __ATOMIC_ACQUIRE) != 0; }
 
 int thread_resume_port(uint32_t port) {
   ThreadHost* th = live_find(port);
@@ -895,11 +1001,19 @@ uint32_t live_threads(LiveThread* out, uint32_t max) {
     if (!th || n >= max) continue;
     uint32_t port = __atomic_load_n(&th->thread_port, __ATOMIC_ACQUIRE);
     if (!port) continue;
-    // A thread that never asked for its own port (thread_self_trap) has no key yet.
+    // A thread that never asked for its own port (thread_self_trap) has no key yet. The
+    // thread sets the same field itself (mach.cpp, plain stores), so cache ours only from 0:
+    // a key that appeared meanwhile is kept, and its value is the one returned.
     uint64_t key = __atomic_load_n(&th->thread_port_key, __ATOMIC_ACQUIRE);
     if (!key) {
-      key = ipc::kobject_key(port, mig::Kobj::kThread);
-      if (key) __atomic_store_n(&th->thread_port_key, key, __ATOMIC_RELEASE);
+      uint64_t derived = ipc::kobject_key(port, mig::Kobj::kThread);
+      if (derived) {
+        uint64_t expected = 0;
+        key = __atomic_compare_exchange_n(&th->thread_port_key, &expected, derived, false,
+                                          __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)
+                  ? derived
+                  : expected;
+      }
     }
     if (key) out[n++] = {port, key};
   }
@@ -931,6 +1045,8 @@ ThreadHost* thread_prepare() {
   th->host_tpidr = tpidr;
   th->host_tid = static_cast<int32_t>(gettid());
   th->suspend_count = 0;
+  th->terminating = 0;
+  th->pthread_made = 0;
   th->stopped = 0;
   th->stopped_uc = nullptr;
   th->call_state = 0;
@@ -944,6 +1060,7 @@ ThreadHost* thread_prepare() {
   th->altstack_flags = kDarwinSsDisable;
   th->can_restart = 0;
   th->thread_port_key = 0;
+  th->location_wait = nullptr;
   g_tls_th = th;
   live_add(th);
   stack_t ss{};
@@ -1108,6 +1225,7 @@ bool probe_hit(ucontext_t* uc) {
   // before either restores the instruction. Update each saved context before
   // retrying, even if the other thread owns the patching step.
   bool redirect_mac_create = false;
+  bool redirect_ios_hevc = false;
   if (g_decoder_registration) {
     if (avc::active.create_session && m.pc == avc::active.create_session) {
       redirect_mac_create = true;
@@ -1116,14 +1234,19 @@ bool probe_hit(ucontext_t* uc) {
         m.regs[2] = reinterpret_cast<uintptr_t>(&avc::create);
         if (!(avc::registered.fetch_or(avc::kAvc) & avc::kAvc)) logf("ikernel: registered Android AVC decoder");
       } else if ((avc::requested & avc::kHevc) && m.regs[0] == 0x68766331 &&
-                 m.regs[2] == avc::active.hevc_factory) {
-        m.regs[2] = reinterpret_cast<uintptr_t>(&avc::create_hevc);
-        if (!(avc::registered.fetch_or(avc::kHevc) & avc::kHevc)) logf("ikernel: registered Android HEVC decoder");
+                 m.regs[2] == avc::active.hevc_factory &&
+                 !avc::ios_hevc_hooked.exchange(true, std::memory_order_acq_rel)) {
+        redirect_ios_hevc = true;
+        logf("ikernel: registering Android HEVC decoder");
       }
     }
   }
-  if (g_probe_busy.test_and_set(std::memory_order_acquire)) {
+  auto apply_redirect = [&]() {
     if (redirect_mac_create) m.pc = reinterpret_cast<uintptr_t>(&avc::mac_create_session);
+    else if (redirect_ios_hevc) m.pc = reinterpret_cast<uintptr_t>(&avc::register_ios_hevc);
+  };
+  if (g_probe_busy.test_and_set(std::memory_order_acquire)) {
+    apply_redirect();
     return true;
   }
   ReleaseProbe release;
@@ -1134,7 +1257,8 @@ bool probe_hit(ucontext_t* uc) {
         if (redirect_mac_create) {
           p.hits_left = 1;
           logf("ikernel: registering Android video decoder in %s", g_exe_path);
-        } else if (avc::registered == avc::requested) {
+        } else if ((avc::registered.load(std::memory_order_acquire) | (redirect_ios_hevc ? avc::kHevc : 0u)) ==
+                   (avc::requested & (avc::kAvc | avc::kHevc))) {
           p.hits_left = 1;
         }
       } else {
@@ -1158,7 +1282,7 @@ bool probe_hit(ucontext_t* uc) {
         memcpy(&p.next_orig, reinterpret_cast<void*>(p.addr + 4), 4);
         p.rearm_armed = poke(p.addr + 4, kRearmBrk);
       }
-      if (redirect_mac_create) m.pc = reinterpret_cast<uintptr_t>(&avc::mac_create_session);
+      apply_redirect();
       return true;
     }
     if (m.pc == p.addr + 4 && p.rearm_armed) {
@@ -1173,7 +1297,10 @@ bool probe_hit(ucontext_t* uc) {
       uint32_t now;
       if (saved && (saved & 0xffe0001f) != 0xd4200000 && vm::range_in_guest(m.pc, 4)) {
         memcpy(&now, reinterpret_cast<void*>(m.pc), 4);
-        if (now == saved) return true;
+        if (now == saved) {
+          if (m.pc == p.addr) apply_redirect();
+          return true;
+        }
       }
     }
   }
@@ -1461,10 +1588,11 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
     dump_guest_threads(si, uc);
     return;
   }
-  if (sig == kSuspendSignal) {
+  if (sig == kSuspendSignal || sig == kTerminateSignal) {
     // thread_suspend_port: in guest code the thread stands here; in a call the suspender
     // takes the call's registers (call_state); elsewhere (on the way in or out of a call)
-    // the suspender sends again.
+    // the suspender sends again. thread_terminate_port's ends the thread here, and in a call
+    // it returns to the call, whose blocked wait it has interrupted (no SA_RESTART).
     ThreadHost* th = current_thread();
     if (th && vm::in_guest(pc)) stop_if_suspended(th, uc);
     return;
@@ -1502,8 +1630,19 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
     if (si) g_pending_siginfo[dsig] = *si;
     g_pending_sender_pid[dsig] = sender_pid;
     uint32_t bit = 1u << (dsig - 1);
-    if (th) __atomic_fetch_or(&th->pending_sigs, bit, __ATOMIC_RELEASE);
-    else __atomic_fetch_or(&g_pending_guest_sigs, bit, __ATOMIC_RELEASE);
+    if (th) {
+      __atomic_fetch_or(&th->pending_sigs, bit, __ATOMIC_RELEASE);
+      if (auto* word = __atomic_load_n(&th->location_wait, __ATOMIC_ACQUIRE)) {
+        // Invalidate FUTEX_WAIT's expected sequence even if the signal won
+        // the race before sleep. Never increment the fix generation here.
+        const int saved = errno;
+        word->fetch_add(1, std::memory_order_release);
+        syscall(SYS_futex, word, FUTEX_WAKE, INT_MAX, nullptr, nullptr, 0);
+        errno = saved;
+      }
+    } else {
+      __atomic_fetch_or(&g_pending_guest_sigs, bit, __ATOMIC_RELEASE);
+    }
     return;
   }
   if (sig == SIGSEGV) {
@@ -1614,9 +1753,9 @@ static bool has_decoder_abi() {
   for (uint8_t b : loader::g_cache.uuid) fingerprint = (fingerprint ^ b) * 1099511628211ull;
   for (const avc::Target& t : avc::kTargets) {
     if (fingerprint != t.cache_fingerprint) continue;
-    if (t.mac ? (!avc::is_mac_service(g_exe_path) || !(avc::requested & avc::kAvc))
-              : strcmp(g_exe_path, avc::kService) != 0)
-      continue;
+    if (!t.mac && !(avc::requested & (avc::kAvc | avc::kHevc))) continue;
+    unsigned codecs = avc::requested & avc::mac_codecs(g_exe_path);
+    if (t.mac ? !codecs : strcmp(g_exe_path, avc::kService) != 0) continue;
     for (uintptr_t pc : {t.registration, t.resolve, t.factory, t.hevc_factory, t.create_session}) {
       if (!pc) continue;
       if (pc == t.factory && !(avc::requested & avc::kAvc)) continue;
@@ -1626,6 +1765,10 @@ static bool has_decoder_abi() {
       if (!memobj::region(pc, &r) || r.lo > pc || r.hi < pc + 8 || (r.prot & rx) != rx) return false;
     }
     avc::active = t;
+    avc::active.mac_codecs = codecs;
+    avc::active.aerial = t.mac && !strcmp(g_exe_path, avc::kMacAerial);
+    avc::active.panel_width = iokit::g_panel_width;
+    avc::active.panel_height = iokit::g_panel_height;
     return true;
   }
   return false;
@@ -1635,6 +1778,7 @@ void probes_enable(bool on) {
   if (g_decoder_registration) {
     avc::registered = 0;
     avc::mac_reg_state = 0;
+    avc::ios_hevc_hooked = false;
     avc::active = {};
     g_decoder_registration = false;
     g_nprobes = 0;
@@ -1698,6 +1842,7 @@ void install_signal_handlers() {
   sigemptyset(&sa.sa_mask);
   for (int s : {SIGSYS, SIGSEGV, SIGBUS, SIGILL, SIGTRAP, SIGFPE})
     if (sigaction(s, &sa, nullptr) != 0) fatal("sigaction %d", s);
+  if (sigaction(kTerminateSignal, &sa, nullptr) != 0) fatal("sigaction %d", kTerminateSignal);
   sa.sa_flags |= SA_RESTART;
   if (sigaction(kDumpSignal, &sa, nullptr) != 0) fatal("sigaction %d", kDumpSignal);
   if (sigaction(kSuspendSignal, &sa, nullptr) != 0) fatal("sigaction %d", kSuspendSignal);
@@ -1824,6 +1969,11 @@ int guest_sigsuspend(ThreadHost* th, uint32_t dmask) {
   apply_darwin_mask_to_sigset(dmask, &lmask);
 
   for (;;) {
+    // thread_terminate: the thread ends as this returns.
+    if (th && load(&th->terminating)) {
+      pthread_sigmask(SIG_SETMASK, &saved_lmask, nullptr);
+      return d::EINTR_;
+    }
     if (__atomic_exchange_n(&g_need_reap_children, 0, __ATOMIC_ACQ_REL) ||
         (g_sigchld_autoreap.load(std::memory_order_acquire) &&
          !g_sigchld_caught.load(std::memory_order_acquire) && proc::take_child_exited())) {
@@ -1840,7 +1990,10 @@ int guest_sigsuspend(ThreadHost* th, uint32_t dmask) {
       pthread_sigmask(SIG_SETMASK, &saved_lmask, nullptr);
       return d::EINTR_;
     }
-    ::sigsuspend(&lmask);
+    {
+      threads::BlockingGuard bg;
+      ::sigsuspend(&lmask);
+    }
   }
 }
 
@@ -1976,6 +2129,8 @@ void guest_signals_on_fork(ThreadHost* th) {
     th->has_sigsuspend_restore = 0;
     th->can_restart = 0;
     th->thread_port_key = 0;
+    th->pthread_made = 0;  // the child's one thread is its main thread
+    th->location_wait = nullptr;
   }
 }
 
@@ -2009,6 +2164,8 @@ void guest_signals_on_exec(ThreadHost* th) {
     th->altstack_size = 0;
     th->altstack_flags = kDarwinSsDisable;
     th->thread_port_key = 0;
+    th->pthread_made = 0;  // the new image's main thread
+    th->location_wait = nullptr;
   }
 }
 

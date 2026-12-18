@@ -110,7 +110,7 @@ final class BundleAssets {
                 }
                 files++;
                 File parent = f.getParentFile();
-                if (!parent.isDirectory() && !parent.mkdirs())
+                if (!parent.mkdirs() && !parent.isDirectory())
                     throw new IOException("cannot create bundle directory: " + parent);
                 ensureDirModes(parent, to, verifiedDirs, chmod);
                 byte[] bytes;
@@ -223,7 +223,7 @@ final class BundleAssets {
 
     private static void writeStamp(File stampFile, String headerPrefix, List<String> entries) {
         File parent = stampFile.getParentFile();
-        if (parent != null && !parent.isDirectory() && !parent.mkdirs()) return;
+        if (parent != null && !parent.mkdirs() && !parent.isDirectory()) return;
         File fresh = new File(stampFile.getPath() + ".new");
         StringBuilder body = new StringBuilder();
         body.append(headerPrefix).append(entries.size()).append('\n');

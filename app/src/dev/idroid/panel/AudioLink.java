@@ -110,6 +110,7 @@ final class AudioLink {
         raiseAudioPriority();
         byte[] header = new byte[16];
         AudioTimestamp ts = new AudioTimestamp();
+        int attempt = 0;
         while (running) {
             AudioTrack track = null;
             try (HostSocket s = HostSocket.connect(path)) {
@@ -150,6 +151,8 @@ final class AudioLink {
                 // Start as soon as the cushion is queued. A short alert may never fill the
                 // whole track, which is the default start threshold on streaming tracks.
                 if (Build.VERSION.SDK_INT >= 31) track.setStartThresholdInFrames(target);
+                // Reset retry backoff only after format validation and AudioTrack init succeed.
+                attempt = 0;
                 int maxLagBytes = Math.max(bufBytes, rate * MAX_LAG_MS / 1000 * frame);
                 int keepBytes = (target + rate * 15 / 1000) * frame;
                 byte[] buf = new byte[Math.max(frame, rate / 100 * frame)];  // up to 10 ms per read
@@ -321,7 +324,7 @@ final class AudioLink {
                 if (track != null) track.release();
             }
             try {
-                Thread.sleep(500);
+                Thread.sleep(BootWait.retryDelayMs(attempt++, 500));
             } catch (InterruptedException e) {
                 return;
             }

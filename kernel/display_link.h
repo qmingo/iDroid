@@ -27,9 +27,11 @@
 //              With flags 0 the frame is already safe to reuse. A mismatched packet never
 //              releases the frame.
 //   showing:   'IDSH', 1 or 0, supports release fences (1 or 0). Sent at connection and at
-//              each surface change. The next word is the protocol version. Version 1 apps
-//              mark attached release fences and acknowledge only after release. A host that
-//              requires version 1 uses the copied panel link with older apps.
+//              each surface change. Word c is the protocol version; version 1 apps mark
+//              attached release fences and acknowledge only after release, and a host that
+//              requires version 1 uses the copied panel link with older apps. Word d carries
+//              flags: kDisplayShowingHidden is set when the app intentionally has no Android
+//              surface (distinct from a foreground layer-creation fallback).
 //   refresh:   'IDRR', period_ns low, period_ns high. The physical display's live presented refresh
 //              period in nanoseconds, bounded by its active mode. Sent at connection and when the
 //              effective rate changes so host ADPF targets follow thermal or power caps without
@@ -54,6 +56,7 @@ enum {
   kDisplayAcquireFence = 1u << 0,
   kDisplayReleaseFences = 1u << 1,
   kDisplayReleaseFence = 1u << 0,
+  kDisplayShowingHidden = 1u << 0,
 };
 
 enum { kDisplayVersion = 1 };
@@ -63,6 +66,9 @@ enum {
   kDisplayRefreshMaxHz = 480,
   kDisplayRefreshPeriodMinNs = 1000000000 / kDisplayRefreshMaxHz,
   kDisplayRefreshPeriodMaxNs = 1000000000 / kDisplayRefreshMinHz,
+  kDisplayFlowFrames = 6,
+  kDisplayFlowRecencyNs = 50000000,   // 50 ms: drop flow quickly once scrolling stops
+  kDisplayFlowSpanMaxNs = 125000000,  // 5 gaps <= 125 ms (>= 40 fps): excludes 24/30 fps video
 };
 
 struct DisplayPacket {
@@ -76,18 +82,29 @@ static inline int64_t display_refresh_period_ns(float hz) {
   return (int64_t)(1000000000.0 / (double)hz);
 }
 
+// True when kDisplayFlowFrames frames arrived at >= 40 fps and the newest is still recent.
+// Rejects 24/30 fps video and post-scroll LTPO idle dips while catching silent 60 Hz caps.
+static inline int display_frames_flowing(int64_t oldest_ns, int64_t newest_ns, int64_t now_ns) {
+  return oldest_ns > 0 && newest_ns >= oldest_ns && now_ns >= newest_ns &&
+         (now_ns - newest_ns) <= (int64_t)kDisplayFlowRecencyNs &&
+         (newest_ns - oldest_ns) <= (int64_t)kDisplayFlowSpanMaxNs;
+}
+
 // Picks the refresh rate to report to ADPF from the active display mode, live presented rate,
 // previously chosen rate, Android thermal/power-save state, and whether frames are actively
-// flowing. Idle downward dips below mode_hz keep the previous rate instead of relaxing ADPF,
-// while recovery to mode_hz applies immediately.
+// flowing. Sub-30 Hz LTPO idle keeps an active thermal/power cap but resets uncapped state to
+// mode_hz; idle downward dips keep the previous rate, while upward recovery (partial or full)
+// applies immediately.
 static inline float display_choose_refresh_hz(float mode_hz, float live_hz, float current_hz,
                                               int capped, int frames_flowing) {
   const int mode_ok = display_refresh_period_ns(mode_hz) > 0;
   const int live_ok = display_refresh_period_ns(live_hz) > 0;
+  const int cur_capped = display_refresh_period_ns(current_hz) > 0 && current_hz < mode_hz;
   if (!mode_ok) return live_ok ? live_hz : 0.0f;
-  if (!live_ok || live_hz >= mode_hz) return mode_hz;
+  if (live_ok && live_hz >= mode_hz) return mode_hz;
+  if (!live_ok) return (capped && cur_capped) ? current_hz : mode_hz;
   if (capped || frames_flowing) return live_hz;
-  if (display_refresh_period_ns(current_hz) > 0 && current_hz < mode_hz) return current_hz;
+  if (cur_capped) return live_hz > current_hz ? live_hz : current_hz;
   return mode_hz;
 }
 

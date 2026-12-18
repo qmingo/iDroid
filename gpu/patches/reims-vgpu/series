@@ -36,3 +36,16 @@ Android-run-command-buffer-decoders-at-render-priori.patch
 bundle-use-a-built-in-surface-turn-library-when-avai.patch
 Collect-deferred-pipeline-answers-in-a-single-table-.patch
 copied-compare-clean-chunks-before-taking-a-snapshot.patch
+bundle-size-a-function-s-bitcode-from-its-wrapper-wh.patch
+bundle-unify-separate-depth-and-stencil-attachments-.patch
+bug-Map-CoreVideo-matrix-code-5-to-the-BT.601-coeffi.patch
+Export-coherence-call-wall-time-through-runtime-diag.patch
+copied-skip-rescanning-read-only-chunks-across-split.patch
+bundle-accept-the-camera-s-viewport-transform-select.patch
+bundle-forward-setAlphaTestReferenceValue-on-render-.patch
+bundle-accept-setPrimitiveRestartEnabled-on-render-e.patch
+bundle-write-back-process-private-copy-fallback-IOSu.patch
+bundle-preserve-cross-queue-waits-across-failed-post.patch
+bundle-lower-iOS-GL-functions-before-creating-a-rend.patch
+bundle-expand-direct-OpenGL-ES-triangle-fans-into-in.patch
+bundle-preserve-OpenGL-ES-clip-and-window-depth-on-i.patch

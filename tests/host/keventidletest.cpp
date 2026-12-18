@@ -27,6 +27,8 @@
 #include "../../kernel/trap.h"
 
 namespace idroid {
+// signals.cpp's: no thread here is being ended by thread_terminate.
+bool thread_ending() { return false; }
 
 ThreadHost* current_thread() { return nullptr; }
 
@@ -44,24 +46,24 @@ void clear_ready_hook(uint32_t, uint64_t) {}
 
 namespace proc {
 static std::atomic<uint32_t> g_proc_events{0};
-static std::atomic<uint32_t> g_child_scans{0}, g_execs{0};
+static std::atomic<uint32_t> g_event_lookups{0}, g_execs{0};
 int32_t self_pid() { return 100; }
-std::atomic<uint32_t>* events_word() { return &g_proc_events; }
+std::atomic<uint32_t>* events_word() {
+  ++g_event_lookups;
+  return &g_proc_events;
+}
 void post_signal(int32_t, int) {}
 uint32_t signal_posts(int32_t, int) { return 0; }
 void set_signal_watched(bool) {}
 uint32_t watch_signal(int32_t) { return 0; }
-bool event_state(int32_t pid, uint32_t* execs, uint32_t* forks, bool* exited, int32_t* status) {
+void unwatch_exit(ExitWatch*) {}
+bool event_state(int32_t pid, uint32_t* execs, uint32_t* forks, bool* exited, int32_t* status, ExitWatch**) {
   if (pid != 101) return false;
   *execs = g_execs.load();
   *forks = 0;
   *exited = false;
   *status = 0;
   return true;
-}
-bool poll_children() {
-  ++g_child_scans;
-  return false;
 }
 }  // namespace proc
 
@@ -199,7 +201,7 @@ int main() {
   ch.flags = 0x49;  // EV_ADD | EV_DISABLE | EV_RECEIPT
   ch.data = 5;      // 5 ms
   auto added_timer = kevent::kevent(ctx, 369, args);
-  check(!added_timer.err && added_timer.v0 == 1 && out.flags == 0x4000 && !out.data, "disabled timer added");
+  check(!added_timer.err && added_timer.v0 == 1 && out.flags == (ch.flags | 0x4000) && !out.data, "disabled timer added");
   sleep_ms(100);
   const uint64_t parked = total_other_thread_vcs();
   sleep_ms(200);
@@ -213,7 +215,7 @@ int main() {
   args[2] = 1;
   ch.flags = 0x42;  // EV_DELETE | EV_RECEIPT
   auto deleted_timer = kevent::kevent(ctx, 369, args);
-  check(!deleted_timer.err && deleted_timer.v0 == 1 && out.flags == 0x4000 && !out.data, "timer deleted");
+  check(!deleted_timer.err && deleted_timer.v0 == 1 && out.flags == (ch.flags | 0x4000) && !out.data, "timer deleted");
 
   // 3. Verify normal workloop dispatch arms the watchdog and disarms once the workloop drains.
   KeventQos wl{};
@@ -260,7 +262,7 @@ int main() {
   // 5. A leaf process ignores foreign process events until the first EVFILT_PROC.
   shm::wake_all(&proc::g_proc_events);
   sleep_ms(50);
-  check(proc::g_child_scans.load() == 0, "foreign process event does not wake an unused process watcher");
+  check(proc::g_event_lookups.load() == 0, "unused process watcher stays off the shared event word");
   Kevent64 watch{}, event{};
   watch.ident = 101;
   watch.filter = -5;          // EVFILT_PROC
@@ -278,6 +280,7 @@ int main() {
   check(!note.err && note.v0 == 1 && event.ident == watch.ident && event.fflags == watch.fflags &&
             !(event.flags & 0x4000),
         "first EVFILT_PROC delivers NOTE_EXEC");
+  check(proc::g_event_lookups.load() > 0, "active process watcher uses the shared event word");
 
   // 6. One-shot epoll registration shared by two filters. Delivering WRITE
   // must rearm the other watch without another kevent change from the guest.
@@ -326,5 +329,23 @@ int main() {
   }
   close(endpoints[0]);
   close(endpoints[1]);
+  // The first invalid timer fills the one output slot. The next error
+  // must be returned by kevent_id rather than disappear behind that receipt.
+  {
+    KeventQos changes[2]{}, results[1]{};
+    for (int i = 0; i < 2; ++i) {
+      changes[i].ident = 84 + i;
+      changes[i].filter = -7;  // EVFILT_TIMER
+      changes[i].flags = 1;
+      changes[i].fflags = 3;  // NOTE_SECONDS | NOTE_USECONDS is invalid.
+    }
+    uint64_t exhausted[8] = {0x5031, reinterpret_cast<uint64_t>(changes), 2,
+                             reinterpret_cast<uint64_t>(results), 1};
+    auto rejected = kevent::kevent(ctx, 375, exhausted);
+    check(rejected.err == darwin::EINVAL_ && results[0].ident == 84 &&
+              results[0].data == darwin::EINVAL_,
+          "kevent_id reports an error after the output list fills");
+  }
+
   return failures ? 1 : 0;
 }

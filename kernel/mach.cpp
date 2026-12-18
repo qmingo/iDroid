@@ -155,17 +155,21 @@ uint64_t mach(Ctx& c, int n, const uint64_t* a) {
       // receive right through its task port (ipc_channel_posix.cc TransferMachPorts).
       uint32_t n = 0;
       if (int kr = ipc::port_allocate_task(static_cast<uint32_t>(a[0]), static_cast<uint32_t>(a[1]), &n))
-        return kr;
+        return static_cast<uint64_t>(kr);
       put<uint32_t>(a[2], n);
       return KERN_SUCCESS;
     }
     // The name-taking traps below act in the space of the task named (a name may be another
     // task's, as one mach_port_allocate in it returns), or, where only the caller's own space
     // is served, refuse another task's: its names are other ports here.
-    case M__kernelrpc_mach_port_construct_trap:  // (task, options*, context, name*)
+    case M__kernelrpc_mach_port_construct_trap: {  // (task, options*, context, name*)
       if (uint64_t kr = own_space_only(a[0])) return kr;
-      put<uint32_t>(a[3], ipc::port_construct(a[1], a[2]));
+      int kr = 0;
+      uint32_t n = ipc::port_construct(a[1], a[2], &kr);
+      if (kr) return static_cast<uint64_t>(kr);
+      put<uint32_t>(a[3], n);
       return KERN_SUCCESS;
+    }
     case M__kernelrpc_mach_port_destruct_trap:   // (task, name, srdelta, guard)
       if (uint64_t kr = own_space_only(a[0])) return kr;
       return static_cast<uint64_t>(ipc::port_destruct(static_cast<uint32_t>(a[1]), static_cast<int32_t>(a[2]), a[3]));
@@ -276,6 +280,7 @@ uint64_t mach(Ctx& c, int n, const uint64_t* a) {
       if (a[0] > now) {
         uint64_t ns = (a[0] - now) * commpage::kTimebaseNumer / commpage::kTimebaseDenom;
         struct timespec ts = {static_cast<time_t>(ns / 1000000000), static_cast<long>(ns % 1000000000)};
+        threads::BlockingGuard bg;
         nanosleep(&ts, nullptr);
       }
       return KERN_SUCCESS;

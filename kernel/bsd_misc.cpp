@@ -27,6 +27,7 @@
 #include "proc.h"
 #include "shm.h"
 #include "signals.h"
+#include "system_event.h"
 #include "torch.h"
 #include "trap.h"
 #include "vm.h"
@@ -369,6 +370,35 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     case B_memorystatus_available_memory:
       *out = Sys::ok(mig::self_limit_bytes_remaining());
       return true;
+    case B_record_system_event: {
+      // (type, subsystem, event, payload): the system's report of itself, which launchd and
+      // the other daemons make while they boot (they said "Unable to record system event"
+      // when the call answered ENOSYS). It takes two strings, each within the bytes its kind
+      // holds, and answers EFAULT where they cannot be read and ENAMETOOLONG where one does
+      // not end within them. Nothing is kept of them beyond the kernel's log, so no privilege
+      // is asked for; the answer is the one a caller with the entitlement gets.
+      const uint32_t type = static_cast<uint32_t>(a[0]);
+      const uint32_t subsystem = static_cast<uint32_t>(a[1]);
+      char event[event_detail::kEventMax], payload[event_detail::kPayloadMax];
+      if (int e = event_detail::read_string(a[2], event, event_detail::kEventMax, copy_in)) {
+        ILOG(kTrap, "  record_system_event type %u subsystem %u: event %d", type, subsystem, e);
+        *out = Sys::fail(e);
+        return true;
+      }
+      if (int e = event_detail::read_string(a[3], payload, event_detail::kPayloadMax, copy_in)) {
+        ILOG(kTrap, "  record_system_event type %u subsystem %u: payload %d", type, subsystem, e);
+        *out = Sys::fail(e);
+        return true;
+      }
+      // One line per event, as the log's own lines are: the guest's text may carry newlines.
+      for (char* c = event; *c; ++c)
+        if (*c == '\n') *c = ' ';
+      for (char* c = payload; *c; ++c)
+        if (*c == '\n') *c = ' ';
+      ILOG(kLoad, "system event %u/%u from pid %d: %s (%s)", type, subsystem, proc::self_pid(), event, payload);
+      *out = Sys::ok();
+      return true;
+    }
     case B_proc_rlimit_control:
     case B_process_policy:
     case B_proc_uuid_policy:
@@ -641,6 +671,19 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         return true;
       }
       *out = Sys::ok(0);
+      return true;
+    }
+    case B_coalition_policy_set: {
+      // (cid, flavor, value): a coalition's Darwin-background policy. XNU asks the calling
+      // task's com.apple.private.coalition-policy before it looks the coalition up.
+      char value[16];
+      if (!trap::entitlement(g_exe_path, "com.apple.private.coalition-policy", value, sizeof value)) {
+        *out = Sys::fail(d::EPERM_);
+        return true;
+      }
+      int e = proc::coalition_policy_set(static_cast<uint64_t>(a[0]), static_cast<uint32_t>(a[1]),
+                                         static_cast<uint32_t>(a[2]));
+      *out = e ? Sys::fail(d::err(e)) : Sys::ok(0);
       return true;
     }
     case B_persona:

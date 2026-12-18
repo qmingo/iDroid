@@ -34,7 +34,7 @@ same thing as adb's shell user, for development.
 | --- | --- |
 | `gpu/patches/` | this tree's changes to the upstream sources, each against one commit, a series of patches for each, one change a patch: `reims-vgpu/` (the library's Android port, its Android window, the bundle's iOS changes), `metal2vulkan/` (driver workarounds, the floor's optional features, the XR10 blends), and `mesa/` (Android gralloc modifier import for Turnip). `reims-vgpu/prepare.sh` runs `android-as-linux.py`, the mechanical first step of the port, on the pinned commit before the series: the patches hold only what was written by hand ([The patches](#the-patches)) |
 | `gpu/sources.lock` | the upstream sources and the commit of each this tree is made against |
-| `gpu/host/` | `gpu-host`, `vulkan_shim.c` for `--driver` (Turnip through libadrenotools, [docs/gpu/adreno-740-turnip.md](../docs/gpu/adreno-740-turnip.md)) and `vulkan_adapt.c` for `--adapt` (Vulkan 1.1 and 1.2) |
+| `gpu/host/` | `gpu-host`, `vulkan_shim.c` for `--driver` (Mesa's Turnip or PanVK through libadrenotools, [docs/gpu/adreno-740-turnip.md](../docs/gpu/adreno-740-turnip.md), [docs/gpu/mali-panvk.md](../docs/gpu/mali-panvk.md)) and `vulkan_adapt.c` for `--adapt` (Vulkan 1.1 and 1.2) |
 | `gpu/bundle/compat/` | what the iOS SDK lacks for the bundle's build: a few headers, and the link stub of the private IOGPU framework; `watch/`: two constants of Metal that watchOS's does not export, for the watch's bundle (the same objects linked once more and marked as watchOS's, `build/gpu/bundle-watch`, which `build-apk.sh` packs as `assets/gpu-watch`) |
 | `gpu/record/` | `record-device.c` writes what a driver reads of a device before it opens a context; `adreno840.igdv` is that record of an Adreno 840 (ikernel `--gpu-record FILE` answers the bundle from it with no host: a device object and nothing drawn) |
 | `gpu/tests/` | tests run on the device |
@@ -95,18 +95,26 @@ the app, puts the bundle into the root, and boots iOS with the options
 outside the app's sandbox; the frames reach the app's window through the same relay,
 which here only connects.
 
-Where the device's own driver is below the floor and the package carries Turnip
-(`scripts/build-gpu.sh driver`: Mesa's driver for the Adreno 6xx and 7xx, libadrenotools'
-hooks and `libidroid_vulkan.so`, which `build-apk.sh` packs as native libraries), the host
-is started again with `--driver` on the package's library directory, and Turnip draws:
-the Adreno 740's case ([docs/gpu/adreno-740-turnip.md](../docs/gpu/adreno-740-turnip.md)).
-`files/gpu-driver` keeps which driver the last host took a device with (and an optional
-third line, `adapt` or `small`, when the winning attempt used a reduced mode after a
-capability refusal), tried first at the next boot while the package and the system are the
-same (an update of either tries the device's own driver at the normal floor first again). The `driver` part needs Meson, Python's mako, packaging and pyyaml, flex,
-bison, glslangValidator and CMake; `TURNIP=FILE` takes a `libvulkan_freedreno.so` built elsewhere,
-with `TURNIP_NOTICES=FILE`, its notices (its Mesa, and the copyright notices and terms of what is
-built into it).
+Where the package carries a bundled Mesa driver (`scripts/build-gpu.sh driver`: Turnip for the
+Adreno 6xx and 7xx or PanVK for ARM Mali's kbase, with libadrenotools' hooks and
+`libidroid_vulkan.so`, which `build-apk.sh` packs as native libraries), Settings offers
+**GPU Driver**: Auto, a bundled driver, or the system driver. On a first boot or after the
+package or system changes, Auto tries the device's own driver first; a usable system driver
+keeps drawing, and a bundled driver is the fallback. A chosen bundled driver is tried first.
+Turnip is preferred on the SoCs that need it (the Adreno 740's case,
+[docs/gpu/adreno-740-turnip.md](../docs/gpu/adreno-740-turnip.md)), and in Auto PanVK is
+considered only on Mali's kbase
+([docs/gpu/mali-panvk.md](../docs/gpu/mali-panvk.md)). The host is started with `--driver`
+on the package's library directory. `files/gpu-driver` keeps which driver the last host took
+a device with (and an optional third line, `adapt` or `small`, when the winning attempt used
+a reduced mode after a capability refusal), tried first at the next boot while the package
+and the system are the same (an update of either tries the device's own driver at the normal
+floor first again). The
+`driver` part needs Meson, Python's mako, packaging and pyyaml, flex, bison, glslangValidator
+and CMake; `TURNIP=FILE` takes a `libvulkan_freedreno.so` built elsewhere, with
+`TURNIP_NOTICES=FILE`, its notices (its Mesa, and the copyright notices and terms of what is
+built into it). `PANVK=FILE` takes a PanVK `libvulkan_panfrost.so` with `PANVK_NOTICES=FILE`
+([docs/gpu/mali-panvk.md](../docs/gpu/mali-panvk.md)).
 
 Where the host does not start (no GPU the library takes, a package built without
 `build/gpu`), the device is not supported: the setup guide stops at its GPU step, and a
@@ -144,12 +152,15 @@ scripts/gpu-sources.sh reims-vgpu metal2vulkan libadrenotools
 scripts/build-gpu.sh lib bundle host shim
 ```
 
-For a phone, setup and boot try each driver at the normal floor first (unless
+For a phone or iPad, setup and boot try each driver at the normal floor first (unless
 `files/gpu-driver` remembers an earlier `adapt` or `small` winner for the current package
-and system build). If none qualifies, the app retries the system driver with
-`M2V_SMALL_FLOOR=1` and `gpu-host --adapt`. On success it passes `--gpu-not backboardd` to ikernel.
-The CPU compositor needs the same standard-gamut PNG snapshots in this mode
-as in services-only mode.
+and system build). If none qualifies, the app next tries the system driver with
+`M2V_SMALL_FLOOR=1` and no `--adapt`: native Vulkan 1.3+ drivers that only lack
+`shaderOutputLayer` or 1024-thread compute workgroups (such as ARM Mali-G57/G68) qualify
+for full GPU composition (capped at 60 Hz), while Vulkan 1.1/1.2 drivers fail the version
+check and fall through to `M2V_SMALL_FLOOR=1` with `gpu-host --adapt`, which keeps
+`backboardd` on the CPU (`--gpu-not backboardd`). The CPU compositor needs the same
+standard-gamut PNG snapshots in adapted mode as in services-only mode.
 
 On Vulkan 1.1 and 1.2, the adapter implements the Vulkan 1.3 operations used by
 metal2vulkan through extensions or equivalent older commands. Device creation
@@ -295,13 +306,19 @@ the colour it draws into (`[[color(n)]]`), checked pixel by pixel against what M
 leaves. Its arguments shape the pass after the one Core Animation composites in:
 
 ```sh
-# metalfetch [WIDTH HEIGHT [FORMAT [CELLS [ROUNDS [HEAP [THREE [SURFACE [SHORT [OVERLAP [PLAIN [MIXED [NOSEED [BLEND [READ0 [TILES [DRAWS]]]]]]]]]]]]]]]]
+# metalfetch [WIDTH HEIGHT [FORMAT [CELLS [ROUNDS [HEAP [THREE [SURFACE [SHORT [OVERLAP [PLAIN [MIXED [NOSEED [BLEND [READ0 [TILES [DRAWS [ROUNDED [SMALL]]]]]]]]]]]]]]]]]]
 scripts/test-gpu.sh /usr/local/bin/metalfetch 512 512 115 4 2                                  # the plain shape
 scripts/test-gpu.sh /usr/local/bin/metalfetch 1170 2532 80 10 2 0 1 1                          # three attachments, over a surface
 scripts/test-gpu.sh /usr/local/bin/metalfetch 256 256 80 4 4 0 1 1 0 0 1 0 1                   # NOSEED: unloaded scratch reads
 scripts/test-gpu.sh /usr/local/bin/metalfetch 256 256 80 4 3 0 1 1 0 0 1 0 1 0 1 4             # READ0 + TILES: overlapping primitives
 scripts/test-gpu.sh /usr/local/bin/metalfetch 1168 2528 80 1 2 0 1 1 0 0 1 0 1 0 1 0 30        # DRAWS: long pass over colour 0
+scripts/test-gpu.sh /usr/local/bin/metalfetch 1168 2528 80 1 8 0 1 1 0 0 0 0 1 0 1 0 1 0 1   # SMALL: load colour 0 under a tight scissor
 ```
+
+`SMALL` draws into 1/8 of each cell on both axes. With `READ0` and `NOSEED`, the first
+round clears the stored output and subsequent rounds load it, with no full-frame seed draw.
+Check every pixel, including those outside the scissor. For GPU timings compare the
+`Load+Store` rounds with `HOST_FLAGS='-v --env M2V_TRACE_PASSES=1'`.
 
 `THREE` gives the pass three colour attachments as Core Animation's have (the stored one,
 then `RGBA16Float` and `R32Float` neither loaded nor stored), `SURFACE` renders into an
@@ -402,6 +419,11 @@ Metal load and store, then initial Vulkan load and store numbers. For example
 render encoder. Each interval includes preceding GPU stalls. A sample fits 256 intervals
 and reports truncation. Leave the variable unset for frame-rate comparisons.
 
+For a device loss, use `--trace-pipelines` to log the guest pipeline IDs and their
+shader names at creation. Match a pipeline state ID in the driver's outstanding work
+to a `pipeline 0x…` line from the same run. This works even if the command buffer
+never completes. It does not trace draws or identify which instruction faulted.
+
 `--trace-draws` is `--trace` with each render pass opened up: the fragment function of
 every pipeline the pass sets, with `*N` for the draws made with it, the scissors, the
 fragment textures and every colour attachment. A pass reads
@@ -440,8 +462,10 @@ one per line, which replaces the host's `-v` for that boot.
 
 ## Things to know
 
-- The frames go to the app's layer only while the app is in front; otherwise they fall
-  back to the panel link (copied). `adb install` ends the app and moves the
+- The frames go to the app's layer only while the app is in front; while the app is
+  connected in the background, presents are paced to about 2 per second and the panel
+  link gets those copied pictures (with no app connected they fall back to the panel link
+  at full rate). `adb install` ends the app and moves the
   package, and with it the relay; the host starts the relay anew from where the package
   is then, so opening the app again is enough.
 - With frames on the display link, a panel link client's `shot` gets a picture only once
@@ -476,16 +500,19 @@ the copy-form reference from about 73,662 differing pixels to zero.
   one colour attachment. This avoids the Adreno FlexRender direct-mode and GMEM mismatch
   that also affects `VK_KHR_dynamic_rendering_local_read`.
 
-An uninterrupted colour pass with a stored or resolved output can omit the final
-write-back of cleared `Memoryless` colours whose Metal store is `DontCare` or
-`MultisampleResolve` (keeping the resolve attachment's store). In the render pass object
-path, the first drawing subpass can record into a secondary command buffer. This lets
-the primary choose compatible stores after the draws. A barrier or copy that interrupts
-rendering forces the original stores before the next load. The initial zero clear,
-subpass ordering and load-to-read dependency stay in place. Late stores, queries, depth
-or stencil, additional planes, stand-in or copy-out resolves,
-`StoreAndMultisampleResolve` and layered rendering keep their stores. The dynamic
-rendering path is unchanged.
+An uninterrupted pass with a stored or resolved output can omit the final
+write-back of cleared or `DontCare`-loaded `Memoryless` colour, depth, and
+stencil attachments whose Metal store is `DontCare` or `MultisampleResolve`
+(keeping the resolve attachment's store). On both the render pass object path
+and dynamic rendering (`VK_EXT_attachment_feedback_loop_layout`), the first
+drawing subpass records into a secondary command buffer (inheriting the render
+pass or `VkCommandBufferInheritanceRenderingInfo`). This lets the primary choose
+compatible store ops (`VK_ATTACHMENT_STORE_OP_DONT_CARE` on uninterrupted end,
+or `VK_ATTACHMENT_STORE_OP_STORE` on interruption) after the draws. A barrier,
+feedback layout move, or copy that interrupts rendering flushes with the
+original stores before the next load. The initial zero clear, subpass ordering
+and load-to-read dependency stay in place. Late colour, depth, or stencil store action changes, queries, additional planes, stand-in or copy-out resolves,
+`StoreAndMultisampleResolve` and layered rendering keep their stores. Pass traces mark omitted stores as `~<colour_hex>` with an optional `:d` / `:s` / `:ds` suffix for discarded depth/stencil.
 
 For ARM Mali drivers that report `VK_EXT_robustness2::nullDescriptor` (tested on
 Mali-G715 `v1.r54p3` / Pixel 9a and Mali-G2 Ultra NX `v1.r56p0` / MT6995),
@@ -505,6 +532,44 @@ can read through an address outside its bindings declares the block with
 and also invalidates the block on completion. Declaring a heap alone costs no cache
 maintenance. Bound buffers and textures still name their own ranges.
 
+For coherence diagnostics, enable the library's timeline with
+`gpu-host --env REIMS_VGPU_TRACE=/absolute/writable/path` alongside the host's
+other arguments. It writes `rtmetrics` at commits and completions, at most once
+every 50 ms. The host's `--trace` flag enables its command-buffer log; it does not
+enable this library timeline. Each `rtmetrics` event appends seven cumulative
+values after its original 18 values: flush nanoseconds, invalidate
+nanoseconds, flush calls, flushed bytes, invalidate calls, invalidated bytes and
+failed calls. The counts line also exports `rt-shared-flush-ns` and
+`rt-shared-invalidate-ns`. Difference samples from the same runtime device to measure
+an interval. The times are wall-clock durations inside the Vulkan calls, including
+driver waits; they do not measure CPU work or locks around the calls.
+These two count exports are enabled in ordinary builds: each reims metrics fold
+processes two more cumulative values and adds their positive rises to the counts.
+They reuse runtime timings already collected and add no clock reads or Vulkan
+calls. With the library timeline enabled, each `rtmetrics` event also serializes
+the seven extra values.
+
+A diagnostic library built with `--features reims-vgpu-vulkan/coherence-trace` also
+writes `m2v-coherence` stderr records before and after each settle. `at_ns` uses
+the runtime host clock; `id` pairs that settle's records across threads and `point`
+names its site. `raw_ranges/raw_bytes` describe source declarations, including repetitions;
+`atom_ranges/atom_bytes` describe them after non-coherent atom alignment; and
+`union_ranges/union_bytes` describe the mapped ranges submitted to Vulkan. The
+after record includes `flush_ns/invalidate_ns` and per-call failure flags. Empty
+settles report zeros. Provenance survives intermediate unions and duplicate
+elimination. With this feature off, the runtime carries no provenance fields or
+extra range traversal; this does not remove the two ordinary reims count exports.
+The diagnostic feature adds storage and synchronous log I/O, so use it to inspect
+range amplification and overlap, then measure performance with it off.
+
+The detailed records cover settles only. Flush-only calls before submissions,
+staging uploads and zero-source initialization contribute to the cumulative
+metrics without a matching detailed record. The device-wide metrics include
+runtime-owned Shared-pool allocations as well as imported memory. On Adreno 830,
+nonzero coherence calls may therefore come from a cached non-coherent Shared
+pool even when direct non-coherent imports are unavailable. Check the selected
+memory properties and per-point counters before attributing that cost to imports.
+
 `logicOp` and `dualSrcBlend` are optional too in iDroid's metal2vulkan profile. A driver
 without them (Mali-G720 and Immortalis-G925 report neither) is above the floor where it meets
 the rest of it: the translator still takes `Copy` and `NoOp` without a logic operation, and
@@ -516,17 +581,27 @@ See [docs/gpu/in-place-attachment-reads.md](../docs/gpu/in-place-attachment-read
 the full root-cause breakdown, standalone Vulkan reproducer table, compatibility
 invariants, and performance analysis.
 
-On devices without rasterization ordering, eligible single-sample triangle-list
-draws that use `[[color(n)]]`, or whose extended-range blend is computed in the
-shader, restart the render pass once before the first triangle. An in-pass barrier
-lets in-place reads see earlier triangles' writes.
+On devices without rasterization ordering, eligible single-sample draws that use
+`[[color(n)]]`, or whose extended-range blend is computed in the shader, restart
+the render pass once, then draw one instance at a time and, in a triangle list,
+one triangle at a time. An in-pass barrier lets in-place reads see earlier
+instances' and triangles' writes. Core Animation clears, fills and blits a path's
+coverage with instanced strips that read it in place: drawn whole, their instances
+race, and the magnifying glass of a Liquid Glass search field vanishes from whole
+frames.
 The restart is left out where the draw before, in the same rendering instance,
 was itself such a split draw: the in-pass barrier orders it as it orders the
-split's own triangles. On an Adreno 750 this removed 40 to 50% of the restarts
-Core Animation's material layers cause; the `reims-vgpu: passes over` line in the
-GPU host's log counts them.
-The workaround skips draws with visibility results and
-non-indexed draws whose vertex shader reads draw bases.
+split's own instances and triangles. On an Adreno 750 this removed 40 to 50% of
+the restarts Core Animation's material layers cause; the `reims-vgpu: passes over`
+line in the GPU host's log counts them.
+An eligible draw with nothing to split, such as a strip of one instance, restarts
+only after an ordinary draw in the same rendering instance: on the Adreno 750 the
+in-pass barrier alone does not always show it what that draw wrote.
+Draws with visibility results are excluded from both splitting and this restart
+workaround. A non-indexed draw whose vertex shader reads draw bases stays whole,
+but it can still restart the render pass after an ordinary draw if it meets the
+conditions above. Instances stay together where the vertex shader reads draw
+bases or a vertex buffer steps by other than one instance.
 
 ## Two-plane textures and buffer copies
 

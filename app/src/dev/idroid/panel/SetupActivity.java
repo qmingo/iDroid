@@ -68,10 +68,12 @@ public final class SetupActivity extends Activity {
     private boolean switching;
     /** 向导页同样使用粘性全屏；null 仅在 attach 前。 */
     private ImmersiveMode immersive;
+    private int appliedThemeMode = ThemePrefs.SYSTEM;
 
     @Override
     protected void attachBaseContext(android.content.Context base) {
-        super.attachBaseContext(AppLanguage.wrap(base));
+        appliedThemeMode = ThemePrefs.mode(base);
+        super.attachBaseContext(AppLanguage.wrap(ThemePrefs.wrap(base)));
     }
 
     @Override
@@ -144,7 +146,8 @@ public final class SetupActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
-        if (!isFinishing() && AppLanguage.needsRefresh(this)) {
+        if (!isFinishing() && (AppLanguage.needsRefresh(this)
+                || appliedThemeMode != ThemePrefs.mode(this))) {
             recreate();
             return;
         }
@@ -481,7 +484,7 @@ public final class SetupActivity extends Activity {
      * that the stutter that follows is known for the device's and not taken for a bug.
      */
     private void chooseCpu() {
-        android.app.AlertDialog dialog = Dialogs.builder(this)
+        Dialogs.Modal dialog = Dialogs.builder(this)
                 .setTitle(R.string.gpu_cpu_title)
                 .setMessage(words(getText(R.string.gpu_cpu_detail)))
                 .setNegativeButton(android.R.string.cancel, null)
@@ -690,7 +693,7 @@ public final class SetupActivity extends Activity {
         shownStaging = hasStaging();
         if (!shownStaging) return;
         Device device = Device.current(this);
-        button(body, getString(R.string.staging_clean), v -> new android.app.AlertDialog.Builder(this)
+        button(body, getString(R.string.staging_clean), v -> Dialogs.builder(this)
                 .setTitle(getString(R.string.staging_title, device.name))
                 .setMessage(R.string.staging_detail)
                 .setNegativeButton(android.R.string.cancel, null)

@@ -201,8 +201,45 @@ void test_thread_cap() {
   for (int32_t tid = 146; tid <= 150; ++tid) fake.threads.push_back(tid);
   second(hint);
   second(hint);
-  check(fake.sets == 1 && fake.set_to[0].size() == 32,
-        "a grown set is still capped at 32 through setThreads");
+  check(fake.sets == 0, "new background workers outside the cap do not renew the session");
+  fake.window.push_back(150);
+  fake.threads.push_back(151);
+  second(hint);
+  second(hint);
+  check(fake.sets == 1 && fake.set_to[0].size() == 32 && fake.set_to[0][1] == 150,
+        "a new window thread enters the capped session");
+}
+
+void test_placement_snapshot() {
+  Fake fake;
+  g = &fake;
+  fake.self = 10;
+  fake.threads = {10, 11};
+  FrameHint hint(seam_say, test_seams(), &fake);
+  auto frame = [&] { hint.report(4000000, 8000000, true, true); };
+  frame();
+  fake.now += 1000000000;
+  hint.offer_threads({{12, "worker"}, {10, "reporter"}});
+  fake.now += 1100000000;
+  frame();
+  check(fake.scans == 1 && fake.sets == 0 && fake.reports.size() == 2,
+        "resume reports immediately without a stale snapshot or a second scan");
+  std::vector<FrameHint::Thread> workers;
+  for (int tid = 50; tid >= 10; --tid)
+    workers.push_back({tid, tid == 49 ? "reims-vgpu.wind" : "host"});
+  hint.offer_threads(workers);
+  frame();
+  check(fake.scans == 1 && fake.sets == 1 && fake.set_to[0].size() == 32 &&
+        fake.set_to[0][0] == 10 && fake.set_to[0][1] == 49 && fake.set_to[0][2] == 11,
+        "a placement snapshot supplies the names and sorted IDs while keeping the reporter first");
+  hint.offer_threads({{10, "reporter"}});
+  frame();
+  check(fake.sets == 1, "a new scan does not shorten the two second refresh interval");
+  fake.now += 2000000000;
+  hint.offer_threads({{10, "reporter"}, {70, "rvg-compile-1"}});
+  frame();
+  check(fake.scans == 1 && fake.sets == 2 && fake.set_to.back() == std::vector<int32_t>{10},
+        "a fresh snapshot retires workers without re-reading proc");
 }
 
 void test_refused_then_smaller() {
@@ -377,6 +414,39 @@ void test_vgpu_threads_above_host_and_workers() {
   check(fake.made.size() == 2 &&
             fake.made[1] == std::vector<int32_t>({950, 915, 911, 912, 801, 802}),
         "kVgpu threads sit below kFrame and ahead of host and background library threads");
+}
+
+void test_sparse_resume() {
+  Fake fake;
+  g = &fake;
+  fake.threads = {101, 102};
+  FrameHint hint(seam_say, test_seams(), &fake);
+  auto frame = [&](int gap_ms, int work_ms = 3) {
+    fake.now += gap_ms * 1000000LL;
+    hint.report(work_ms * 1000000LL, 8000000);
+  };
+  frame(0);
+  for (int gap : {82, 115, 99, 99, 82}) frame(gap);
+  check(fake.workload_increases.empty() && fake.reports.back() == 3000000,
+        "idle Home Screen updates keep their measured duration");
+  frame(33);
+  check(fake.workload_increases.size() == 1 && fake.reports.back() == 12000000,
+        "the first animation frame after sparse updates gets the resume hint");
+  frame(16);
+  frame(8);
+  check(fake.workload_increases.size() == 1 && fake.reports.back() == 3000000,
+        "ongoing animation does not repeat the hint");
+  for (int i = 0; i < 4; ++i) frame(90, 80);
+  frame(16);
+  check(fake.workload_increases.size() == 1, "expensive frames do not count as idle time");
+  frame(100);
+  frame(100);
+  frame(16);
+  check(fake.workload_increases.size() == 1, "a short slowdown does not count as idle");
+  for (int i = 0; i < 4; ++i) frame(100);
+  frame(300);
+  frame(16);
+  check(fake.workload_increases.size() == 2, "a full idle gap consumes the sparse run");
 }
 
 void test_workload_increase_on_idle_resume() {
@@ -563,12 +633,103 @@ void test_concurrent_rename_during_adpf_selection() {
         "ADPF session count matches ranked threads with no out-of-bounds read");
 }
 
+void test_driver_and_display_reader_classification() {
+  for (const char* comm :
+       {"mali-event-hand", "mali-event-hand\n", "ImageReader-117", "ImageReader-117\n"}) {
+    check(FrameHint::classify_comm(comm) == FrameHint::ThreadKind::kVgpu, comm);
+  }
+  for (const char* comm : {"rvg-event-waits", "rvg-event-waits\n", "rvg-compile-0"}) {
+    check(FrameHint::classify_comm(comm) == FrameHint::ThreadKind::kLibrary, comm);
+  }
+  for (const char* comm :
+       {"ImageReader", "mali-event", "mali-utility-wo", "mali-mem-purge", "mali-cmar-backe"}) {
+    check(FrameHint::classify_comm(comm) == FrameHint::ThreadKind::kHost, comm);
+  }
+
+  // On capped devices (e.g. OnePlus CPH2651), ImageReader-* and mali-event-hand spawn before
+  // m2v-submit, m2v-complete, gpu-service, and display-link. Keeping them in kVgpu prevents early
+  // TIDs from evicting any of the four kFrame threads while still ranking them ahead of kHost when
+  // slots allow, and rvg-event-waits stays excluded in kLibrary.
+  static const std::vector<FrameHint::Thread>* comm_table = nullptr;
+  const std::vector<FrameHint::Thread> entries = {
+      {101, "gpu-host"},
+      {102, "Binder:gpu_1"},
+      {110, "ImageReader-117"},
+      {115, "mali-event-hand"},
+      {120, "rvg-event-waits"},
+      {125, "rvg-compile-0"},
+      {500, "m2v-submit"},
+      {501, "m2v-complete"},
+      {502, "gpu-service"},
+      {503, "display-link"},
+      {600, "reims-vgpu.wind"},
+      {950, "reporter"},
+  };
+  comm_table = &entries;
+  auto comm_seams = [] {
+    auto seams = test_seams();
+    seams.thread_kind = [](int32_t tid) {
+      for (const FrameHint::Thread& entry : *comm_table)
+        if (entry.tid == tid) return FrameHint::classify_comm(entry.comm.c_str());
+      return FrameHint::ThreadKind::kHost;
+    };
+    return seams;
+  };
+
+  {
+    Fake fake;
+    g = &fake;
+    fake.self = 950;
+    fake.cap = 5;
+    fake.refuse_above = 5;
+    for (const FrameHint::Thread& entry : entries) fake.threads.push_back(entry.tid);
+    FrameHint hint(seam_say, comm_seams(), &fake);
+    second(hint);
+    check(fake.asked == std::vector<size_t>({10, 5}),
+          "5-cap session excludes rvg-event-waits and rvg-compile-0 first and falls back to five");
+    check(fake.made.size() == 2 &&
+              fake.made[1] == std::vector<int32_t>({950, 600, 500, 501, 502}),
+          "under cap 5, early-TID ImageReader-117 and mali-event-hand stay behind m2v-submit, m2v-complete, and gpu-service");
+  }
+
+  {
+    Fake fake;
+    g = &fake;
+    fake.self = 950;
+    fake.cap = 6;
+    fake.refuse_above = 6;
+    for (const FrameHint::Thread& entry : entries) fake.threads.push_back(entry.tid);
+    FrameHint hint(seam_say, comm_seams(), &fake);
+    second(hint);
+    check(fake.asked == std::vector<size_t>({10, 6}),
+          "6-cap session excludes kLibrary threads first and falls back to six");
+    check(fake.made.size() == 2 &&
+              fake.made[1] == std::vector<int32_t>({950, 600, 500, 501, 502, 503}),
+          "under cap 6, all four kFrame threads (m2v-submit, m2v-complete, gpu-service, display-link) stay ahead of ImageReader-117 and mali-event-hand");
+  }
+
+  {
+    Fake fake;
+    g = &fake;
+    fake.self = 950;
+    fake.cap = 8;
+    fake.refuse_above = 8;
+    for (const FrameHint::Thread& entry : entries) fake.threads.push_back(entry.tid);
+    FrameHint hint(seam_say, comm_seams(), &fake);
+    second(hint);
+    check(fake.made.size() == 2 &&
+              fake.made[1] == std::vector<int32_t>({950, 600, 500, 501, 502, 503, 110, 115}),
+          "with slots past kFrame, ImageReader-117 and mali-event-hand outrank earlier kHost threads while rvg-event-waits remains excluded");
+  }
+}
+
 }  // namespace
 
 int main() {
   test_frame_policy();
   test_timeout_samples();
   test_thread_cap();
+  test_placement_snapshot();
   test_cap_after_refusal();
   test_refused_then_smaller();
   test_no_retry_while_threads_stand();
@@ -579,11 +740,13 @@ int main() {
   test_recreate_without_set_threads();
   test_frame_threads_prioritized();
   test_workload_increase_on_idle_resume();
+  test_sparse_resume();
   test_vgpu_threads_above_host_and_workers();
   test_decoder_name();
   test_library_threads_excluded_at_all_counts();
   test_live_tid_retry_on_transient_exit();
   test_concurrent_rename_during_adpf_selection();
+  test_driver_and_display_reader_classification();
   if (failures) {
     fprintf(stderr, "%d failed\n", failures);
     return 1;

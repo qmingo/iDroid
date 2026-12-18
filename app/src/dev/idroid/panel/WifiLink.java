@@ -86,6 +86,7 @@ final class WifiLink {
     private LocalSocket socket;
     private boolean started;
     private int sessionGen;
+    private int pokeGen;
     private Thread worker;
     private ConnectivityManager.NetworkCallback networkCallback;
     private BroadcastReceiver receiver;
@@ -102,6 +103,19 @@ final class WifiLink {
         HostPrivilege.onWifiLinkStarted(c);
         if (instance == null) instance = new WifiLink(c.getApplicationContext());
         instance.begin();
+    }
+
+    /** Wakes any reconnect backoff immediately when a new ikernel process starts. */
+    static void poke() {
+        WifiLink cur;
+        synchronized (WifiLink.class) {
+            cur = instance;
+        }
+        if (cur == null) return;
+        synchronized (cur.lock) {
+            cur.pokeGen++;
+            cur.lock.notifyAll();
+        }
     }
 
     static synchronized void stop() {
@@ -199,9 +213,11 @@ final class WifiLink {
             worker = t;
         }
 
+        // Publish the primary Wi-Fi state and start the worker before querying scan results
+        // so ikernel's initial wifi::wait_for_report() receives the link state right away.
         publish();
-        publishScans();
         t.start();
+        publishScansIfStarted();
     }
 
     private void shutdown() {
@@ -730,9 +746,11 @@ final class WifiLink {
     }
 
     private void run(int gen) {
+        int attempt = 0;
         while (true) {
             byte[] packet = null;
             LocalSocket s;
+            int seenPoke;
             synchronized (lock) {
                 while (started && sessionGen == gen && !fresh && !freshScans) {
                     try {
@@ -742,6 +760,7 @@ final class WifiLink {
                     }
                 }
                 if (!started || sessionGen != gen) return;
+                seenPoke = pokeGen;
                 if (fresh && last != null) {
                     packet = last;
                     fresh = false;
@@ -758,12 +777,23 @@ final class WifiLink {
                 OutputStream out = s.getOutputStream();
                 out.write(packet);
                 out.flush();
+                attempt = 0;
             } catch (IOException e) {
                 lost(s, gen);
-                try {
-                    Thread.sleep(1000);
-                } catch (InterruptedException x) {
-                    return;
+                long delayMs = BootWait.retryDelayMs(attempt++, 1000);
+                long deadline = System.nanoTime() + delayMs * 1_000_000L;
+                synchronized (lock) {
+                    while (started && sessionGen == gen && pokeGen == seenPoke) {
+                        long leftNs = deadline - System.nanoTime();
+                        if (leftNs <= 0) break;
+                        try {
+                            lock.wait(leftNs / 1_000_000L, (int) (leftNs % 1_000_000L));
+                        } catch (InterruptedException x) {
+                            return;
+                        }
+                    }
+                    if (!started || sessionGen != gen) return;
+                    if (pokeGen != seenPoke) attempt = 0;
                 }
             }
         }

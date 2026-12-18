@@ -22,6 +22,7 @@
 
 #include "../../kernel/bsd_lock.h"
 #include "../../kernel/commpage.h"
+#include "../../kernel/darwin.h"
 #include "../../kernel/lock.h"
 #include "../../kernel/proc.h"
 #include "../../kernel/shm.h"
@@ -69,7 +70,8 @@ struct DFlock {
   int16_t type, whence;
 };
 enum : int16_t { kRead = 1, kUnlock = 2, kWrite = 3 };
-enum : int { kGetlk = 7, kSetlk = 8, kOfdSetlk = 90, kOfdGetlk = 92 };
+enum : int { kGetlk = 7, kSetlk = 8, kSetlkwTimeout = 10,
+             kOfdSetlk = 90, kOfdGetlk = 92, kOfdSetlkwTimeout = 93 };
 
 static DFlock* g_lock_buf;  // a page in the guest's address range
 
@@ -79,6 +81,21 @@ static trap::Sys guest_lock(int fd, int cmd, DFlock& df) {
   trap::Sys r = trap::do_fcntl_lock(fd, cmd, reinterpret_cast<uint64_t>(g_lock_buf));
   memcpy(&df, g_lock_buf, sizeof df);
   return r;
+}
+
+// A different open description holds an OFD write lock throughout this wait.
+// Darwin's flocktimeout appends a timespec to the flock written by guest_lock.
+static void check_timeout(int fd, int cmd, int& failures) {
+  const timespec timeout{0, 750000};
+  memcpy(g_lock_buf + 1, &timeout, sizeof timeout);
+  DFlock df{120, 1, 0, kWrite, SEEK_SET};
+  const double start = now();
+  const auto r = guest_lock(fd, cmd, df);
+  const double elapsed = now() - start;
+  // Scheduling can lengthen a wait, but it must not expire early.
+  const bool ok = r.err == darwin::ETIMEDOUT_ && elapsed >= timeout.tv_nsec / 1e9;
+  printf("timed lock %d: %s (err %d, %.1f us)\n", cmd, ok ? "ok" : "FAILED", r.err, elapsed * 1e6);
+  if (!ok) failures++;
 }
 
 // What a query found: type, owner pid and range. A query that finds nothing reports
@@ -419,6 +436,8 @@ int main() {
       } else {
         check_query("F_OFD_GETLK: no process named for an OFD lock", name, ofd, kOfdGetlk,
                     DFlock{0, 0, 0, kRead, SEEK_SET}, {kWrite, -1, 0, 0}, failures);
+        check_timeout(fd, kSetlkwTimeout, failures);
+        check_timeout(fd, kOfdSetlkwTimeout, failures);
         guest_lock(ofd, kOfdSetlk, unlocked);
       }
       check_query("F_GETLK: no lock when nothing holds one", nullptr, fd, kGetlk,
@@ -477,6 +496,19 @@ int main() {
   s->lock.lock();
   s->lock.unlock();
 
+  // Missing counters must never request a severe pressure scan. Healthy
+  // samples remain independent of extension counts and swap usage.
+  const proc::MemoryPressure prior{80, false};
+  if (!prior.sample(0, 0).incomplete || !prior.sample(100, -1).incomplete ||
+      !prior.sample(100, 101).incomplete || prior.sample(10000, 0).level != 0 ||
+      prior.sample(10000, 599).level != 5 || prior.sample(10000, 600).level != 6 ||
+      prior.sample(10000, 1199).level != 11 || prior.sample(10000, 1200).level != 12 ||
+      prior.sample(10000, 2500).level != 25 || prior.sample(10000, 3499).level != 34 ||
+      prior.sample(10000, 10000).level != 100) {
+    printf("host memory samples: FAILED\n");
+    failures++;
+  }
+
   // 6. Core macOS and iOS daemons are protected from memory-pressure shedding.
   const char* must_protect[] = {
       "/System/Library/PrivateFrameworks/SkyLight.framework/Versions/A/Resources/WindowServer",
@@ -530,28 +562,31 @@ int main() {
     printf("is_early_shed_appex(interactive/webkit/app): FAILED (expected false)\n");
     failures++;
   }
-  // ZRAM-aware tier-0 .appex shedding policy:
-  if (proc::should_shed_tier0(0, 0, 0, 0, 100)) {
-    printf("should_shed_tier0(total_kb=0): FAILED (expected false)\n");
-    failures++;
-  }
-  if (!proc::should_shed_tier0(16000000, 1600000, 0, 0, 0)) {
-    printf("should_shed_tier0(pct=10%%): FAILED (expected true)\n");
-    failures++;
-  }
-  // Paired swap-threshold boundary test (independent of the >32 count trigger):
-  if (proc::should_shed_tier0(16000000, 3520000, 16000000, 12000001, 17)) {
-    printf("should_shed_tier0(swap_used=3999999 < 25%% + 17 appex at 22%% avail): FAILED (expected false)\n");
-    failures++;
-  }
-  if (!proc::should_shed_tier0(16000000, 3520000, 16000000, 12000000, 17)) {
-    printf("should_shed_tier0(swap_used=4000000 == 25%% + 17 appex at 22%% avail): FAILED (expected true)\n");
-    failures++;
-  }
-  if (proc::should_shed_tier0(15447572, 3423420, 16777212, 4600000, 16)) {
-    printf("should_shed_tier0(ZRAM 78%% but <=16 appex): FAILED (expected false)\n");
-    failures++;
-  }
+  // Early shedding stops at the live extension threshold. Under low memory
+  // the full batch is available even when no extensions were counted.
+  auto check_budget = [&](long total, long available, long swap, long free_swap, int live, int want) {
+    const int got = proc::shed_budget(total, available, swap, free_swap, live);
+    if (got != want) {
+      printf("shed_budget(%ld, %ld, %ld, %ld, %d): FAILED (got %d, expected %d)\n",
+             total, available, swap, free_swap, live, got, want);
+      failures++;
+    }
+  };
+  check_budget(0, 0, 0, 0, 100, 0);
+  check_budget(16000000, 1600000, 0, 0, 0, 8);
+  check_budget(16000000, 960000, 0, 0, 0, 8);  // exactly 6%
+  check_budget(16000000, 959999, 0, 0, 0, 16);
+  check_budget(7594836, 1139225, 0, 0, 0, 8);  // 15% on an 8 GB host is below the 1.2 GB floor
+  check_budget(15447572, 2317135, 0, 0, 0, 0);
+  check_budget(16000000, 3520000, 16000000, 12000001, 17, 0);  // one KiB below 25% swap used
+  check_budget(16000000, 3520000, 16000000, 12000000, 17, 1);
+  check_budget(15447572, 3423420, 16777212, 4600000, 16, 0);
+  check_budget(16000000, 3520000, 16000000, 12000000, 20, 4);
+  check_budget(16000000, 3520000, 16000000, 12000000, 33, 8);
+  check_budget(16000000, 3520000, 0, 0, 32, 0);
+  check_budget(16000000, 3520000, 0, 0, 33, 1);
+  check_budget(16000000, 3520000, 0, 0, 48, 8);
+  check_budget(16000000, 5600000, 16000000, 8000000, 48, 0);  // 35% available
   // Levels by host memory: unchanged where it is ample, floored in bytes on an 8 GB phone.
   {
     const proc::ShedLevels big = proc::shed_levels(15447572);  // a 16 GB phone
@@ -581,6 +616,8 @@ int main() {
     const char* folder = "/Applications/Files.app/PlugIns/Folder.appex/Folder";
     const char* webkit = "/System/Library/ExtensionKit/Extensions/com.apple.WebKit.WebContent.appex/com.apple.WebKit.WebContent";
     const char* daemon = "/usr/libexec/duetexpertd";
+    const char* image = "/System/Library/ExtensionKit/Extensions/WallpaperImageExtension.appex/Contents/MacOS/WallpaperImageExtension";
+    const char* aerial = "/System/Library/ExtensionKit/Extensions/WallpaperAerialsExtension.appex/Contents/MacOS/WallpaperAerialsExtension";
     const char* app = "/Applications/MobileSafari.app/MobileSafari";
     struct {
       const char* path;
@@ -588,6 +625,7 @@ int main() {
       int want;
     } cases[] = {
         {widget, 15, 0}, {share, 15, -1}, {folder, 15, -1}, {webkit, 15, -1}, {daemon, 15, -1},
+        {image, 33, -1}, {aerial, 33, -1}, {image, 11, 0}, {aerial, 11, 0},
         {share, 11, 0},  {folder, 11, 0}, {webkit, 11, -1}, {daemon, 11, -1},
         {webkit, 8, 1},  {daemon, 8, 1},  {app, 8, -1},     {widget, 8, 0},
     };
@@ -603,28 +641,6 @@ int main() {
       printf("shed_tier(16 GB, WebKit at 8%% and 5%%): FAILED\n");
       failures++;
     }
-  }
-  // 8 GB: 15% available (1.1 GB) is below the 1.2 GB floor, with few widgets and no swap.
-  if (!proc::should_shed_tier0(7594836, 1139225, 0, 0, 0)) {
-    printf("should_shed_tier0(8 GB, 15%%): FAILED (expected true)\n");
-    failures++;
-  }
-  // 16 GB: 15% is above 12%, and with no swap and few widgets nothing is shed, as before.
-  if (proc::should_shed_tier0(15447572, 2317135, 0, 0, 0)) {
-    printf("should_shed_tier0(16 GB, 15%%): FAILED (expected false)\n");
-    failures++;
-  }
-  if (!proc::should_shed_tier0(16000000, 3520000, 0, 0, 33)) {
-    printf("should_shed_tier0(no swap + 33 appex at 22%% avail): FAILED (expected true)\n");
-    failures++;
-  }
-  if (proc::should_shed_tier0(16000000, 3520000, 0, 0, 32)) {
-    printf("should_shed_tier0(no swap + 32 appex at 22%% avail): FAILED (expected false)\n");
-    failures++;
-  }
-  if (proc::should_shed_tier0(16000000, 5600000, 16000000, 8000000, 48)) {
-    printf("should_shed_tier0(35%% avail): FAILED (expected false)\n");
-    failures++;
   }
 
   // 7. shm::quiesce_others() drains active sibling shm::Lock holders (including nested

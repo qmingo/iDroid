@@ -67,7 +67,7 @@ cp build/android/ikernel "$O/lib/arm64-v8a/libikernel.so"
 # runs as the app's (tools/display-relay.c), a program named as a library so that it is unpacked.
 NDK="${ANDROID_NDK:-$SDK/ndk/29.0.14206865}"
 CC="$NDK/toolchains/llvm/prebuilt/$(ls "$NDK/toolchains/llvm/prebuilt" | head -1)/bin/aarch64-linux-android29-clang"
-"$CC" -O2 -Wall -Wextra -shared -fPIC -o "$O/lib/arm64-v8a/libidroidpanel.so" app/jni/display.c \
+"$CC" -O2 -Wall -Wextra -shared -fPIC -o "$O/lib/arm64-v8a/libidroidpanel.so" app/jni/display.c app/jni/video.c \
   -landroid -lnativewindow -llog -ldl
 "$CC" -O2 -Wall -Wextra -fPIE -pie -o "$O/lib/arm64-v8a/libidroidrelay.so" tools/display-relay.c
 (cd "$O" && zip -q base.apk lib/arm64-v8a/libikernel.so lib/arm64-v8a/libidroidpanel.so lib/arm64-v8a/libidroidrelay.so)
@@ -187,25 +187,22 @@ for daemon in build/guest-installer/idroid-installd build/guest-installer/idroid
   fi
 done
 (cd "$O" && zip -q -r base.apk assets/daemons)
+mkdir -p "$O/assets/daemons-mac"
 if [ -f build/guest-dns/idroid-dns-mac ]; then
-  mkdir -p "$O/assets/daemons-mac"
   cp build/guest-dns/idroid-dns-mac "$O/assets/daemons-mac/idroid-dns"
-  (cd "$O" && zip -q -r base.apk assets/daemons-mac)
 else
   echo "build-apk.sh: no build/guest-dns/idroid-dns-mac"
 fi
+if [ -f build/guest-installer/idroid-mac-input ]; then
+  cp build/guest-installer/idroid-mac-input "$O/assets/daemons-mac/"
+else
+  echo "build-apk.sh: no build/guest-installer/idroid-mac-input"
+fi
+(cd "$O" && zip -q -r base.apk assets/daemons-mac)
 if [ -d build/guest-installer/share ]; then
   mkdir -p "$O/assets/share"
   cp -R build/guest-installer/share/Payload "$O/assets/share/"
   (cd "$O" && zip -q -r base.apk assets/share)
-fi
-# Opt-in rootless Procursus bootstrap (dpkg, apt, CLI tools) and Sileo (scripts/build-sileo.sh).
-if [ -f build/guest-sileo/jb.tar.gz ]; then
-  mkdir -p "$O/assets/sileo"
-  cp build/guest-sileo/jb.tar.gz "$O/assets/sileo/jb.tar.gz"
-  (cd "$O" && zip -q -0 base.apk assets/sileo/jb.tar.gz)
-else
-  echo "build-apk.sh: no build/guest-sileo/jb.tar.gz: Sileo and dpkg bootstrap unavailable"
 fi
 # The app's own license, for the settings' license page.
 mkdir -p "$O/assets" && cp LICENSE "$O/assets/LICENSE"

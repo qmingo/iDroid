@@ -204,9 +204,41 @@ benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep
   right edge is Android's for this, so an iOS app's own swipe from that edge (Safari's
   forward) does not reach it.
   macOS uses native touchscreen input by default, including app-supported multi-finger
-  gestures. **Settings → Navigation and input → macOS touch input** can switch to **Trackpad** without rebooting.
+  gestures. Choose a mode under **Settings → Navigation and input → macOS touch input**
+  or hold the pointer button on the key bar. **Touch as mouse** positions the cursor
+  at the finger. Tap to click, drag with one finger, tap with two to right-click, or
+  slide both to scroll. This mode works with apps that wait for mouse events, such
+  as the zoom button's window menu on 26B131. A short press on the pointer button
+  switches between **Trackpad** and the last direct mode without rebooting.
   When macOS is shown on an external display, the device running the app acts as a trackpad
   regardless of this setting.
+- **Mac menus (`MacMenuBar.java`).** In either direct mode tap a menu title, then tap
+  an item. In full screen, tap the top edge once to reveal the menu bar first. The Aqua
+  agent checks the on-screen menu bar bounds on demand. Only a short tap on a visible
+  bar sends a pointer click. A hidden edge receives a hover, and drags, multi-touch
+  and touches without an agent reply follow the selected input mode.
+- **Mac text input (`MacControls.java`, `guest/panel/mac-input.c`).** After login, tap **文**
+  on the Mac key bar to compose text with Android's keyboard. The Aqua agent selects the
+  built-in Unicode Hex Input layout while the panel holds a local socket open. The panel
+  sends committed text over the normal HID link with one Option chord per printable
+  character in the Basic Multilingual Plane. Tabs and line breaks use the actual
+  Tab and Return keys. Terminal can lose supplementary characters such as many
+  emoji. If a commit includes one, the panel rejects the entire commit before
+  sending any keys and suggests using **Clipboard** instead.
+  The clipboard is left alone. Up to 256 characters can be queued at a time.
+  With a modifier down the panel only accepts one mapped ASCII key as a shortcut.
+  Release modifiers before committing composed text.
+  Closing the keyboard restores the previous layout. A manual layout change or loss of
+  focus cancels pending text. The regular keyboard remains available without the agent.
+- **Mac shortcuts.** Tap **⌘** to show editing actions such as Select All, Copy, Undo
+  and Save. **Full Screen** sends **⌃⌘F** to enter or leave full screen in supported apps.
+  These use the foreground Mac app's keyboard shortcuts and its own clipboard.
+  **⇧**, **⌃**, **⌥** and **⌘** stay down for one key. For example, tap **⇧** then
+  **←** to select the previous character. Tap a modifier again to cancel it.
+- **Mac clipboard.** Tap **Clipboard** on the Mac key bar and choose the direction to
+  copy plain text once (up to 65,534 UTF-8 bytes). Paste in the destination app as usual.
+  Each action uses a separate connection to the Aqua agent. Nothing watches the
+  clipboard in the background.
 - **Motion sensors (`MotionSensors.java`).** Android's accelerometer, gyroscope and
   magnetometer, each turned on while iOS wants it (CMMotionManager's updates, through the
   sensors' HID services in `backboardd`) at the rate it asks for; samples go over the panel
@@ -217,13 +249,20 @@ benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep
   held (from gravity, sent when it changes), from which `locationd` tells `backboardd` how
   to turn the screen. `locationd` is enabled again for this (on a phone only: a watch's
   registry has no motion services).
+- **Mac files (`IosFiles.java`).** Android's Files app and system file picker list **Mac Downloads**
+  for an installed Mac. Open or save files there to work with the same files as Finder's
+  **Downloads** folder, even when the Mac is off. Refresh or reopen a folder after changes
+  on the other side. Nothing is copied automatically to Android's public Downloads folder.
 - **Location (`LocationLink.java`).** While iDroid is in front on an iPhone or iPad, Android's
   fused (or GPS and network) provider's fixes go over the battery link, each with the time
   Android made it. `ikernel` keeps the latest in the shared arena and serves it as
   `net.idroid.location` only to a program signed with `dev.idroid.location.read`:
   `idroid-location` (`guest/location`), which hands it to `locationd` as its simulated
   location (CoreLocation's `CLSimulationManager`) and switches Location Services on once per
-  root. Apps then ask `locationd`, which answers as the user allowed each of them.
+  root. While a GPS accessory is connected, `idroid-location` stops its simulation so
+  `locationd` can use the receiver. It resumes from the latest Android fix two seconds after
+  the last receiver disconnects, allowing a short reconnect. Apps still ask `locationd`,
+  which answers as the user allowed each of them.
 - **Audio (`AudioLink.java`).** Plays speaker audio from the audio link through an Android
   `AudioTrack` while the app is on screen. iOS controls its own volume with the volume keys,
   and Android's media volume scales on top.
@@ -332,7 +371,8 @@ and malformed names. A standalone guest does not run the system daemons.
   the shell serves it on `127.0.0.1:27042` (`--panel-port`) for `tools/panel.py`; the app
   passes `--panel-port 0`, as a TCP port on the loopback interface is open to every program
   on the phone (#1521) and may be taken by another (#114). Frames (when the picture
-  changes, at most 30 FPS on the CPU path), panel power state and the motion sensors' rates
+  changes, at most 60 FPS on the CPU path, bounded by the configured display refresh rate),
+  panel power state and the motion sensors' rates
   go out; touches, button events and sensor samples come in. Serves multiple clients
   simultaneously.
 - **Audio link.** A second socket: `--audio-socket` (`files/audio.sock`), or TCP on the
@@ -367,6 +407,9 @@ and malformed names. A standalone guest does not run the system daemons.
 | `guest/camera/` | Camera2 capture provider for the D27 guest (`scripts/build-camera.sh`) |
 | `guest/clipboard/` | on-demand plain-text clipboard helper between Android and iOS |
 | `guest/location/` | location daemon: the host's fixes to `locationd` as a simulated location (`scripts/build-location.sh`) |
+| `guest/maps/` | Maps widget snapshot adapter: MapKit draws in-process so Home Screen widgets are not a black surface (`scripts/build-installer.sh`) |
+| `guest/panel/` | Core Motion plugin that publishes Android sensor samples to iOS (`idroid-sensors.dylib`, `scripts/build-installer.sh`) |
+| `guest/share/` | IPA share sheet, Install app, and read-only Android folder in Files (`scripts/build-installer.sh`) |
 | `gpu/` | hardware rendering: `gpu-host`, patches to `reims-vgpu` and `metal2vulkan`, Metal bundle compat stubs, device records, tests & perf scripts ([gpu/README.md](../gpu/README.md)) |
 | `app/` | the Android app (`dev.idroid.panel`, plain Java + JNI) |
 | `scripts/` | build, run, boot, demo, test, and symbolication scripts; `device.sh` defines `IDROID_TARGET` (`shell`, `app` or `local`) |
