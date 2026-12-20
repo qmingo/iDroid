@@ -1055,6 +1055,16 @@ static void serve(int fd) {
       AHardwareBuffer* buffer = NULL;
       if (AHardwareBuffer_recvHandleFromUnixSocket(fd, &buffer) != 0 || !buffer) break;
       pthread_mutex_lock(&g_lock);
+      // Drop cached buffers from a retired reader of another size (e.g. a dual-panel resize)
+      // so they do not linger in memory or collide with the new reader's buffer slots.
+      if (p.c && p.d) {
+        for (int i = 0; i < kBuffers; ++i) {
+          if (g_buffers[i].buffer && (g_buffers[i].width != p.c || g_buffers[i].height != p.d)) {
+            AHardwareBuffer_release(g_buffers[i].buffer);
+            g_buffers[i] = (struct Buffer){0};
+          }
+        }
+      }
       int slot = -1;
       for (int i = 0; i < kBuffers; ++i)
         if (g_buffers[i].buffer && g_buffers[i].id == id) slot = i;

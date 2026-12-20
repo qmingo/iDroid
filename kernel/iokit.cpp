@@ -2595,6 +2595,18 @@ bool present(uint32_t swap_id, uint32_t surface_id, Swap* swap = nullptr, bool c
   const bool changed = surface_id != g_front.id;
   hostlink::Picture picture{};
   const bool valid = surface_id && (!changed || prepare_picture(swap_id, surface_id, &picture));
+  uint32_t picture_width = 0, picture_height = 0;
+  if (valid) {
+    if (changed) {
+      picture_width = picture.width;
+      picture_height = picture.height;
+    } else {
+      std::lock_guard<std::mutex> hold(g_front.lock);
+      picture_width = g_front.picture.width;
+      picture_height = g_front.picture.height;
+    }
+  }
+  if (swap && valid && picture_width && picture_height) gpu::set_display_size(picture_width, picture_height);
   const uint64_t period_ns = hostlink::g_refresh_hz > 0 ? 1000000000ull / hostlink::g_refresh_hz : 0;
   Result result = Result::Separate;
   if (swap && valid && combine && swap->waits.size() == 1 && swap->signals.size() == 1) {

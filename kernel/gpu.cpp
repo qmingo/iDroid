@@ -1076,24 +1076,43 @@ namespace {
 // The display's connection to the host: the thread that shows swaps is its only user.
 int g_display_fd = -1;
 int g_display_pid = 0;
+uint32_t g_display_width = 0;
+uint32_t g_display_height = 0;
 
 int32_t display_call(gpulink::Op op, std::initializer_list<uint64_t> in, uint64_t* out0 = nullptr) {
   if (g_host.empty()) return kIOReturnUnsupported;
   if (g_display_pid != getpid()) {  // a fork's child: the parent's connection is not its own
     if (g_display_fd >= 0) ::close(g_display_fd);
     g_display_fd = -1;
+    g_display_width = 0;
+    g_display_height = 0;
     g_display_pid = getpid();
   }
-  if (g_display_fd < 0) g_display_fd = dial();
+  if (g_display_fd < 0) {
+    g_display_fd = dial();
+    g_display_width = 0;
+    g_display_height = 0;
+  }
   if (g_display_fd < 0) return kIOReturnNotReady;
   const int32_t r = plain_call(g_display_fd, op, in, out0);
   if (r == kIOReturnNotReady) {  // no answer, or the port names no event
     ::close(g_display_fd);
     g_display_fd = -1;
+    g_display_width = 0;
+    g_display_height = 0;
   }
   return r;
 }
 }  // namespace
+
+void set_display_size(uint32_t width, uint32_t height) {
+  if (!width || !height) return;
+  if (g_display_pid == getpid() && g_display_fd >= 0 && width == g_display_width && height == g_display_height) return;
+  if (display_call(gpulink::kDisplayMode, {width, height}) == 0) {
+    g_display_width = width;
+    g_display_height = height;
+  }
+}
 
 bool event_wait(uint64_t name, uint64_t value, uint32_t timeout_ms) {
   return display_call(gpulink::kEventWait, {name, value, timeout_ms}) == 0;

@@ -123,6 +123,11 @@ enum Op : uint32_t {
   // are (gpu/host/frame_hint.hpp). kIOReturnBadArgument where the thread is not the caller's.
   // Of no client.
   kFrameThread = 17,
+
+  // Sets the host display's buffer size to in[0] x in[1] pixels (e.g. when a dual-panel device
+  // switches between its outer and inner panels). No-op when the display is already that size.
+  // Of no client.
+  kDisplayMode = 18,
 };
 inline constexpr unsigned kTimeline = 1u, kTransit = 2u;
 inline constexpr unsigned kShownMax = (kScalars - 1) / 3;

@@ -53,10 +53,12 @@ class DisplayOut {
   explicit DisplayOut(void (*say)(const char* fmt, ...)) : say_(say) {}
 
   bool start(uint32_t width, uint32_t height, const std::string& relay) {
-    width_ = width, height_ = height, relay_ = relay;
+    width_.store(width, std::memory_order_relaxed);
+    height_.store(height, std::memory_order_relaxed);
+    relay_ = relay;
     const char* drv = getenv("IDROID_VULKAN_DRIVER_NAME");
     panvk_ = drv && strcmp(drv, "libvulkan_panfrost.so") == 0;
-    reader_ = make_reader(&window_);
+    reader_ = make_reader(width, height, &window_);
     if (!reader_) return false;
     const pid_t parent = display_socket::direct_parent(getenv("IDROID_DISPLAY_DIRECT"), relay.c_str());
     std::thread([this, parent] { link_loop(parent); }).detach();
@@ -64,9 +66,16 @@ class DisplayOut {
   }
 
   ANativeWindow* window() const { return window_; }
-  uint32_t width() const { return width_; }
-  uint32_t height() const { return height_; }
+  uint32_t width() const { return width_.load(std::memory_order_relaxed); }
+  uint32_t height() const { return height_.load(std::memory_order_relaxed); }
   int64_t display_period_ns() const { return display_period_ns_.load(std::memory_order_relaxed); }
+
+  // Switches the output image reader to `width` x `height` pixels (e.g. when a dual-panel device
+  // switches between its outer and inner panels). No-op when already that size.
+  bool resize(uint32_t width, uint32_t height) {
+    if (!width || !height) return false;
+    return replace_reader(width, height, true);
+  }
 
   // Whether the app shows what is presented now.
   bool showing() const { return gate_.showing(); }
@@ -141,7 +150,7 @@ class DisplayOut {
   using GetId = int (*)(const AHardwareBuffer*, uint64_t*);
   const GetId get_id_ = reinterpret_cast<GetId>(dlsym(RTLD_DEFAULT, "AHardwareBuffer_getId"));
 
-  AImageReader* make_reader(ANativeWindow** window) {
+  AImageReader* make_reader(uint32_t width, uint32_t height, ANativeWindow** window) {
     // On ARM Mali with PanVK over mali_kbase, COMPOSER_OVERLAY selects vendor AFBC/tiled
     // layouts that SurfaceFlinger shows black; linear uncompressed buffers stay zero-copy.
     const uint64_t usage = panvk_
@@ -149,7 +158,7 @@ class DisplayOut {
            AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN)
         : (AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY);
     AImageReader* reader = nullptr;
-    media_status_t result = AImageReader_newWithUsage(static_cast<int32_t>(width_), static_cast<int32_t>(height_),
+    media_status_t result = AImageReader_newWithUsage(static_cast<int32_t>(width), static_cast<int32_t>(height),
                                                       AIMAGE_FORMAT_RGBA_8888, usage, kImages, &reader);
     if (result != AMEDIA_OK || !reader) {
       say_("the display: no image reader (%d)", result);
@@ -173,15 +182,26 @@ class DisplayOut {
     return reader;
   }
 
-  // The old images are still acquired. Once the window thread has destroyed its
+  // The old images may still be acquired. Once the window thread has destroyed its
   // producer, deleting that reader cannot return them to a live swapchain.
-  bool replace_reader() {
+  bool replace_reader(uint32_t width, uint32_t height, bool for_resize) {
+    std::lock_guard<std::mutex> replacing(replace_lock_);
+    if (for_resize) {
+      std::lock_guard<std::mutex> hold(lock_);
+      if (width == width_.load(std::memory_order_relaxed) && height == height_.load(std::memory_order_relaxed) &&
+          !retired_)
+        return true;
+    }
     ANativeWindow* next_window = nullptr;
-    AImageReader* next = make_reader(&next_window);
+    AImageReader* next = make_reader(width, height, &next_window);
     if (!next) return false;
+    bool was_retired = false;
     {
       std::lock_guard<std::mutex> hold(lock_);
+      was_retired = retired_;
       next_reader_ = next;
+      retired_ = true;
+      image_released_.notify_all();
     }
     const bool replaced = rvg_android_replace_native_window(next_window);
     AImageReader* discard = next;
@@ -192,8 +212,14 @@ class DisplayOut {
       if (replaced) {
         discard = reader_;
         reader_ = next;
+        width_.store(width, std::memory_order_relaxed);
+        height_.store(height, std::memory_order_relaxed);
         held_.clear();  // AImageReader_delete also deletes each acquired image.
+        sent_.clear();
         retired_ = false;
+        sync_gate_locked();
+      } else {
+        retired_ = was_retired;
         sync_gate_locked();
       }
       // Wait for any unlocked PanVK acquire-fence poll on the discarded reader to finish
@@ -201,6 +227,7 @@ class DisplayOut {
       image_released_.wait(hold, [&] { return panvk_polling_ == 0; });
       drop = take_fallback_buffers_locked(discard);
     }
+    AImageReader_setImageListener(discard, nullptr);
     if (!get_id_) AImageReader_setBufferRemovedListener(discard, nullptr);
     release_buffers(drop);
     AImageReader_delete(discard);
@@ -612,7 +639,7 @@ class DisplayOut {
       release_buffers(drop);
       close(socket_fd);
       if (pid > 0 && !wait_relay(pid)) return;
-      if (retired && !replace_reader()) {
+      if (retired && !replace_reader(width(), height(), false)) {
         say_("the display: cannot replace the retired queue; frames go the panel link's way");
         return;
       }
@@ -621,13 +648,14 @@ class DisplayOut {
   }
 
   void (*say_)(const char* fmt, ...);
-  uint32_t width_ = 0, height_ = 0;
+  std::atomic<uint32_t> width_{0}, height_{0};
   std::string relay_;
   bool panvk_ = false;
   ANativeWindow* window_ = nullptr;  // initial window, for graphics device creation only
   DisplayGate gate_;
   std::atomic<int64_t> display_period_ns_{0};  // live physical panel period from kDisplayRefresh (0: unset)
 
+  std::mutex replace_lock_;  // serializes replace_reader() across link_loop and resize()
   std::mutex lock_;  // all below
   AImageReader* reader_ = nullptr;
   AImageReader* next_reader_ = nullptr;

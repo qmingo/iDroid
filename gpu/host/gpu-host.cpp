@@ -767,6 +767,13 @@ class Host {
           rp.result = frame_thread(fd, rq.scalars_in ? static_cast<int32_t>(rq.in[0]) : 0,
                                    rq.scalars_in > 1 && rq.in[1] == 1);
           break;
+        case gpulink::kDisplayMode:
+          if (rq.scalars_in < 2 || !rq.in[0] || !rq.in[1] || rq.in[0] > UINT16_MAX || rq.in[1] > UINT16_MAX) {
+            rp.result = kIOReturnBadArgument;
+            break;
+          }
+          rp.result = set_display_size(static_cast<uint32_t>(rq.in[0]), static_cast<uint32_t>(rq.in[1]));
+          break;
         case gpulink::kEventExport:
         case gpulink::kEventImport:
         case gpulink::kMethod:
@@ -3712,6 +3719,16 @@ class Host {
     }
     if (actual_ns && period_ns && g_frame_hint)
       frame_hint_.report(actual_ns, static_cast<int64_t>(period_ns), drawn, placement_fd_ >= 0);
+    return kIOReturnSuccess;
+  }
+
+  int32_t set_display_size(uint32_t width, uint32_t height) {
+    if (!display_out_) return kIOReturnUnsupported;
+    std::lock_guard<std::mutex> hold(present_lock_);
+    if (display_out_->width() == width && display_out_->height() == height) return kIOReturnSuccess;
+    if (shown_surface_) post_present(0);
+    if (!display_out_->resize(width, height)) return kIOReturnInternalError;
+    say("the display: resized to %ux%u", width, height);
     return kIOReturnSuccess;
   }
 
