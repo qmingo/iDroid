@@ -85,10 +85,9 @@ final class DuoDisplay {
 
     /**
      * The inner panel size in pixels for iOS: Duo's native 2007 x 2853, or under FIT_FULLSCREEN
-     * keeping the native 2853 px (951 pt) long side intact so D77's 951 pt-wide Home Screen
-     * (widgets + icons + right vertical Dock) never overlaps, and scaling the short side (aligned
-     * to 6 px = even @3x points) to match the unfolded Android screen's aspect ratio (e.g.
-     * 2454 x 2853 = 818 x 951 pt on a Galaxy Z Fold6 1856 x 2160).
+     * keeping the native 2007 px width (so the inner touchscreen digitizer never exceeds native
+     * bounds) and scaling the height (aligned to 6 px = even @3x points) to match the unfolded
+     * Android screen's aspect ratio (e.g. 2007 x 2334 = 669 x 778 pt on a Galaxy Z Fold6 1856 x 2160).
      */
     static int[] innerSize(Context c) {
         if (fitMode(c) != FIT_FULLSCREEN) return INNER;
@@ -107,10 +106,10 @@ final class DuoDisplay {
         }
         if (!(uw > 0f) || !(uh > 0f)) return INNER;
         float shortSide = Math.min(uw, uh), longSide = Math.max(uw, uh);
-        int w = Math.round(INNER[1] * (shortSide / longSide) / 6f) * 6;
-        if (w < INNER[0]) w = INNER[0];
-        if (w > INNER[1]) w = INNER[1];
-        return w == INNER[0] ? INNER : new int[] {w, INNER[1]};
+        int h = Math.round(INNER[0] * (longSide / shortSide) / 6f) * 6;
+        if (h < INNER[0]) h = INNER[0];
+        if (h > INNER[1]) h = INNER[1];
+        return h == INNER[1] ? INNER : new int[] {INNER[0], h};
     }
 
     /** Whether iOS is to show the inner panel now: Settings' choice, or the screen in use's. */
