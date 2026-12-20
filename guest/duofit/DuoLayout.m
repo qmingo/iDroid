@@ -40,36 +40,40 @@ typedef struct {
 } DuoLayoutConf;
 
 static DuoLayoutConf gConf = {
-  .iconScale = 0.78,
+  .iconScale = 0.76,
   .widgetScale = 0.78,
-  .dockScale = 0.80,
+  .dockScale = 0.74,
   .ltop = 34.0,
   .lleft = 14.0,
-  .lbottom = 46.0,
+  .lbottom = 44.0,
   .lright = 14.0,
   .ttop = 34.0,
   .tleft = 14.0,
-  .tbottom = 46.0,
+  .tbottom = 44.0,
   .tright = 14.0,
   .dockCols = 1,
   .dockRows = 4,
-  .dockTop = 12.0,
+  .dockTop = 10.0,
   .dockLeft = 8.0,
-  .dockBottom = 12.0,
+  .dockBottom = 10.0,
   .dockRight = 8.0,
-  .dockWidth = 84.0,
-  .dockBgTop = 125.0,
-  .dockBgLeft = 6.0,
-  .dockBgBottom = 65.0,
-  .dockBgRight = 10.0,
-  .dockListTop = 10.0,
-  .dockListLeft = 6.0,
-  .dockListBottom = 10.0,
-  .dockListRight = 6.0,
+  .dockWidth = 76.0,
+  .dockBgTop = 6.0,
+  .dockBgLeft = 170.0,
+  .dockBgBottom = 12.0,
+  .dockBgRight = 110.0,
+  .dockListTop = 0.0,
+  .dockListLeft = 10.0,
+  .dockListBottom = 12.0,
+  .dockListRight = 10.0,
 };
 
 static IMP gOrigLayoutForLocation = NULL;
+static IMP gOrigGridInfoForClassOrient = NULL;
+static IMP gOrigGridInfoForClass = NULL;
+static IMP gOrigRootLayoutSubviews = NULL;
 static const void *kAdjustedKey = &kAdjustedKey;
+static const void *kWidgetLoggedKey = &kWidgetLoggedKey;
 
 static void duoLog(NSString *line) {
   static FILE *fp = NULL;
@@ -167,184 +171,94 @@ static void callSetDouble(id obj, SEL sel, double val) {
   ((void (*)(id, SEL, double))objc_msgSend)(obj, sel, val);
 }
 
-static void logObjMethods(id obj, NSString *label) {
-  unsigned int count = 0;
-  Method *methods = class_copyMethodList(object_getClass(obj), &count);
-  NSMutableArray<NSString *> *names = [NSMutableArray array];
-  for (unsigned int i = 0; i < count && names.count < 35; i++) {
-    [names addObject:NSStringFromSelector(method_getName(methods[i]))];
-  }
-  free(methods);
-  duoLog([NSString stringWithFormat:@"    %@ methods(%u): %@",
-      label, count, [names componentsJoinedByString:@", "]]);
-}
-
-static NSArray<NSString *> *knownGridSizeClasses(void) {
-  return @[
-    @"SBHIconGridSizeClassDefault",
-    @"SBHIconGridSizeClassSmall",
-    @"SBHIconGridSizeClassMedium",
-    @"SBHIconGridSizeClassLarge",
-    @"SBHIconGridSizeClassExtraLarge",
-    @"SBHIconGridSizeClassExtraLargePortrait",
-  ];
-}
-
-static id scaleWidgetInfoMap(id map, double factor, NSString *tag) {
-  if (!map || !(factor > 0.4 && factor < 1.2)) return nil;
-  NSString *clsName = NSStringFromClass([map class]);
-  NSString *desc = [map description];
-  if (desc.length > 220) desc = [[desc substringToIndex:220] stringByAppendingString:@"..."];
-  duoLog([NSString stringWithFormat:@"  -> %@ class=%@ desc=%@", tag, clsName, desc]);
-
-  if ([map isKindOfClass:[NSDictionary class]]) {
-    NSDictionary *dict = (NSDictionary *)map;
-    NSMutableDictionary *mut = [dict mutableCopy];
-    int changed = 0;
-    for (id key in [dict allKeys]) {
-      id val = dict[key];
-      if (![val isKindOfClass:[NSValue class]]) continue;
-      NSValue *nv = (NSValue *)val;
-      NSUInteger sz = 0;
-      NSGetSizeAndAlignment([nv objCType], &sz, NULL);
-      if (sz != sizeof(DuoIconImageInfo)) continue;
-      DuoIconImageInfo wi;
-      [nv getValue:&wi];
-      if (wi.size.width <= 0 || wi.size.height <= 0) continue;
-      DuoIconImageInfo nw = wi;
-      nw.size.width = floor(wi.size.width * factor);
-      nw.size.height = floor(wi.size.height * factor);
-      nw.continuousCornerRadius = floor(wi.continuousCornerRadius * factor);
-      mut[key] = [NSValue valueWithBytes:&nw objCType:[nv objCType]];
-      changed++;
-    }
-    duoLog([NSString stringWithFormat:@"  -> %@ scaled %d dict entries x%.2f", tag, changed, factor]);
-    return changed > 0 ? mut : nil;
-  }
-
-  if (![map respondsToSelector:@selector(mutableCopy)]) return nil;
-  id mut = [map mutableCopy];
-  SEL getInfoSel = sel_registerName("iconImageInfoForGridSizeClass:");
-  SEL setInfoSel = sel_registerName("setIconImageInfo:forGridSizeClass:");
-  if ([mut respondsToSelector:getInfoSel] && [mut respondsToSelector:setInfoSel]) {
-    Method gm = class_getInstanceMethod(object_getClass(mut), getInfoSel);
-    const char *enc = gm ? method_getTypeEncoding(gm) : NULL;
-    if (enc && strstr(enc, "dd}dd")) {
-      int changed = 0;
-      for (NSString *gsc in knownGridSizeClasses()) {
-        DuoIconImageInfo wi = ((DuoIconImageInfo (*)(id, SEL, id))objc_msgSend)(map, getInfoSel, gsc);
-        if (wi.size.width <= 0 || wi.size.height <= 0) continue;
-        DuoIconImageInfo nw = wi;
-        nw.size.width = floor(wi.size.width * factor);
-        nw.size.height = floor(wi.size.height * factor);
-        nw.continuousCornerRadius = floor(wi.continuousCornerRadius * factor);
-        ((void (*)(id, SEL, DuoIconImageInfo, id))objc_msgSend)(mut, setInfoSel, nw, gsc);
-        duoLog([NSString stringWithFormat:@"    %@ [%@] %.1fx%.1f -> %.1fx%.1f",
-            tag, gsc, wi.size.width, wi.size.height, nw.size.width, nw.size.height]);
-        changed++;
-      }
-      if (changed > 0) return mut;
-    }
-  }
-  logObjMethods(mut, tag);
-  return nil;
-}
-
-static void scaleWidgetScaleFactors(id cfg, SEL getSel, SEL setSel, double factor, NSString *tag) {
-  if (!(factor > 0.4 && factor < 1.2)) return;
+static void scaleIconImageInfo(id cfg, double iconFactor, NSString *tag) {
+  if (!(iconFactor > 0.4 && iconFactor < 1.2)) return;
+  SEL getSel = sel_registerName("iconImageInfo");
+  SEL setSel = sel_registerName("setIconImageInfo:");
   if (![cfg respondsToSelector:getSel] || ![cfg respondsToSelector:setSel]) return;
-  id sf = ((id (*)(id, SEL))objc_msgSend)(cfg, getSel);
-  if (!sf) return;
-  NSString *clsName = NSStringFromClass([sf class]);
-  NSString *desc = [sf description];
-  if (desc.length > 220) desc = [[desc substringToIndex:220] stringByAppendingString:@"..."];
-  duoLog([NSString stringWithFormat:@"  -> %@ class=%@ desc=%@", tag, clsName, desc]);
-  if ([sf isKindOfClass:[NSDictionary class]]) {
-    NSDictionary *dict = (NSDictionary *)sf;
-    NSMutableDictionary *mut = [dict mutableCopy];
-    int changed = 0;
-    for (id key in [dict allKeys]) {
-      id val = dict[key];
-      if (![val isKindOfClass:[NSNumber class]]) continue;
-      double cur = [(NSNumber *)val doubleValue];
-      if (cur <= 0) cur = 1.0;
-      mut[key] = @(cur * factor);
-      changed++;
-    }
-    if (changed > 0) {
-      ((void (*)(id, SEL, id))objc_msgSend)(cfg, setSel, mut);
-      duoLog([NSString stringWithFormat:@"  -> %@ scaled %d factor entries x%.2f", tag, changed, factor]);
-    }
-  } else {
-    logObjMethods(sf, tag);
-  }
+  Method gm = class_getInstanceMethod(object_getClass(cfg), getSel);
+  const char *enc = gm ? method_getTypeEncoding(gm) : NULL;
+  if (!enc || !strstr(enc, "dd}dd")) return;
+
+  DuoIconImageInfo info = ((DuoIconImageInfo (*)(id, SEL))objc_msgSend)(cfg, getSel);
+  if (info.size.width <= 0 || info.size.height <= 0) return;
+  DuoIconImageInfo next = info;
+  next.size.width = floor(info.size.width * iconFactor);
+  next.size.height = floor(info.size.height * iconFactor);
+  next.continuousCornerRadius = floor(info.continuousCornerRadius * iconFactor);
+  ((void (*)(id, SEL, DuoIconImageInfo))objc_msgSend)(cfg, setSel, next);
+  duoLog([NSString stringWithFormat:@"  -> %@ iconInfo %.1fx%.1f (r=%.1f) -> %.1fx%.1f (r=%.1f)",
+      tag, info.size.width, info.size.height, info.continuousCornerRadius,
+      next.size.width, next.size.height, next.continuousCornerRadius]);
 }
 
-static void scaleIconImageInfo(id cfg, double iconFactor, double widgetFactor, NSString *tag) {
-  if (iconFactor > 0.4 && iconFactor < 1.2) {
-    SEL getSel = sel_registerName("iconImageInfo");
-    SEL setSel = sel_registerName("setIconImageInfo:");
-    if ([cfg respondsToSelector:getSel] && [cfg respondsToSelector:setSel]) {
-      Method gm = class_getInstanceMethod(object_getClass(cfg), getSel);
-      const char *enc = gm ? method_getTypeEncoding(gm) : NULL;
-      if (enc && strstr(enc, "dd}dd")) {
-        DuoIconImageInfo info = ((DuoIconImageInfo (*)(id, SEL))objc_msgSend)(cfg, getSel);
-        if (info.size.width > 0 && info.size.height > 0) {
-          DuoIconImageInfo next = info;
-          next.size.width = floor(info.size.width * iconFactor);
-          next.size.height = floor(info.size.height * iconFactor);
-          next.continuousCornerRadius = floor(info.continuousCornerRadius * iconFactor);
-          ((void (*)(id, SEL, DuoIconImageInfo))objc_msgSend)(cfg, setSel, next);
-          duoLog([NSString stringWithFormat:@"  -> %@ iconInfo %.1fx%.1f (r=%.1f) -> %.1fx%.1f (r=%.1f)",
-              tag, info.size.width, info.size.height, info.continuousCornerRadius,
-              next.size.width, next.size.height, next.continuousCornerRadius]);
-        }
-      }
-    }
-  }
+static BOOL isAdjustedDuoLayout(id layout) {
+  SEL cfgSel = sel_registerName("layoutConfiguration");
+  if (![layout respondsToSelector:cfgSel]) return NO;
+  id cfg = ((id (*)(id, SEL))objc_msgSend)(layout, cfgSel);
+  return cfg && objc_getAssociatedObject(cfg, kAdjustedKey) != nil;
+}
 
-  if (widgetFactor > 0.4 && widgetFactor < 1.2) {
-    struct { const char *getName; const char *setName; const char *label; } maps[] = {
-      {"iconGridSizeClassIconImageInfos", "setIconGridSizeClassIconImageInfos:", "pWidgets"},
-      {"landscapeIconGridSizeClassIconImageInfos", "setLandscapeIconGridSizeClassIconImageInfos:", "lWidgets"},
-    };
-    for (size_t i = 0; i < 2; i++) {
-      SEL gs = sel_registerName(maps[i].getName);
-      SEL ss = sel_registerName(maps[i].setName);
-      if (![cfg respondsToSelector:gs] || ![cfg respondsToSelector:ss]) continue;
-      id map = ((id (*)(id, SEL))objc_msgSend)(cfg, gs);
-      if (!map) continue;
-      NSString *mtag = [NSString stringWithFormat:@"%@.%s", tag, maps[i].label];
-      id scaled = scaleWidgetInfoMap(map, widgetFactor, mtag);
-      if (scaled) {
-        ((void (*)(id, SEL, id))objc_msgSend)(cfg, ss, scaled);
-      }
-    }
-    // Also scale cfg-level per-size-class iconImageInfo if directly supported on cfg.
-    SEL cfgGet = sel_registerName("iconImageInfoForGridSizeClass:");
-    SEL cfgSet = sel_registerName("setIconImageInfo:forGridSizeClass:");
-    if ([cfg respondsToSelector:cfgGet] && [cfg respondsToSelector:cfgSet]) {
-      Method gm = class_getInstanceMethod(object_getClass(cfg), cfgGet);
-      const char *enc = gm ? method_getTypeEncoding(gm) : NULL;
-      if (enc && strstr(enc, "dd}dd")) {
-        for (NSString *gsc in knownGridSizeClasses()) {
-          if ([gsc isEqualToString:@"SBHIconGridSizeClassDefault"]) continue;
-          DuoIconImageInfo wi = ((DuoIconImageInfo (*)(id, SEL, id))objc_msgSend)(cfg, cfgGet, gsc);
-          if (wi.size.width <= 0 || wi.size.height <= 0) continue;
-          DuoIconImageInfo nw = wi;
-          nw.size.width = floor(wi.size.width * widgetFactor);
-          nw.size.height = floor(wi.size.height * widgetFactor);
-          nw.continuousCornerRadius = floor(wi.continuousCornerRadius * widgetFactor);
-          ((void (*)(id, SEL, DuoIconImageInfo, id))objc_msgSend)(cfg, cfgSet, nw, gsc);
-          duoLog([NSString stringWithFormat:@"    %@.cfg[%@] %.1fx%.1f -> %.1fx%.1f",
-              tag, gsc, wi.size.width, wi.size.height, nw.size.width, nw.size.height]);
-        }
-      }
-    }
-    scaleWidgetScaleFactors(cfg,
-        sel_registerName("landscapeIconGridSizeClassWidgetScaleFactors"),
-        sel_registerName("setLandscapeIconGridSizeClassWidgetScaleFactors:"),
-        widgetFactor, [NSString stringWithFormat:@"%@.lWidgetSF", tag]);
+static DuoIconImageInfo maybeScaleWidgetInfo(id layout, id gsc, DuoIconImageInfo info, const char *src) {
+  if (!isAdjustedDuoLayout(layout)) return info;
+  if (!(gConf.widgetScale > 0.4 && gConf.widgetScale < 1.2)) return info;
+  // Regular app icons are <= 72pt; widgets (2x2, 4x2, 4x4, ...) are > 90pt.
+  if (info.size.width <= 90.0 || info.size.height <= 90.0) return info;
+
+  DuoIconImageInfo next = info;
+  next.size.width = floor(info.size.width * gConf.widgetScale);
+  next.size.height = floor(info.size.height * gConf.widgetScale);
+  next.continuousCornerRadius = floor(info.continuousCornerRadius * gConf.widgetScale);
+
+  NSMutableSet *logged = objc_getAssociatedObject(layout, kWidgetLoggedKey);
+  if (!logged) {
+    logged = [NSMutableSet set];
+    objc_setAssociatedObject(layout, kWidgetLoggedKey, logged, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+  }
+  NSString *key = [NSString stringWithFormat:@"%s:%@:%.0fx%.0f", src, gsc ?: @"?", info.size.width, info.size.height];
+  if (![logged containsObject:key]) {
+    [logged addObject:key];
+    duoLog([NSString stringWithFormat:@"  -> widget[%s %@] %.1fx%.1f -> %.1fx%.1f",
+        src, gsc ?: @"?", info.size.width, info.size.height, next.size.width, next.size.height]);
+  }
+  return next;
+}
+
+static DuoIconImageInfo hookedGridInfoForClassOrient(id self, SEL _cmd, id gsc, NSInteger orient) {
+  DuoIconImageInfo info = ((DuoIconImageInfo (*)(id, SEL, id, NSInteger))gOrigGridInfoForClassOrient)(
+      self, _cmd, gsc, orient);
+  return maybeScaleWidgetInfo(self, gsc, info, "orient");
+}
+
+static DuoIconImageInfo hookedGridInfoForClass(id self, SEL _cmd, id gsc) {
+  DuoIconImageInfo info = ((DuoIconImageInfo (*)(id, SEL, id))gOrigGridInfoForClass)(self, _cmd, gsc);
+  return maybeScaleWidgetInfo(self, gsc, info, "plain");
+}
+
+static void hookedRootLayoutSubviews(id self, SEL _cmd) {
+  if (gOrigRootLayoutSubviews) {
+    ((void (*)(id, SEL))gOrigRootLayoutSubviews)(self, _cmd);
+  }
+  UIView *v = (UIView *)self;
+  CGRect b = v.bounds;
+  if (b.size.width <= b.size.height || b.size.width < 700.0) return;
+  if (!innerIsShorterThanNative(NULL, NULL)) return;
+
+  SEL svSel = sel_registerName("scrollView");
+  if (![self respondsToSelector:svSel]) return;
+  UIScrollView *sv = ((id (*)(id, SEL))objc_msgSend)(self, svSel);
+  if (![sv isKindOfClass:[UIScrollView class]]) return;
+
+  static BOOL loggedSV = NO;
+  if (!loggedSV) {
+    loggedSV = YES;
+    duoLog([NSString stringWithFormat:@"  -> SBRootFolderView bounds=(%.1f,%.1f) sv.frame=(%.1f,%.1f,%.1f,%.1f) clips=%d",
+        b.size.width, b.size.height,
+        sv.frame.origin.x, sv.frame.origin.y, sv.frame.size.width, sv.frame.size.height,
+        (int)sv.clipsToBounds]);
+  }
+  if (!sv.clipsToBounds) {
+    sv.clipsToBounds = YES;
   }
 }
 
@@ -423,7 +337,7 @@ static id hookedLayoutForIconLocation(id self, SEL _cmd, id location) {
 
   if ([locStr isEqualToString:@"SBIconLocationRoot"] ||
       [locStr isEqualToString:@"SBIconLocationRootWithWidgets"]) {
-    scaleIconImageInfo(cfg, gConf.iconScale, gConf.widgetScale, locStr);
+    scaleIconImageInfo(cfg, gConf.iconScale, locStr);
     adjustRootVisualConfig(cfg, locStr);
     if ([cfg respondsToSelector:setLInsSel]) {
       UIEdgeInsets adj = UIEdgeInsetsMake(gConf.ltop, gConf.lleft, gConf.lbottom, gConf.lright);
@@ -432,7 +346,7 @@ static id hookedLayoutForIconLocation(id self, SEL _cmd, id location) {
           locStr, adj.top, adj.left, adj.bottom, adj.right]);
     }
   } else if ([locStr isEqualToString:@"SBIconLocationTodayView"]) {
-    scaleIconImageInfo(cfg, gConf.iconScale, gConf.widgetScale, locStr);
+    scaleIconImageInfo(cfg, gConf.iconScale, locStr);
     if ([cfg respondsToSelector:setLInsSel]) {
       UIEdgeInsets adj = UIEdgeInsetsMake(gConf.ttop, gConf.tleft, gConf.tbottom, gConf.tright);
       callSetInsets(cfg, setLInsSel, adj);
@@ -440,7 +354,7 @@ static id hookedLayoutForIconLocation(id self, SEL _cmd, id location) {
           adj.top, adj.left, adj.bottom, adj.right]);
     }
   } else if ([locStr isEqualToString:@"SBIconLocationDock"]) {
-    scaleIconImageInfo(cfg, gConf.dockScale, 0.0, locStr);
+    scaleIconImageInfo(cfg, gConf.dockScale, locStr);
     if (gConf.dockCols > 0 && [cfg respondsToSelector:setLColsSel])
       callSetUInt(cfg, setLColsSel, (NSUInteger)gConf.dockCols);
     if (gConf.dockRows > 0 && [cfg respondsToSelector:setLRowsSel])
@@ -455,21 +369,37 @@ static id hookedLayoutForIconLocation(id self, SEL _cmd, id location) {
   return layout;
 }
 
+static void hookMethodSafe(Class cls, const char *selName, IMP replacement, IMP *origOut, const char *reqEnc) {
+  if (!cls) return;
+  SEL sel = sel_registerName(selName);
+  Method m = class_getInstanceMethod(cls, sel);
+  if (!m) return;
+  const char *enc = method_getTypeEncoding(m);
+  if (reqEnc && (!enc || !strstr(enc, reqEnc))) return;
+  *origOut = method_getImplementation(m);
+  if (!class_addMethod(cls, sel, replacement, enc)) {
+    *origOut = method_setImplementation(m, replacement);
+  }
+}
+
 __attribute__((constructor)) static void installDuoLayout(void) {
   const char *name = getprogname();
   if (!name || strcmp(name, "SpringBoard") != 0) return;
   loadConf();
   dlopen("/System/Library/PrivateFrameworks/SpringBoardHome.framework/SpringBoardHome",
          RTLD_LAZY | RTLD_LOCAL);
-  Class provider = objc_lookUpClass("SBHDefaultIconListLayoutProvider");
-  if (!provider) return;
-  SEL sel = sel_registerName("layoutForIconLocation:");
-  Method m = class_getInstanceMethod(provider, sel);
-  if (!m) return;
-  gOrigLayoutForLocation = method_getImplementation(m);
-  if (!class_addMethod(provider, sel, (IMP)hookedLayoutForIconLocation, method_getTypeEncoding(m))) {
-    gOrigLayoutForLocation = method_setImplementation(m, (IMP)hookedLayoutForIconLocation);
-  }
-  duoLog([NSString stringWithFormat:@"installed DuoLayout (native 4+4 icon=%.2f widget=%.2f dock=%.2f dockW=%.1f)",
-      gConf.iconScale, gConf.widgetScale, gConf.dockScale, gConf.dockWidth]);
+  hookMethodSafe(objc_lookUpClass("SBHDefaultIconListLayoutProvider"),
+      "layoutForIconLocation:", (IMP)hookedLayoutForIconLocation, &gOrigLayoutForLocation, NULL);
+  Class gridLayout = objc_lookUpClass("SBIconListGridLayout");
+  hookMethodSafe(gridLayout, "iconImageInfoForGridSizeClass:orientation:",
+      (IMP)hookedGridInfoForClassOrient, &gOrigGridInfoForClassOrient, "dd}dd");
+  hookMethodSafe(gridLayout, "iconImageInfoForGridSizeClass:",
+      (IMP)hookedGridInfoForClass, &gOrigGridInfoForClass, "dd}dd");
+  hookMethodSafe(objc_lookUpClass("SBRootFolderView"),
+      "layoutSubviews", (IMP)hookedRootLayoutSubviews, &gOrigRootLayoutSubviews, NULL);
+  duoLog([NSString stringWithFormat:
+      @"installed DuoLayout (4+4 icon=%.2f widget=%.2f dock=%.2f dockW=%.1f hooks=%d/%d/%d)",
+      gConf.iconScale, gConf.widgetScale, gConf.dockScale, gConf.dockWidth,
+      gOrigGridInfoForClassOrient != NULL, gOrigGridInfoForClass != NULL,
+      gOrigRootLayoutSubviews != NULL]);
 }
