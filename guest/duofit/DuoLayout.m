@@ -45,15 +45,15 @@ static DuoLayoutConf gConf = {
   .lcols = 6,
   .lrows = 6,
   .ltop = 46.0,
-  .lleft = 24.0,
+  .lleft = -12.0,
   .lbottom = 72.0,
-  .lright = 112.0,
+  .lright = -240.0,
   .dockCols = 1,
   .dockRows = 4,
-  .dockTop = -10.0,
-  .dockLeft = 6.0,
-  .dockBottom = 190.0,
-  .dockRight = -6.0,
+  .dockTop = 45.0,
+  .dockLeft = 8.0,
+  .dockBottom = 185.0,
+  .dockRight = -4.0,
 };
 
 static IMP gOrigLayoutForLocation = NULL;
@@ -351,6 +351,35 @@ static void hookIconListModelGridSize(void) {
   }
 }
 
+static void dumpClassMethods(const char *className) {
+  Class cls = objc_lookUpClass(className);
+  if (!cls) return;
+  unsigned int count = 0;
+  Method *methods = class_copyMethodList(cls, &count);
+  if (!methods) return;
+  NSMutableArray<NSString *> *hits = [NSMutableArray array];
+  for (unsigned int i = 0; i < count; i++) {
+    const char *name = sel_getName(method_getName(methods[i]));
+    if (!name) continue;
+    if (strstr(name, "Slot") || strstr(name, "slot") ||
+        strstr(name, "PageWidth") || strstr(name, "pageWidth") ||
+        strstr(name, "PageControl") || strstr(name, "pageControl") ||
+        strstr(name, "ListViewFrame") || strstr(name, "FrameForIconList") ||
+        strstr(name, "frameForIconList") || strstr(name, "DockFrame") ||
+        strstr(name, "dockFrame") || strstr(name, "dockHeight") ||
+        strstr(name, "dockWidth") || strstr(name, "VerticalDock") ||
+        strstr(name, "verticalDock") || strstr(name, "VisiblePage") ||
+        strstr(name, "visiblePage")) {
+      [hits addObject:[NSString stringWithUTF8String:name]];
+    }
+  }
+  free(methods);
+  if (hits.count > 0) {
+    duoLog([NSString stringWithFormat:@"METHODS[%s] (%lu): %@",
+        className, (unsigned long)hits.count, [hits componentsJoinedByString:@", "]]);
+  }
+}
+
 static void hookIconListHitTest(void) {
   Class listView = objc_lookUpClass("SBIconListView");
   if (!listView) return;
@@ -385,4 +414,9 @@ __attribute__((constructor)) static void installDuoLayout(void) {
   hookVisiblePageSlots();
   hookIconListHitTest();
   hookIconListModelGridSize();
+  dumpClassMethods("SBFolderView");
+  dumpClassMethods("SBRootFolderView");
+  dumpClassMethods("SBDockView");
+  dumpClassMethods("SBFloatingDockView");
+  dumpClassMethods("SBIconListPageControl");
 }
