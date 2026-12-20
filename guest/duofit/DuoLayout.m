@@ -32,6 +32,7 @@ typedef struct {
   double dockScale;
   double ltop, lleft, lbottom, lright;
   double ttop, tleft, tbottom, tright;
+  double ptop, pleft, pbottom, pright;
   int dockCols;
   int dockRows;
   double dockTop, dockLeft, dockBottom, dockRight;
@@ -54,6 +55,10 @@ static DuoLayoutConf gConf = {
   .tleft = 34.0,
   .tbottom = 66.0,
   .tright = 30.0,
+  .ptop = 38.0,
+  .pleft = 46.0,
+  .pbottom = 115.0,
+  .pright = 100.0,
   .dockCols = 1,
   .dockRows = 4,
   .dockTop = 10.0,
@@ -114,6 +119,10 @@ static void loadConf(void) {
     else if (strcmp(key, "tleft") == 0) gConf.tleft = val;
     else if (strcmp(key, "tbottom") == 0) gConf.tbottom = val;
     else if (strcmp(key, "tright") == 0) gConf.tright = val;
+    else if (strcmp(key, "ptop") == 0) gConf.ptop = val;
+    else if (strcmp(key, "pleft") == 0) gConf.pleft = val;
+    else if (strcmp(key, "pbottom") == 0) gConf.pbottom = val;
+    else if (strcmp(key, "pright") == 0) gConf.pright = val;
     else if (strcmp(key, "dock_cols") == 0) gConf.dockCols = (int)val;
     else if (strcmp(key, "dock_rows") == 0) gConf.dockRows = (int)val;
     else if (strcmp(key, "dock_top") == 0) gConf.dockTop = val;
@@ -506,6 +515,7 @@ static id hookedLayoutForIconLocation(id self, SEL _cmd, id location) {
   SEL setLColsSel = sel_registerName("setNumberOfLandscapeColumns:");
   SEL setLRowsSel = sel_registerName("setNumberOfLandscapeRows:");
   SEL setLInsSel = sel_registerName("setLandscapeLayoutInsets:");
+  SEL setPInsSel = sel_registerName("setPortraitLayoutInsets:");
   NSString *locStr = [location isKindOfClass:[NSString class]] ? (NSString *)location : @"";
 
   if ([locStr isEqualToString:@"SBIconLocationRoot"] ||
@@ -518,6 +528,12 @@ static id hookedLayoutForIconLocation(id self, SEL _cmd, id location) {
       duoLog([NSString stringWithFormat:@"  -> %@ lIns=(%.1f,%.1f,%.1f,%.1f)",
           locStr, adj.top, adj.left, adj.bottom, adj.right]);
     }
+    if ([cfg respondsToSelector:setPInsSel]) {
+      UIEdgeInsets padj = UIEdgeInsetsMake(gConf.ptop, gConf.pleft, gConf.pbottom, gConf.pright);
+      callSetInsets(cfg, setPInsSel, padj);
+      duoLog([NSString stringWithFormat:@"  -> %@ pIns=(%.1f,%.1f,%.1f,%.1f)",
+          locStr, padj.top, padj.left, padj.bottom, padj.right]);
+    }
   } else if ([locStr isEqualToString:@"SBIconLocationTodayView"]) {
     scaleIconImageInfo(cfg, gConf.iconScale, locStr);
     if ([cfg respondsToSelector:setLInsSel]) {
@@ -525,6 +541,10 @@ static id hookedLayoutForIconLocation(id self, SEL _cmd, id location) {
       callSetInsets(cfg, setLInsSel, adj);
       duoLog([NSString stringWithFormat:@"  -> todayView lIns=(%.1f,%.1f,%.1f,%.1f)",
           adj.top, adj.left, adj.bottom, adj.right]);
+    }
+    if ([cfg respondsToSelector:setPInsSel]) {
+      UIEdgeInsets padj = UIEdgeInsetsMake(gConf.ptop, gConf.pleft, gConf.pbottom, gConf.pright);
+      callSetInsets(cfg, setPInsSel, padj);
     }
   } else if ([locStr isEqualToString:@"SBIconLocationDock"]) {
     scaleIconImageInfo(cfg, gConf.dockScale, locStr);
