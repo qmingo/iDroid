@@ -18,6 +18,9 @@ static const CGFloat kNativeInnerLongPt = 951.0;
 
 typedef struct {
   int slots;
+  int pcols;
+  int prows;
+  double ptop, pleft, pbottom, pright;
   int lcols;
   int lrows;
   double ltop, lleft, lbottom, lright;
@@ -28,18 +31,24 @@ typedef struct {
 
 static DuoLayoutConf gConf = {
   .slots = 1,
-  .lcols = 5,
+  .pcols = 6,
+  .prows = 6,
+  .ptop = 54.0,
+  .pleft = 28.0,
+  .pbottom = 120.0,
+  .pright = 28.0,
+  .lcols = 6,
   .lrows = 6,
-  .ltop = 54.0,
-  .lleft = 0.0,
-  .lbottom = 65.0,
-  .lright = -200.0,
+  .ltop = 46.0,
+  .lleft = -12.0,
+  .lbottom = 72.0,
+  .lright = -240.0,
   .dockCols = 1,
   .dockRows = 4,
-  .dockTop = -100.0,
-  .dockLeft = 0.0,
-  .dockBottom = 100.0,
-  .dockRight = 0.0,
+  .dockTop = -10.0,
+  .dockLeft = 6.0,
+  .dockBottom = 190.0,
+  .dockRight = -6.0,
 };
 
 static IMP gOrigLayoutForLocation = NULL;
@@ -65,6 +74,12 @@ static void loadConf(void) {
     double val = 0;
     if (sscanf(line, " %63[^= \t] = %lf", key, &val) != 2) continue;
     if (strcmp(key, "slots") == 0) gConf.slots = (int)val;
+    else if (strcmp(key, "pcols") == 0) gConf.pcols = (int)val;
+    else if (strcmp(key, "prows") == 0) gConf.prows = (int)val;
+    else if (strcmp(key, "ptop") == 0) gConf.ptop = val;
+    else if (strcmp(key, "pleft") == 0) gConf.pleft = val;
+    else if (strcmp(key, "pbottom") == 0) gConf.pbottom = val;
+    else if (strcmp(key, "pright") == 0) gConf.pright = val;
     else if (strcmp(key, "lcols") == 0) gConf.lcols = (int)val;
     else if (strcmp(key, "lrows") == 0) gConf.lrows = (int)val;
     else if (strcmp(key, "ltop") == 0) gConf.ltop = val;
@@ -147,11 +162,14 @@ static id hookedLayoutForIconLocation(id self, SEL _cmd, id location) {
 
   SEL pColsSel = sel_registerName("numberOfPortraitColumns");
   SEL pRowsSel = sel_registerName("numberOfPortraitRows");
+  SEL setPColsSel = sel_registerName("setNumberOfPortraitColumns:");
+  SEL setPRowsSel = sel_registerName("setNumberOfPortraitRows:");
   SEL lColsSel = sel_registerName("numberOfLandscapeColumns");
   SEL lRowsSel = sel_registerName("numberOfLandscapeRows");
   SEL setLColsSel = sel_registerName("setNumberOfLandscapeColumns:");
   SEL setLRowsSel = sel_registerName("setNumberOfLandscapeRows:");
   SEL pInsSel = sel_registerName("portraitLayoutInsets");
+  SEL setPInsSel = sel_registerName("setPortraitLayoutInsets:");
   SEL lInsSel = sel_registerName("landscapeLayoutInsets");
   SEL setLInsSel = sel_registerName("setLandscapeLayoutInsets:");
 
@@ -175,6 +193,14 @@ static id hookedLayoutForIconLocation(id self, SEL _cmd, id location) {
 
   if ([locStr isEqualToString:@"SBIconLocationRoot"] ||
       [locStr isEqualToString:@"SBIconLocationRootWithWidgets"]) {
+    // Update portrait grid capacity as well (6x6 = 36 slots instead of 4x6 = 24) so
+    // SBIconListModel allows dropping icons into the 5th/6th columns and lower rows.
+    if (gConf.pcols > 0 && [cfg respondsToSelector:setPColsSel])
+      callSetUInt(cfg, setPColsSel, (NSUInteger)gConf.pcols);
+    if (gConf.prows > 0 && [cfg respondsToSelector:setPRowsSel])
+      callSetUInt(cfg, setPRowsSel, (NSUInteger)gConf.prows);
+    if ([cfg respondsToSelector:setPInsSel])
+      callSetInsets(cfg, setPInsSel, UIEdgeInsetsMake(gConf.ptop, gConf.pleft, gConf.pbottom, gConf.pright));
     if (gConf.lcols > 0 && [cfg respondsToSelector:setLColsSel])
       callSetUInt(cfg, setLColsSel, (NSUInteger)gConf.lcols);
     if (gConf.lrows > 0 && [cfg respondsToSelector:setLRowsSel])
@@ -182,8 +208,8 @@ static id hookedLayoutForIconLocation(id self, SEL _cmd, id location) {
     if ([cfg respondsToSelector:setLInsSel]) {
       UIEdgeInsets adj = UIEdgeInsetsMake(gConf.ltop, gConf.lleft, gConf.lbottom, gConf.lright);
       callSetInsets(cfg, setLInsSel, adj);
-      duoLog([NSString stringWithFormat:@"  -> root %dx%d lIns=(%.1f,%.1f,%.1f,%.1f)",
-          gConf.lcols, gConf.lrows, adj.top, adj.left, adj.bottom, adj.right]);
+      duoLog([NSString stringWithFormat:@"  -> root p=%dx%d l=%dx%d lIns=(%.1f,%.1f,%.1f,%.1f)",
+          gConf.pcols, gConf.prows, gConf.lcols, gConf.lrows, adj.top, adj.left, adj.bottom, adj.right]);
     }
   } else if ([locStr isEqualToString:@"SBIconLocationDock"]) {
     if (gConf.dockCols > 0 && [cfg respondsToSelector:setLColsSel])
@@ -233,8 +259,9 @@ __attribute__((constructor)) static void installDuoLayout(void) {
     Method m = class_getInstanceMethod(provider, sel_registerName("layoutForIconLocation:"));
     if (m) {
       gOrigLayoutForLocation = method_setImplementation(m, (IMP)hookedLayoutForIconLocation);
-      duoLog([NSString stringWithFormat:@"installed DuoLayout (slots=%d root=%dx%d lright=%.1f dock=%dx%d dtop=%.1f)",
-          gConf.slots, gConf.lcols, gConf.lrows, gConf.lright, gConf.dockCols, gConf.dockRows, gConf.dockTop]);
+      duoLog([NSString stringWithFormat:@"installed DuoLayout (slots=%d p=%dx%d l=%dx%d lright=%.1f dock=%dx%d dtop=%.1f)",
+          gConf.slots, gConf.pcols, gConf.prows, gConf.lcols, gConf.lrows, gConf.lright,
+          gConf.dockCols, gConf.dockRows, gConf.dockTop]);
     }
   }
   hookVisiblePageSlots();
