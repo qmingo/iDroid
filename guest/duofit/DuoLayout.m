@@ -52,9 +52,9 @@ static DuoLayoutConf gConf = {
   .lbottom = 66.0,
   .lright = 16.0,
   .ttop = 48.0,
-  .tleft = 28.0,
+  .tleft = 32.0,
   .tbottom = 66.0,
-  .tright = 24.0,
+  .tright = 32.0,
   .ptop = 120.0,
   .pleft = 75.0,
   .pbottom = 235.0,
@@ -228,10 +228,19 @@ static DuoIconImageInfo maybeScaleWidgetInfo(id layout, id gsc, DuoIconImageInfo
   // Regular app icons are <= 72pt; widgets (2x2, 4x2, 4x4, ...) are > 90pt.
   if (info.size.width <= 90.0 || info.size.height <= 90.0) return info;
 
+  double factor = gConf.widgetScale;
+  // TodayView clips the 2-column Small (2x2) row to Medium (4x2)'s width, while the
+  // inter-column gap stays unscaled (~24pt). Trim Small slightly so 2*Small + gap <= Medium.
+  if ([gsc isKindOfClass:[NSString class]] &&
+      [(NSString *)gsc isEqualToString:@"SBHIconGridSizeClassSmall"] &&
+      info.size.width < 170.0) {
+    factor *= 0.93;
+  }
+
   DuoIconImageInfo next = info;
-  next.size.width = floor(info.size.width * gConf.widgetScale);
-  next.size.height = floor(info.size.height * gConf.widgetScale);
-  next.continuousCornerRadius = floor(info.continuousCornerRadius * gConf.widgetScale);
+  next.size.width = floor(info.size.width * factor);
+  next.size.height = floor(info.size.height * factor);
+  next.continuousCornerRadius = floor(info.continuousCornerRadius * factor);
 
   NSMutableSet *logged = objc_getAssociatedObject(layout, kWidgetLoggedKey);
   if (!logged) {
