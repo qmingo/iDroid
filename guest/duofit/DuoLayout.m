@@ -10,8 +10,12 @@
 
 // SpringBoardHome layout adapter for iPhone Duo (D77, screenType 32) on shorter unfolded
 // foldables (e.g. Galaxy Z Fold6 2007x2334 = 669x778 pt).
-// Supports live tuning via /private/var/idroid/duo-layout.conf (key=value lines, applied on
-// SpringBoard restart without rebuilding the APK).
+// - Caps landscape visible page slots to 1 (no multi-page overlap).
+// - Uses a 6x4 landscape grid (24 slots, matching the 4x6 outer page model 1:1) spread across
+//   the full unfolded width beside the right vertical Dock (1x4, centered in its pill).
+// - Expands SBIconListView pointInside:withEvent: to match negative insets so tapping and
+//   dragging icons in the rightmost columns and Dock always hit their targets reliably.
+// - Supports live tuning via /private/var/idroid/duo-layout.conf without rebuilding the APK.
 
 static const NSUInteger kDuoInnerScreenType = 32;  // iPhone XX (D77)
 static const CGFloat kNativeInnerLongPt = 951.0;
@@ -31,17 +35,17 @@ typedef struct {
 
 static DuoLayoutConf gConf = {
   .slots = 1,
-  .pcols = 6,
+  .pcols = 4,
   .prows = 6,
   .ptop = 54.0,
   .pleft = 28.0,
   .pbottom = 120.0,
   .pright = 28.0,
   .lcols = 6,
-  .lrows = 6,
-  .ltop = 46.0,
+  .lrows = 4,
+  .ltop = 56.0,
   .lleft = -12.0,
-  .lbottom = 72.0,
+  .lbottom = 64.0,
   .lright = -240.0,
   .dockCols = 1,
   .dockRows = 4,
@@ -52,6 +56,7 @@ static DuoLayoutConf gConf = {
 };
 
 static IMP gOrigLayoutForLocation = NULL;
+static IMP gOrigPointInside = NULL;
 static const void *kAdjustedKey = &kAdjustedKey;
 
 static void duoLog(NSString *line) {
@@ -141,6 +146,38 @@ static NSUInteger hookedMaxVisibleLandscapeSlots(id self, SEL _cmd) {
   return innerIsShorterThanNative(NULL, NULL) ? (NSUInteger)gConf.slots : 2;
 }
 
+static BOOL hookedPointInside(UIView *self, SEL _cmd, CGPoint point, UIEvent *event) {
+  if (gOrigPointInside &&
+      ((BOOL (*)(id, SEL, CGPoint, id))gOrigPointInside)(self, _cmd, point, event)) {
+    return YES;
+  }
+  if (!innerIsShorterThanNative(NULL, NULL)) return NO;
+  // Expand hit-test area to include icons placed outside self.bounds by negative insets
+  // (e.g. rightmost columns when lright < 0, or top of vertical dock when dockTop < 0).
+  CGRect b = self.bounds;
+  SEL locSel = sel_registerName("iconLocation");
+  NSString *loc = [self respondsToSelector:locSel]
+      ? ((id (*)(id, SEL))objc_msgSend)(self, locSel)
+      : nil;
+  UIEdgeInsets expand = UIEdgeInsetsZero;
+  if ([loc isKindOfClass:[NSString class]] &&
+      ([loc isEqualToString:@"SBIconLocationRoot"] ||
+       [loc isEqualToString:@"SBIconLocationRootWithWidgets"])) {
+    expand = UIEdgeInsetsMake(
+        MIN(0.0, gConf.ltop), MIN(0.0, gConf.lleft),
+        MIN(0.0, gConf.lbottom), MIN(0.0, gConf.lright));
+  } else if ([loc isKindOfClass:[NSString class]] &&
+             [loc isEqualToString:@"SBIconLocationDock"]) {
+    expand = UIEdgeInsetsMake(
+        MIN(0.0, gConf.dockTop), MIN(0.0, gConf.dockLeft),
+        MIN(0.0, gConf.dockBottom), MIN(0.0, gConf.dockRight));
+  } else {
+    return NO;
+  }
+  CGRect hitRect = UIEdgeInsetsInsetRect(b, expand);
+  return CGRectContainsPoint(hitRect, point);
+}
+
 static id hookedLayoutForIconLocation(id self, SEL _cmd, id location) {
   id layout = ((id (*)(id, SEL, id))gOrigLayoutForLocation)(self, _cmd, location);
   if (!layout) return nil;
@@ -193,8 +230,6 @@ static id hookedLayoutForIconLocation(id self, SEL _cmd, id location) {
 
   if ([locStr isEqualToString:@"SBIconLocationRoot"] ||
       [locStr isEqualToString:@"SBIconLocationRootWithWidgets"]) {
-    // Update portrait grid capacity as well (6x6 = 36 slots instead of 4x6 = 24) so
-    // SBIconListModel allows dropping icons into the 5th/6th columns and lower rows.
     if (gConf.pcols > 0 && [cfg respondsToSelector:setPColsSel])
       callSetUInt(cfg, setPColsSel, (NSUInteger)gConf.pcols);
     if (gConf.prows > 0 && [cfg respondsToSelector:setPRowsSel])
@@ -248,6 +283,21 @@ static void hookVisiblePageSlots(void) {
   free(classes);
 }
 
+static void hookIconListHitTest(void) {
+  Class listView = objc_lookUpClass("SBIconListView");
+  if (!listView) return;
+  SEL sel = sel_registerName("pointInside:withEvent:");
+  Method m = class_getInstanceMethod(listView, sel);
+  if (!m) return;
+  // Ensure we override directly on SBIconListView (not UIView globally).
+  if (class_addMethod(listView, sel, (IMP)hookedPointInside, method_getTypeEncoding(m))) {
+    gOrigPointInside = method_getImplementation(m);
+  } else {
+    gOrigPointInside = method_setImplementation(m, (IMP)hookedPointInside);
+  }
+  duoLog(@"hooked -[SBIconListView pointInside:withEvent:]");
+}
+
 __attribute__((constructor)) static void installDuoLayout(void) {
   const char *name = getprogname();
   if (!name || strcmp(name, "SpringBoard") != 0) return;
@@ -265,4 +315,5 @@ __attribute__((constructor)) static void installDuoLayout(void) {
     }
   }
   hookVisiblePageSlots();
+  hookIconListHitTest();
 }
