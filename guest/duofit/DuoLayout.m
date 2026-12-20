@@ -58,6 +58,7 @@ static DuoLayoutConf gConf = {
 
 static IMP gOrigLayoutForLocation = NULL;
 static IMP gOrigPointInside = NULL;
+static IMP gOrigGridSize = NULL;
 static const void *kAdjustedKey = &kAdjustedKey;
 
 static void duoLog(NSString *line) {
@@ -266,8 +267,10 @@ static id hookedLayoutForIconLocation(id self, SEL _cmd, id location) {
           gConf.pcols, gConf.prows, gConf.lcols, gConf.lrows, adj.top, adj.left, adj.bottom, adj.right]);
     }
   } else if ([locStr isEqualToString:@"SBIconLocationTodayView"]) {
+    // Keep positive horizontal insets inside TodayView's clipped scroll container so
+    // Notes and Reminders widgets keep full rounded corners without right-edge clipping.
     if ([cfg respondsToSelector:setLInsSel]) {
-      UIEdgeInsets adj = UIEdgeInsetsMake(46.0, 24.0, 40.0, -180.0);
+      UIEdgeInsets adj = UIEdgeInsetsMake(46.0, 12.0, 40.0, 12.0);
       callSetInsets(cfg, setLInsSel, adj);
       duoLog([NSString stringWithFormat:@"  -> todayView lIns=(%.1f,%.1f,%.1f,%.1f)",
           adj.top, adj.left, adj.bottom, adj.right]);
@@ -309,6 +312,34 @@ static void hookVisiblePageSlots(void) {
   free(classes);
 }
 
+static uint32_t hookedGridSize(id self, SEL _cmd) {
+  uint32_t orig = ((uint32_t (*)(id, SEL))gOrigGridSize)(self, _cmd);
+  uint16_t cols = (uint16_t)(orig & 0xFFFF);
+  uint16_t rows = (uint16_t)((orig >> 16) & 0xFFFF);
+  // Only expand root 4x6 pages (24 slots) to pcols x prows (6x6 = 36 slots); leave
+  // Dock (4x1), Folders (3x3), and TodayView (rows == 0xFFFF) untouched.
+  if (cols == 4 && rows == 6 && innerIsShorterThanNative(NULL, NULL) &&
+      gConf.lcols >= 5 && gConf.lrows >= 5) {
+    return ((uint32_t)(uint16_t)gConf.lcols) | (((uint32_t)(uint16_t)gConf.lrows) << 16);
+  }
+  return orig;
+}
+
+static void hookIconListModelGridSize(void) {
+  Class model = objc_lookUpClass("SBIconListModel");
+  if (!model) return;
+  SEL sel = sel_registerName("gridSize");
+  Method m = class_getInstanceMethod(model, sel);
+  if (!m) return;
+  const char *enc = method_getTypeEncoding(m);
+  duoLog([NSString stringWithFormat:@"SBIconListModel gridSize enc=%s", enc ? enc : "null"]);
+  // SBHIconGridSize is a 4-byte struct { uint16_t columns; uint16_t rows; } returned in w0.
+  if (enc && strstr(enc, "SS")) {
+    gOrigGridSize = method_setImplementation(m, (IMP)hookedGridSize);
+    duoLog(@"hooked -[SBIconListModel gridSize]");
+  }
+}
+
 static void hookIconListHitTest(void) {
   Class listView = objc_lookUpClass("SBIconListView");
   if (!listView) return;
@@ -342,4 +373,5 @@ __attribute__((constructor)) static void installDuoLayout(void) {
   }
   hookVisiblePageSlots();
   hookIconListHitTest();
+  hookIconListModelGridSize();
 }
