@@ -131,6 +131,6 @@ __attribute__((constructor)) static void installDuoLayout(void) {
   if (!provider) return;
   Method m = class_getInstanceMethod(provider, sel_registerName("layoutForIconLocation:"));
   if (!m) return;
-  gOrigLayoutForLocation = method_setImplementation(m, (IMP)hookedLayoutForLocation);
+  gOrigLayoutForLocation = method_setImplementation(m, (IMP)hookedLayoutForIconLocation);
   duoLog(@"installed DuoLayout hook on SBHDefaultIconListLayoutProvider (4->3 cols)");
 }
