@@ -927,6 +927,11 @@ var duoCodePatches = []codePatch{
 	// refusals on 256-byte row alignment (Turnip) and multi-GB overlap copies (mov w0, #0; ret).
 	{addr: 0x1842D85B4, keep: true, sum: "cb40a9cbc2afb2b9700cd06d5df07b7cf8cf5d16b09878b615b38ae725ab7375",
 		words: []uint32{0x52800000, 0xD65F03C0}},
+	// SpringBoardHome: _SBHScreenTypeForCurrentDevice() always returns Duo's screen type (31)
+	// so adapting the outer display's geometry to a narrow foldable cover screen (e.g. Fold6
+	// 1170x2874 = 390x958 pt) does not strip Duo identity from the inner Home Screen (mov w0, #31; ret).
+	{addr: 0x1C4EBDBC0, keep: true, sum: "fee0434001e0eae47b65604639d3976b438a5d59978ed5aa3c12dd4d8c765c09",
+		words: []uint32{0x528003E0, 0xD65F03C0}},
 }
 
 // macOS 27.2.1 (26B131, MacBookAir10,1).
@@ -1536,7 +1541,7 @@ func patchCache(dir string) error {
 const (
 	watchCachePatchVersion = "2\n"        // 1: the empty face gallery; 2: appsRestoreFile
 	phoneCachePatchVersion = "phone-10\n" // 1: display gamut; 2: display query retry budget (also iPad); 3: ChronoServices PNG icons; 4: snapshots' gamut; 5: also iPad; 6: SpringBoard snapshot; 7: App Library search; 8: Clock and Calendar bases; 9: skip cameracaptured ISP shader prewarm; 10: AirPlay real-time PTP clock on host time
-	duoCachePatchVersion   = "duo-2\n"    // 1: initial arm64e_x1; 2: 8-bit BGRA framebuffer (disable universal-buffer-compression)
+	duoCachePatchVersion   = "duo-3\n"    // 1: initial arm64e_x1; 2: 8-bit BGRA framebuffer; 3: pin _SBHScreenTypeForCurrentDevice to Duo (31)
 )
 
 func refreshCachePatches(root string) error {

@@ -37,15 +37,50 @@ final class DuoDisplay {
         return fitMode(c) != FIT_NATIVE;
     }
 
+    /** Standard 390 pt @3x iPhone width for narrow foldable cover screens so UIKit apps fill edge-to-edge. */
+    private static final int OUTER_FIT_WIDTH = 1170;
+
     /**
      * Whether the current panel should be stretched unconditionally to fill the Android view.
-     * Under FIT_FULLSCREEN, only the inner panel is resized to the unfolded screen's aspect ratio
-     * (keeping the outer panel at 1398 x 2034 so SpringBoard keeps Duo identity and app windows
-     * do not clip); PanelView's aspect-match snap fills the inner screen automatically while
-     * keeping the narrow outer screen undistorted.
+     * Under FIT_FULLSCREEN, both innerSize and outerSize match the physical screen's aspect ratio,
+     * so PanelView's aspect-match snap fills each screen without ever distorting a panel whose
+     * size has not been rebooted into the new geometry yet.
      */
     static boolean fillCurrentScreen(Context c) {
         return fitMode(c) == FIT_STRETCH;
+    }
+
+    /**
+     * The outer panel size in pixels for iOS: Duo's native 1398 x 2034, or under FIT_FULLSCREEN
+     * on narrow cover screens (aspect ratio > 10% taller than Duo's 1.455) rendered at standard
+     * 390 pt width (1170 px) with height matched to the cover screen's aspect ratio (e.g.
+     * 1170 x 2874 = 390 x 958 pt on a Galaxy Z Fold6 968 x 2376) so UIKit apps fill full width
+     * without clipping while _SBHScreenTypeForCurrentDevice stays pinned to Duo.
+     */
+    static int[] outerSize(Context c) {
+        if (fitMode(c) != FIT_FULLSCREEN) return OUTER;
+        float fw = 0f, fh = 0f;
+        if (!onUnfoldedScreen(c)) {
+            float[] in = naturalInches(c);
+            if (in != null) {
+                fw = in[0];
+                fh = in[1];
+            }
+        }
+        if (!(fw > 0f) || !(fh > 0f)) {
+            android.content.SharedPreferences prefs = c.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+            fw = prefs.getFloat(FOLDED_WIDTH, 0f);
+            fh = prefs.getFloat(FOLDED_HEIGHT, 0f);
+        }
+        if (!(fw > 0f) || !(fh > 0f)) return OUTER;
+        float shortSide = Math.min(fw, fh), longSide = Math.max(fw, fh);
+        float ratio = longSide / shortSide;
+        float nativeRatio = (float) OUTER[1] / OUTER[0];
+        if (Math.abs(ratio - nativeRatio) <= nativeRatio * 0.10f) return OUTER;
+        int h = Math.round(OUTER_FIT_WIDTH * ratio / 6f) * 6;
+        if (h < OUTER_FIT_WIDTH) h = OUTER_FIT_WIDTH;
+        if (h > 4092) h = 4092;
+        return new int[] {OUTER_FIT_WIDTH, h};
     }
 
     /**
@@ -96,7 +131,7 @@ final class DuoDisplay {
 
     /** The panel iOS shows now. */
     static int[] shown(Context c) {
-        return wantsInner(c) ? innerSize(c) : OUTER;
+        return wantsInner(c) ? innerSize(c) : outerSize(c);
     }
 
     /**
@@ -113,8 +148,11 @@ final class DuoDisplay {
             if (unfolded && (prefs.getFloat(UNFOLDED_WIDTH, 0f) != in[0]
                     || prefs.getFloat(UNFOLDED_HEIGHT, 0f) != in[1]))
                 prefs.edit().putFloat(UNFOLDED_WIDTH, in[0]).putFloat(UNFOLDED_HEIGHT, in[1]).apply();
-            else if (!unfolded && prefs.getFloat(FOLDED_LONG, 0f) != Math.max(in[0], in[1]))
-                prefs.edit().putFloat(FOLDED_LONG, Math.max(in[0], in[1])).apply();
+            else if (!unfolded && (prefs.getFloat(FOLDED_LONG, 0f) != Math.max(in[0], in[1])
+                    || prefs.getFloat(FOLDED_WIDTH, 0f) != in[0]
+                    || prefs.getFloat(FOLDED_HEIGHT, 0f) != in[1]))
+                prefs.edit().putFloat(FOLDED_LONG, Math.max(in[0], in[1]))
+                        .putFloat(FOLDED_WIDTH, in[0]).putFloat(FOLDED_HEIGHT, in[1]).apply();
         }
         int book = DuoTurns.bookTurns(prefs.getFloat(UNFOLDED_WIDTH, 0f), prefs.getFloat(UNFOLDED_HEIGHT, 0f),
                 prefs.getFloat(FOLDED_LONG, 0f));
@@ -132,7 +170,7 @@ final class DuoDisplay {
     }
 
     private static final String UNFOLDED_WIDTH = "unfolded-width", UNFOLDED_HEIGHT = "unfolded-height",
-            FOLDED_LONG = "folded-long";
+            FOLDED_LONG = "folded-long", FOLDED_WIDTH = "folded-width", FOLDED_HEIGHT = "folded-height";
 
     /** The screen in use's sides its own way up, in inches; null where not known. */
     private static float[] naturalInches(Context c) {

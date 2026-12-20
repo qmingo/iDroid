@@ -234,12 +234,20 @@ final class Kernel {
             cmd.add(macPanelSpec);
             cmd.add("--touch-rotate");
             cmd.add("0");
-        } else if (device == Device.DUO && DuoDisplay.fitMode(c) == DuoDisplay.FIT_FULLSCREEN
-                && !extra.contains("--panel2")) {
-            int[] inner = DuoDisplay.innerSize(c);
-            if (inner[0] != DuoDisplay.INNER[0] || inner[1] != DuoDisplay.INNER[1]) {
-                cmd.add("--panel2");
-                cmd.add(inner[0] + "x" + inner[1]);
+        } else if (device == Device.DUO && DuoDisplay.fitMode(c) == DuoDisplay.FIT_FULLSCREEN) {
+            if (!extra.contains("--panel")) {
+                int[] outer = DuoDisplay.outerSize(c);
+                if (outer[0] != DuoDisplay.OUTER[0] || outer[1] != DuoDisplay.OUTER[1]) {
+                    cmd.add("--panel");
+                    cmd.add(outer[0] + "x" + outer[1]);
+                }
+            }
+            if (!extra.contains("--panel2")) {
+                int[] inner = DuoDisplay.innerSize(c);
+                if (inner[0] != DuoDisplay.INNER[0] || inner[1] != DuoDisplay.INNER[1]) {
+                    cmd.add("--panel2");
+                    cmd.add(inner[0] + "x" + inner[1]);
+                }
             }
         }
         boolean cpuDisplay = gpu.isEmpty() || gpu.contains("--gpu-only");
