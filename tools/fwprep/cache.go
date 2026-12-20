@@ -933,7 +933,10 @@ var duoCodePatches = []codePatch{
 	{addr: 0x1C4EBDBC0, keep: true, sum: "fee0434001e0eae47b65604639d3976b438a5d59978ed5aa3c12dd4d8c765c09",
 		words: []uint32{0x528003E0, 0xD65F03C0}},
 	// SpringBoard: skip the fixed -80 pt trailing width deduction reserved for Duo's outer side rail
-	// (0x22539e474: fadd d9, d9, d0 -> nop) so apps on narrow cover screens fill the full 390 pt width.
+	// (0x22539e474: fadd d9, d9, d0 -> nop) and return empty rail reservation {0, 0.0, 0} for the
+	// cover display (x23 == 1 at 0x22539e0e8) so apps on narrow cover screens fill the full 390 pt width.
+	{addr: 0x22539E0E8, keep: true, sum: "1941d4ee8a73db8d2cdcee1264bdea60689a13b65100f6a771ffaccafbf86c56",
+		words: []uint32{0xF10006FF, 0x54001520, 0xAA1703F5}},
 	{addr: 0x22539E474, keep: true, sum: "b45cd1fc44cda296e7c143b7dc2e63df073380a4fe1a043a75be842c669d926d",
 		words: []uint32{0xD503201F}},
 }
@@ -1545,7 +1548,7 @@ func patchCache(dir string) error {
 const (
 	watchCachePatchVersion = "2\n"        // 1: the empty face gallery; 2: appsRestoreFile
 	phoneCachePatchVersion = "phone-10\n" // 1: display gamut; 2: display query retry budget (also iPad); 3: ChronoServices PNG icons; 4: snapshots' gamut; 5: also iPad; 6: SpringBoard snapshot; 7: App Library search; 8: Clock and Calendar bases; 9: skip cameracaptured ISP shader prewarm; 10: AirPlay real-time PTP clock on host time
-	duoCachePatchVersion   = "duo-4\n"    // 1: initial arm64e_x1; 2: 8-bit BGRA framebuffer; 3: pin SBHScreenType to Duo; 4: remove outer -80pt app width deduction
+	duoCachePatchVersion   = "duo-5\n"    // 1: initial arm64e_x1; 2: 8-bit BGRA framebuffer; 3: pin SBHScreenType to Duo; 4: outer -80pt width; 5: empty outer side-rail reservation
 )
 
 func refreshCachePatches(root string) error {
