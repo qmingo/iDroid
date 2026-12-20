@@ -35,7 +35,11 @@ static BOOL innerNeedsNarrowFit(CGFloat *outLongPt, CGFloat *outShortPt) {
   // Find the largest connected screen's native bounds (in points) to detect
   // whether the Duo inner panel has been shortened below 951 pt.
   CGFloat bestLong = 0, bestShort = 0;
-  for (UIScreen *s in [UIScreen screens]) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+  NSArray<UIScreen *> *screens = [UIScreen screens];
+#pragma clang diagnostic pop
+  for (UIScreen *s in screens) {
     CGRect nb = s.nativeBounds;
     CGFloat scale = s.nativeScale > 0 ? s.nativeScale : 3.0;
     CGFloat w = nb.size.width / scale;
