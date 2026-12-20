@@ -45,9 +45,9 @@ static DuoLayoutConf gConf = {
   .lcols = 6,
   .lrows = 6,
   .ltop = 46.0,
-  .lleft = -12.0,
+  .lleft = 24.0,
   .lbottom = 72.0,
-  .lright = -240.0,
+  .lright = 112.0,
   .dockCols = 1,
   .dockRows = 4,
   .dockTop = -10.0,
@@ -146,6 +146,12 @@ static NSUInteger hookedMaxVisibleLandscapeSlots(id self, SEL _cmd) {
   (void)self;
   (void)_cmd;
   return innerIsShorterThanNative(NULL, NULL) ? (NSUInteger)gConf.slots : 2;
+}
+
+static BOOL hookedRotationChangesSlots(id self, SEL _cmd) {
+  (void)self;
+  (void)_cmd;
+  return innerIsShorterThanNative(NULL, NULL) && gConf.slots == 1 ? NO : YES;
 }
 
 static BOOL hookedPointInside(UIView *self, SEL _cmd, CGPoint point, UIEvent *event) {
@@ -291,7 +297,8 @@ static id hookedLayoutForIconLocation(id self, SEL _cmd, id location) {
 }
 
 static void hookVisiblePageSlots(void) {
-  SEL sel = sel_registerName("maximumNumberOfVisiblePageSlotsLandscape");
+  SEL selMax = sel_registerName("maximumNumberOfVisiblePageSlotsLandscape");
+  SEL selRot = sel_registerName("rotationChangesVisiblePageSlotCount");
   unsigned int count = 0;
   Class *classes = objc_copyClassList(&count);
   if (!classes) return;
@@ -302,9 +309,13 @@ static void hookVisiblePageSlots(void) {
     Method *methods = class_copyMethodList(classes[i], &mcount);
     if (!methods) continue;
     for (unsigned int j = 0; j < mcount; j++) {
-      if (method_getName(methods[j]) == sel) {
+      SEL mname = method_getName(methods[j]);
+      if (mname == selMax) {
         method_setImplementation(methods[j], (IMP)hookedMaxVisibleLandscapeSlots);
         duoLog([NSString stringWithFormat:@"hooked -[%s maximumNumberOfVisiblePageSlotsLandscape]", cname]);
+      } else if (mname == selRot) {
+        method_setImplementation(methods[j], (IMP)hookedRotationChangesSlots);
+        duoLog([NSString stringWithFormat:@"hooked -[%s rotationChangesVisiblePageSlotCount]", cname]);
       }
     }
     free(methods);
