@@ -10,17 +10,37 @@
 
 // SpringBoardHome layout adapter for iPhone Duo (D77, screenType 32) on shorter unfolded
 // foldables (e.g. Galaxy Z Fold6 2007x2334 = 669x778 pt).
-// Native D77 displays 2 pages side-by-side (maximumNumberOfVisiblePageSlotsLandscape = 2)
-// across 951 pt, which causes Today View / Page 1 / Page 2 to overlap on a 778 pt screen.
-// On narrower unfolded screens (< 900 pt):
-//   1. Cap visible landscape page slots to 1 (single-page view, zero overlap).
-//   2. Widen the single Root page from 4 -> 6 landscape columns with right inset 110 pt
-//      so widgets + icons fill the 778 pt screen cleanly beside the right vertical Dock.
-//   3. Switch SBIconLocationDock landscape grid from 4x1 to 1x4 so the 4 Dock icons stack
-//      vertically inside the right vertical Dock pill instead of piling on one point.
+// Supports live tuning via /private/var/idroid/duo-layout.conf (key=value lines, applied on
+// SpringBoard restart without rebuilding the APK).
 
 static const NSUInteger kDuoInnerScreenType = 32;  // iPhone XX (D77)
 static const CGFloat kNativeInnerLongPt = 951.0;
+
+typedef struct {
+  int slots;
+  int lcols;
+  int lrows;
+  double ltop, lleft, lbottom, lright;
+  int dockCols;
+  int dockRows;
+  double dockTop, dockLeft, dockBottom, dockRight;
+} DuoLayoutConf;
+
+static DuoLayoutConf gConf = {
+  .slots = 1,
+  .lcols = 5,
+  .lrows = 6,
+  .ltop = 54.0,
+  .lleft = 0.0,
+  .lbottom = 65.0,
+  .lright = -200.0,
+  .dockCols = 1,
+  .dockRows = 4,
+  .dockTop = -100.0,
+  .dockLeft = 0.0,
+  .dockBottom = 100.0,
+  .dockRight = 0.0,
+};
 
 static IMP gOrigLayoutForLocation = NULL;
 static const void *kAdjustedKey = &kAdjustedKey;
@@ -34,6 +54,31 @@ static void duoLog(NSString *line) {
   if (!fp) return;
   fprintf(fp, "%s\n", line.UTF8String);
   fflush(fp);
+}
+
+static void loadConf(void) {
+  FILE *fp = fopen("/private/var/idroid/duo-layout.conf", "r");
+  if (!fp) return;
+  char line[256];
+  while (fgets(line, sizeof(line), fp)) {
+    char key[64];
+    double val = 0;
+    if (sscanf(line, " %63[^= \t] = %lf", key, &val) != 2) continue;
+    if (strcmp(key, "slots") == 0) gConf.slots = (int)val;
+    else if (strcmp(key, "lcols") == 0) gConf.lcols = (int)val;
+    else if (strcmp(key, "lrows") == 0) gConf.lrows = (int)val;
+    else if (strcmp(key, "ltop") == 0) gConf.ltop = val;
+    else if (strcmp(key, "lleft") == 0) gConf.lleft = val;
+    else if (strcmp(key, "lbottom") == 0) gConf.lbottom = val;
+    else if (strcmp(key, "lright") == 0) gConf.lright = val;
+    else if (strcmp(key, "dock_cols") == 0) gConf.dockCols = (int)val;
+    else if (strcmp(key, "dock_rows") == 0) gConf.dockRows = (int)val;
+    else if (strcmp(key, "dock_top") == 0) gConf.dockTop = val;
+    else if (strcmp(key, "dock_left") == 0) gConf.dockLeft = val;
+    else if (strcmp(key, "dock_bottom") == 0) gConf.dockBottom = val;
+    else if (strcmp(key, "dock_right") == 0) gConf.dockRight = val;
+  }
+  fclose(fp);
 }
 
 static BOOL innerIsShorterThanNative(CGFloat *outShortPt, CGFloat *outLongPt) {
@@ -78,7 +123,7 @@ static void callSetInsets(id obj, SEL sel, UIEdgeInsets val) {
 static NSUInteger hookedMaxVisibleLandscapeSlots(id self, SEL _cmd) {
   (void)self;
   (void)_cmd;
-  return innerIsShorterThanNative(NULL, NULL) ? 1 : 2;
+  return innerIsShorterThanNative(NULL, NULL) ? (NSUInteger)gConf.slots : 2;
 }
 
 static id hookedLayoutForIconLocation(id self, SEL _cmd, id location) {
@@ -130,21 +175,26 @@ static id hookedLayoutForIconLocation(id self, SEL _cmd, id location) {
 
   if ([locStr isEqualToString:@"SBIconLocationRoot"] ||
       [locStr isEqualToString:@"SBIconLocationRootWithWidgets"]) {
-    if ([cfg respondsToSelector:setLColsSel] && lCols < 6) {
-      callSetUInt(cfg, setLColsSel, 6);
-    }
+    if (gConf.lcols > 0 && [cfg respondsToSelector:setLColsSel])
+      callSetUInt(cfg, setLColsSel, (NSUInteger)gConf.lcols);
+    if (gConf.lrows > 0 && [cfg respondsToSelector:setLRowsSel])
+      callSetUInt(cfg, setLRowsSel, (NSUInteger)gConf.lrows);
     if ([cfg respondsToSelector:setLInsSel]) {
-      UIEdgeInsets adj = UIEdgeInsetsMake(lIns.top, 28.0, lIns.bottom, 112.0);
+      UIEdgeInsets adj = UIEdgeInsetsMake(gConf.ltop, gConf.lleft, gConf.lbottom, gConf.lright);
       callSetInsets(cfg, setLInsSel, adj);
-      duoLog([NSString stringWithFormat:@"  -> D77 single-page root 6x%lu lIns=(%.1f,%.1f,%.1f,%.1f)",
-          (unsigned long)lRows, adj.top, adj.left, adj.bottom, adj.right]);
+      duoLog([NSString stringWithFormat:@"  -> root %dx%d lIns=(%.1f,%.1f,%.1f,%.1f)",
+          gConf.lcols, gConf.lrows, adj.top, adj.left, adj.bottom, adj.right]);
     }
   } else if ([locStr isEqualToString:@"SBIconLocationDock"]) {
-    if (lCols == 4 && lRows == 1 &&
-        [cfg respondsToSelector:setLColsSel] && [cfg respondsToSelector:setLRowsSel]) {
-      callSetUInt(cfg, setLColsSel, 1);
-      callSetUInt(cfg, setLRowsSel, 4);
-      duoLog(@"  -> D77 vertical dock 4x1 -> 1x4");
+    if (gConf.dockCols > 0 && [cfg respondsToSelector:setLColsSel])
+      callSetUInt(cfg, setLColsSel, (NSUInteger)gConf.dockCols);
+    if (gConf.dockRows > 0 && [cfg respondsToSelector:setLRowsSel])
+      callSetUInt(cfg, setLRowsSel, (NSUInteger)gConf.dockRows);
+    if ([cfg respondsToSelector:setLInsSel]) {
+      UIEdgeInsets adj = UIEdgeInsetsMake(gConf.dockTop, gConf.dockLeft, gConf.dockBottom, gConf.dockRight);
+      callSetInsets(cfg, setLInsSel, adj);
+      duoLog([NSString stringWithFormat:@"  -> dock %dx%d lIns=(%.1f,%.1f,%.1f,%.1f)",
+          gConf.dockCols, gConf.dockRows, adj.top, adj.left, adj.bottom, adj.right]);
     }
   }
   return layout;
@@ -175,6 +225,7 @@ static void hookVisiblePageSlots(void) {
 __attribute__((constructor)) static void installDuoLayout(void) {
   const char *name = getprogname();
   if (!name || strcmp(name, "SpringBoard") != 0) return;
+  loadConf();
   dlopen("/System/Library/PrivateFrameworks/SpringBoardHome.framework/SpringBoardHome",
          RTLD_LAZY | RTLD_LOCAL);
   Class provider = objc_lookUpClass("SBHDefaultIconListLayoutProvider");
@@ -182,7 +233,8 @@ __attribute__((constructor)) static void installDuoLayout(void) {
     Method m = class_getInstanceMethod(provider, sel_registerName("layoutForIconLocation:"));
     if (m) {
       gOrigLayoutForLocation = method_setImplementation(m, (IMP)hookedLayoutForIconLocation);
-      duoLog(@"installed DuoLayout hook (single-page 6-col + vertical dock)");
+      duoLog([NSString stringWithFormat:@"installed DuoLayout (slots=%d root=%dx%d lright=%.1f dock=%dx%d dtop=%.1f)",
+          gConf.slots, gConf.lcols, gConf.lrows, gConf.lright, gConf.dockCols, gConf.dockRows, gConf.dockTop]);
     }
   }
   hookVisiblePageSlots();
