@@ -734,7 +734,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         if (nativeSize) {
             w = frameWidth;
             h = frameHeight;
-        } else if (duo && DuoDisplay.fillScreen(getContext())) {
+        } else if (duo && DuoDisplay.fillCurrentScreen(getContext())) {
             w = width;
             h = height;
         } else if (!watch && !mac && zoomButton == null
