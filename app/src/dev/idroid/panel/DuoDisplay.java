@@ -38,15 +38,42 @@ final class DuoDisplay {
     }
 
     /**
-     * Whether the current panel fills the Android view without letterboxing:
-     * FIT_STRETCH fills both panels; FIT_FULLSCREEN fills only when showing the inner panel on the
-     * unfolded screen (where innerSize matches its aspect ratio), keeping the narrow outer screen
-     * undistorted at the Duo outer panel's native aspect.
+     * Whether the current panel should be stretched unconditionally to fill the Android view.
+     * Under FIT_FULLSCREEN, iOS renders at the physical screen's aspect ratio (innerSize /
+     * outerSize), so PanelView's aspect-match snap fills the screen without ever distorting a
+     * panel whose size has not been rebooted into the new geometry yet.
      */
     static boolean fillCurrentScreen(Context c) {
-        int mode = fitMode(c);
-        if (mode == FIT_STRETCH) return true;
-        return mode == FIT_FULLSCREEN && wantsInner(c) && onUnfoldedScreen(c);
+        return fitMode(c) == FIT_STRETCH;
+    }
+
+    /**
+     * The outer panel size in pixels for iOS: Duo's native 1398 x 2034, or under FIT_FULLSCREEN
+     * scaled along the height (keeping the native 1398 width so the 4-column + side-Dock layout
+     * fits cleanly, aligned to 6 px = even @3x points) to match the folded Android cover screen's
+     * aspect ratio (e.g. 1398 x 3432 on a Galaxy Z Fold6 968 x 2376).
+     */
+    static int[] outerSize(Context c) {
+        if (fitMode(c) != FIT_FULLSCREEN) return OUTER;
+        float fw = 0f, fh = 0f;
+        if (!onUnfoldedScreen(c)) {
+            float[] in = naturalInches(c);
+            if (in != null) {
+                fw = in[0];
+                fh = in[1];
+            }
+        }
+        if (!(fw > 0f) || !(fh > 0f)) {
+            android.content.SharedPreferences prefs = c.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+            fw = prefs.getFloat(FOLDED_WIDTH, 0f);
+            fh = prefs.getFloat(FOLDED_HEIGHT, 0f);
+        }
+        if (!(fw > 0f) || !(fh > 0f)) return OUTER;
+        float shortSide = Math.min(fw, fh), longSide = Math.max(fw, fh);
+        int h = Math.round(OUTER[0] * (longSide / shortSide) / 6f) * 6;
+        if (h < OUTER[0]) h = OUTER[0];
+        if (h > 4092) h = 4092;
+        return h == OUTER[1] ? OUTER : new int[] {OUTER[0], h};
     }
 
     /**
@@ -97,7 +124,7 @@ final class DuoDisplay {
 
     /** The panel iOS shows now. */
     static int[] shown(Context c) {
-        return wantsInner(c) ? innerSize(c) : OUTER;
+        return wantsInner(c) ? innerSize(c) : outerSize(c);
     }
 
     /**
@@ -114,8 +141,11 @@ final class DuoDisplay {
             if (unfolded && (prefs.getFloat(UNFOLDED_WIDTH, 0f) != in[0]
                     || prefs.getFloat(UNFOLDED_HEIGHT, 0f) != in[1]))
                 prefs.edit().putFloat(UNFOLDED_WIDTH, in[0]).putFloat(UNFOLDED_HEIGHT, in[1]).apply();
-            else if (!unfolded && prefs.getFloat(FOLDED_LONG, 0f) != Math.max(in[0], in[1]))
-                prefs.edit().putFloat(FOLDED_LONG, Math.max(in[0], in[1])).apply();
+            else if (!unfolded && (prefs.getFloat(FOLDED_LONG, 0f) != Math.max(in[0], in[1])
+                    || prefs.getFloat(FOLDED_WIDTH, 0f) != in[0]
+                    || prefs.getFloat(FOLDED_HEIGHT, 0f) != in[1]))
+                prefs.edit().putFloat(FOLDED_LONG, Math.max(in[0], in[1]))
+                        .putFloat(FOLDED_WIDTH, in[0]).putFloat(FOLDED_HEIGHT, in[1]).apply();
         }
         int book = DuoTurns.bookTurns(prefs.getFloat(UNFOLDED_WIDTH, 0f), prefs.getFloat(UNFOLDED_HEIGHT, 0f),
                 prefs.getFloat(FOLDED_LONG, 0f));
@@ -133,7 +163,7 @@ final class DuoDisplay {
     }
 
     private static final String UNFOLDED_WIDTH = "unfolded-width", UNFOLDED_HEIGHT = "unfolded-height",
-            FOLDED_LONG = "folded-long";
+            FOLDED_LONG = "folded-long", FOLDED_WIDTH = "folded-width", FOLDED_HEIGHT = "folded-height";
 
     /** The screen in use's sides its own way up, in inches; null where not known. */
     private static float[] naturalInches(Context c) {

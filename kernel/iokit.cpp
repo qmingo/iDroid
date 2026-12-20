@@ -1153,28 +1153,34 @@ void sync_display_timing() {
       if (kv.first == key) return &kv.second;
     return nullptr;
   };
-  if (g_panel2_width && g_panel2_height) {
-    // Keep the secondary display pipe's DeviceTree canvas dimensions in sync with --panel2 so
-    // backboardd creates the inner framebuffer at the overridden size (e.g. Fold6 aspect ratio).
+  auto sync_canvas = [&](const char* pipe, uint32_t cw_val, uint32_t ch_val) {
     for (auto& n : g_nodes) {
-      if (n.name != "dispsec") continue;
+      if (n.name != pipe) continue;
       if (Value* cw = find_mut(n.props, "canvas-width")) {
         if (cw->t == Value::kData && cw->s.size() == 4) {
-          uint32_t v = g_panel2_width;
-          memcpy(&cw->s[0], &v, 4);
+          memcpy(&cw->s[0], &cw_val, 4);
         } else if (cw->t == Value::kNumber) {
-          cw->num = g_panel2_width;
+          cw->num = cw_val;
         }
       }
       if (Value* ch = find_mut(n.props, "canvas-height")) {
         if (ch->t == Value::kData && ch->s.size() == 4) {
-          uint32_t v = g_panel2_height;
-          memcpy(&ch->s[0], &v, 4);
+          memcpy(&ch->s[0], &ch_val, 4);
         } else if (ch->t == Value::kNumber) {
-          ch->num = g_panel2_height;
+          ch->num = ch_val;
         }
       }
     }
+  };
+  if (g_panel_width && g_panel_height) {
+    // Keep the primary display pipe's DeviceTree canvas dimensions in sync with --panel so
+    // backboardd creates the outer framebuffer at the overridden size (e.g. Fold6 cover aspect).
+    sync_canvas("disp0", g_panel_width, g_panel_height);
+  }
+  if (g_panel2_width && g_panel2_height) {
+    // Keep the secondary display pipe's DeviceTree canvas dimensions in sync with --panel2 so
+    // backboardd creates the inner framebuffer at the overridden size (e.g. Fold6 aspect ratio).
+    sync_canvas("dispsec", g_panel2_width, g_panel2_height);
   }
   const uint32_t w = kPanelWidth;
   const uint32_t h = kPanelHeight;
