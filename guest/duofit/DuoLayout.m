@@ -46,13 +46,13 @@ static DuoLayoutConf gConf = {
   .iconScale = 0.78,
   .widgetScale = 0.80,
   .dockScale = 0.74,
-  .ltop = 34.0,
+  .ltop = 48.0,
   .lleft = 42.0,
-  .lbottom = 44.0,
+  .lbottom = 66.0,
   .lright = 14.0,
-  .ttop = 34.0,
+  .ttop = 48.0,
   .tleft = 34.0,
-  .tbottom = 44.0,
+  .tbottom = 66.0,
   .tright = 34.0,
   .dockCols = 1,
   .dockRows = 4,
@@ -267,6 +267,18 @@ static void syncScrollMask(UIScrollView *sv, CGFloat viewWidth) {
   [CATransaction commit];
 }
 
+static void centerPageControl(id folderView, CGSize rootSize) {
+  SEL pcSel = sel_registerName("pageControl");
+  if (![folderView respondsToSelector:pcSel]) return;
+  UIView *pc = ((id (*)(id, SEL))objc_msgSend)(folderView, pcSel);
+  if (![pc isKindOfClass:[UIView class]]) return;
+  CGFloat targetX = (rootSize.width - (CGFloat)gConf.dockWidth) * 0.5;
+  CGPoint c = pc.center;
+  if (fabs(c.x - targetX) > 20.0) {
+    pc.center = CGPointMake(targetX, c.y);
+  }
+}
+
 static void hookedFolderScrollViewDidScroll(id self, SEL _cmd, id scrollView) {
   if (gOrigFolderScrollDidScroll) {
     ((void (*)(id, SEL, id))gOrigFolderScrollDidScroll)(self, _cmd, scrollView);
@@ -275,6 +287,7 @@ static void hookedFolderScrollViewDidScroll(id self, SEL _cmd, id scrollView) {
   UIScrollView *sv = (UIScrollView *)scrollView;
   if (objc_getAssociatedObject(sv, kScrollMaskKey)) {
     syncScrollMask(sv, sv.bounds.size.width);
+    centerPageControl(self, sv.bounds.size);
   }
 }
 
@@ -335,6 +348,7 @@ static void hookedRootLayoutSubviews(id self, SEL _cmd) {
   }
 
   compactDockListFrame(self, b.size);
+  centerPageControl(self, b.size);
 
   CALayer *mask = objc_getAssociatedObject(sv, kScrollMaskKey);
   if (!mask) {
