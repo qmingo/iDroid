@@ -921,6 +921,12 @@ var duoCodePatches = []codePatch{
 		words: []uint32{0x94B15EF4}},
 	{addr: 0x1A5401018, sum: "e6e0c83a03401f664e9075aeed341daf28fddc1292b8a5d2bb47827196dc7c65",
 		words: []uint32{0xD503201F}},
+	// QuartzCore: return false for the universal-buffer-compression query so the compositor
+	// respects CAEnableDeepFramebuffer=false and uses 8-bit single-plane BGRA instead of
+	// 10-bit two-plane b3a8 (RGB10A8_2P_XR10), which triggers TwoPlaneUse/TexelPitch copy
+	// refusals on 256-byte row alignment (Turnip) and multi-GB overlap copies (mov w0, #0; ret).
+	{addr: 0x1842D85B4, keep: true, sum: "cb40a9cbc2afb2b9700cd06d5df07b7cf8cf5d16b09878b615b38ae725ab7375",
+		words: []uint32{0x52800000, 0xD65F03C0}},
 }
 
 // macOS 27.2.1 (26B131, MacBookAir10,1).
@@ -1530,7 +1536,7 @@ func patchCache(dir string) error {
 const (
 	watchCachePatchVersion = "2\n"        // 1: the empty face gallery; 2: appsRestoreFile
 	phoneCachePatchVersion = "phone-10\n" // 1: display gamut; 2: display query retry budget (also iPad); 3: ChronoServices PNG icons; 4: snapshots' gamut; 5: also iPad; 6: SpringBoard snapshot; 7: App Library search; 8: Clock and Calendar bases; 9: skip cameracaptured ISP shader prewarm; 10: AirPlay real-time PTP clock on host time
-	duoCachePatchVersion   = "duo-1\n"    // an iPhone Duo's (arm64e_x1 cache)
+	duoCachePatchVersion   = "duo-2\n"    // 1: initial arm64e_x1; 2: 8-bit BGRA framebuffer (disable universal-buffer-compression)
 )
 
 func refreshCachePatches(root string) error {
