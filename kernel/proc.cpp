@@ -580,6 +580,15 @@ int guest_env(const char* gpath, const char** out) {
     if (path::resolve("/usr/libexec/idroid-sensors.dylib", true, host) == 0 && access(host, R_OK) == 0)
       out[n++] = "DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-sensors.dylib";
   }
+  // Duo inner-screen Home Screen layout adapter for SpringBoard on shorter foldables (e.g. Fold6).
+  if (identity::get().panel2_width != 0 &&
+      std::string_view(gpath) == "/System/Library/CoreServices/SpringBoard.app/SpringBoard") {
+    for (int i = 0; i < n; ++i)
+      if (std::string_view(out[i]).starts_with("DYLD_INSERT_LIBRARIES=")) return n;
+    char host[path::kMax];
+    if (path::resolve("/usr/libexec/idroid-duo-layout.dylib", true, host) == 0 && access(host, R_OK) == 0)
+      out[n++] = "DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-duo-layout.dylib";
+  }
   return n;
 }
 

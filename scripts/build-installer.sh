@@ -65,6 +65,12 @@ xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=17.0 -Os -fobjc-ar
   -framework UIKit -framework CoreMotion guest/panel/Motion.m -o "$O/idroid-sensors.dylib"
 codesign -f -s - "$O/idroid-sensors.dylib"
 
+# SpringBoard Home Screen layout adapter for iPhone Duo on non-native inner screen aspect ratios.
+xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=27.0 -Os -fobjc-arc -Wall -Werror \
+  -dynamiclib -install_name /usr/libexec/idroid-duo-layout.dylib -framework Foundation \
+  -framework UIKit guest/duofit/DuoLayout.m -o "$O/idroid-duo-layout.dylib"
+codesign -f -s - "$O/idroid-duo-layout.dylib"
+
 # User-session input source for the Mac key bar.
 xcrun -sdk macosx clang -arch arm64 -mmacosx-version-min=14.0 -Os -Wall \
   -framework Carbon -framework CoreFoundation -framework ApplicationServices -framework CoreGraphics \

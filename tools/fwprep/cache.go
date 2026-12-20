@@ -933,15 +933,12 @@ var duoCodePatches = []codePatch{
 	{addr: 0x1C4EBDBC0, keep: true, sum: "fee0434001e0eae47b65604639d3976b438a5d59978ed5aa3c12dd4d8c765c09",
 		words: []uint32{0x528003E0, 0xD65F03C0}},
 	// SpringBoardHome: in __SBHScreenTypeLookup's fallback for Duo inner screen (case 32 / D77,
-	// 669x951 pt), match by width >= 669 pt (fcmp d9, d2; b.lt) and return Duo D76 (0x1f = 31)
-	// at 0x1c4e29efc (mov w9, #0x1f) so a shorter unfolded foldable (e.g. Fold6 2007x2334 =
-	// 669x778 pt) gets a clean 6-column Home Screen grid & centered bottom Dock inside bounds
-	// (no D77 951pt overlap and no iPad Mini 744pt Dock clipping), while the narrow 390 pt
-	// outer screen continues to fall through to standard iPhone layout.
+	// 669x951 pt), match by width >= 669 pt (fcmp d9, d2; b.lt) so a shorter unfolded foldable
+	// (e.g. Fold6 2007x2334 = 669x778 pt) gets native Duo D77 (0x20) style while the narrow
+	// 390 pt outer screen continues to fall through to standard iPhone layout.
+	// The guest/duofit SpringBoard adapter trims D77's column count/insets to fit 778 pt cleanly.
 	{addr: 0x1C4E29EE8, keep: true, sum: "da04a3294b55f852387a1170f7daaaf9275cb57fbb687c6ce7a0a89c699a62f3",
 		words: []uint32{0x1E622120, 0xD503201F, 0xD503201F, 0x5400062B}},
-	{addr: 0x1C4E29EFC, keep: true, sum: "522379f581ed720d61224945822e53e36e48d919dc05d3a4ccd2b79874c9f23b",
-		words: []uint32{0x528003E9}},
 	// SpringBoard: skip the fixed -80 pt trailing width deduction reserved for Duo's outer side rail
 	// (0x22539e474: fadd d9, d9, d0 -> nop) and return empty rail reservation {0, 0.0, 0} for the
 	// cover display (x23 == 1 at 0x22539e0e8) so apps on narrow cover screens fill the full 390 pt width.
@@ -1558,7 +1555,7 @@ func patchCache(dir string) error {
 const (
 	watchCachePatchVersion = "2\n"        // 1: the empty face gallery; 2: appsRestoreFile
 	phoneCachePatchVersion = "phone-10\n" // 1: display gamut; 2: display query retry budget (also iPad); 3: ChronoServices PNG icons; 4: snapshots' gamut; 5: also iPad; 6: SpringBoard snapshot; 7: App Library search; 8: Clock and Calendar bases; 9: skip cameracaptured ISP shader prewarm; 10: AirPlay real-time PTP clock on host time
-	duoCachePatchVersion   = "duo-8\n"    // 1: initial arm64e_x1; 2: 8-bit BGRA framebuffer; 3: pin SBHScreenType to Duo; 4: outer -80pt width; 5: empty outer side-rail; 6: width-match inner; 7/8: inner SBHScreenType Duo D76 (0x1f)
+	duoCachePatchVersion   = "duo-9\n"    // 1: initial arm64e_x1; 2: 8-bit BGRA framebuffer; 3: pin SBHScreenType to Duo; 4: outer -80pt width; 5: empty outer side-rail; 6/9: width-match inner D77 (0x20) for guest/duofit adapter
 )
 
 func refreshCachePatches(root string) error {
