@@ -52,9 +52,9 @@ static DuoLayoutConf gConf = {
   .lbottom = 66.0,
   .lright = 16.0,
   .ttop = 48.0,
-  .tleft = 36.0,
+  .tleft = 22.0,
   .tbottom = 66.0,
-  .tright = 28.0,
+  .tright = 26.0,
   .ptop = 120.0,
   .pleft = 75.0,
   .pbottom = 235.0,
@@ -304,16 +304,16 @@ static CGFloat targetSearchBarWidth(void) {
 }
 
 static void hookedSearchBarSetBounds(id self, SEL _cmd, CGRect b) {
-  UIView *sb = (UIView *)self;
-  UIWindow *win = sb.window;
+  UIView *tf = (UIView *)self;
+  UIWindow *win = tf.window;
   if (win && win.bounds.size.width > win.bounds.size.height && win.bounds.size.width >= 700.0 &&
       innerIsShorterThanNative(NULL, NULL)) {
     CGFloat targetW = targetSearchBarWidth();
-    if (b.size.width > targetW + 10.0 && b.size.height < 90.0) {
+    if (b.size.width > targetW + 10.0 && b.size.height < 80.0) {
       static BOOL loggedSB = NO;
       if (!loggedSB) {
         loggedSB = YES;
-        duoLog([NSString stringWithFormat:@"  -> SBHSearchBar setBounds %.1fx%.1f -> %.1fx%.1f",
+        duoLog([NSString stringWithFormat:@"  -> SBHSearchTextField setBounds %.1fx%.1f -> %.1fx%.1f",
             b.size.width, b.size.height, targetW, b.size.height]);
       }
       b.size.width = targetW;
@@ -325,12 +325,12 @@ static void hookedSearchBarSetBounds(id self, SEL _cmd, CGRect b) {
 }
 
 static void hookedSearchBarSetFrame(id self, SEL _cmd, CGRect f) {
-  UIView *sb = (UIView *)self;
-  UIWindow *win = sb.window;
+  UIView *tf = (UIView *)self;
+  UIWindow *win = tf.window;
   if (win && win.bounds.size.width > win.bounds.size.height && win.bounds.size.width >= 700.0 &&
       innerIsShorterThanNative(NULL, NULL)) {
     CGFloat targetW = targetSearchBarWidth();
-    if (f.size.width > targetW + 10.0 && f.size.height < 90.0) {
+    if (f.size.width > targetW + 10.0 && f.size.height < 80.0) {
       CGFloat dx = f.size.width - targetW;
       f = CGRectMake(f.origin.x + dx, f.origin.y, targetW, f.size.height);
     }
@@ -355,33 +355,18 @@ static void hookedLibSearchViewDidLayoutSubviews(id self, SEL _cmd) {
   if (![sb isKindOfClass:[UIView class]]) return;
 
   CGFloat targetW = targetSearchBarWidth();
-  CGRect f = sb.frame;
-  static BOOL loggedLS = NO;
-  if (!loggedLS) {
-    loggedLS = YES;
-    NSMutableArray<NSString *> *subs = [NSMutableArray array];
-    for (UIView *sub in sb.subviews) {
-      [subs addObject:[NSString stringWithFormat:@"%@(%.0fx%.0f)",
-          NSStringFromClass([sub class]), sub.frame.size.width, sub.frame.size.height]];
-    }
-    duoLog([NSString stringWithFormat:@"  -> LibSearchBar cls=%@ frame=(%.1f,%.1f,%.1f,%.1f) subs=[%@]",
-        NSStringFromClass([sb class]), f.origin.x, f.origin.y, f.size.width, f.size.height,
-        [subs componentsJoinedByString:@", "]]);
-  }
-  if (f.size.width > targetW + 10.0) {
-    CGFloat dx = f.size.width - targetW;
-    sb.frame = CGRectMake(f.origin.x + dx, f.origin.y, targetW, f.size.height);
-  }
-  // Also clamp any width constraint on sb or its superview so AutoLayout matches targetW.
-  for (NSLayoutConstraint *c in sb.constraints) {
-    if (c.firstItem == sb && c.firstAttribute == NSLayoutAttributeWidth && c.constant > targetW + 10.0) {
-      c.constant = targetW;
-    }
-  }
+  Class tfCls = objc_lookUpClass("SBHSearchTextField");
   for (UIView *sub in sb.subviews) {
+    if (tfCls && ![sub isKindOfClass:tfCls]) continue;
     CGRect sf = sub.frame;
-    if (sf.size.width > targetW + 4.0) {
-      sub.frame = CGRectMake(sf.origin.x, sf.origin.y, targetW, sf.size.height);
+    if (sf.size.width > targetW + 10.0) {
+      CGFloat dx = sf.size.width - targetW;
+      sub.frame = CGRectMake(sf.origin.x + dx, sf.origin.y, targetW, sf.size.height);
+    }
+    for (NSLayoutConstraint *c in sub.constraints) {
+      if (c.firstItem == sub && c.firstAttribute == NSLayoutAttributeWidth && c.constant > targetW + 10.0) {
+        c.constant = targetW;
+      }
     }
   }
 }
@@ -699,9 +684,9 @@ __attribute__((constructor)) static void installDuoLayout(void) {
       "layoutSubviews", (IMP)hookedDockListLayoutSubviews, &gOrigDockListLayoutSubviews, NULL);
   hookMethodSafe(objc_lookUpClass("SBHLibrarySearchController"),
       "viewDidLayoutSubviews", (IMP)hookedLibSearchViewDidLayoutSubviews, &gOrigLibSearchLayout, NULL);
-  Class searchBarCls = objc_lookUpClass("SBHSearchBar");
-  hookMethodSafe(searchBarCls, "setFrame:", (IMP)hookedSearchBarSetFrame, &gOrigSearchBarSetFrame, NULL);
-  hookMethodSafe(searchBarCls, "setBounds:", (IMP)hookedSearchBarSetBounds, &gOrigSearchBarSetBounds, NULL);
+  Class searchFieldCls = objc_lookUpClass("SBHSearchTextField");
+  hookMethodSafe(searchFieldCls, "setFrame:", (IMP)hookedSearchBarSetFrame, &gOrigSearchBarSetFrame, NULL);
+  hookMethodSafe(searchFieldCls, "setBounds:", (IMP)hookedSearchBarSetBounds, &gOrigSearchBarSetBounds, NULL);
   duoLog([NSString stringWithFormat:
       @"installed DuoLayout (4+4 icon=%.2f widget=%.2f dock=%.2f dockW=%.1f clipR=%.1f hooks=%d/%d/%d/%d/%d/%d/%d/%d)",
       gConf.iconScale, gConf.widgetScale, gConf.dockScale, gConf.dockWidth, gConf.clipRight,
