@@ -114,10 +114,10 @@ index 86315c5ff476a52021743e06c68da76d23b53173..b2ac9cd575dc0d64bce0de9fb5ba1c2e
              }
              assert!(
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index 69a98f1098a39600e8403da92ef0e63f56ef7ffc..0a644c1972dc4fad45f901b851a7cfb35b74777a 100644
+index 22e90d71596df535df40499d45bc9e8c37640025..3202efac3f2ed125627efd704e759e9df0c96c1b 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
-@@ -3040,6 +3040,10 @@ pub(crate) struct Plan {
+@@ -3055,6 +3055,10 @@ pub(crate) struct Plan {
      /// so at the texture's extent ([`Plan::second_plane`]), so a render pass object of the own
      /// inputs form takes it as its own input attachment too (`crate::render_pass`).
      plane_inputs: bool,
@@ -128,7 +128,7 @@ index 69a98f1098a39600e8403da92ef0e63f56ef7ffc..0a644c1972dc4fad45f901b851a7cfb3
  }
  
  impl Plan {
-@@ -3120,6 +3124,7 @@ impl Plan {
+@@ -3135,6 +3139,7 @@ impl Plan {
              linear_inputs: false,
              plane_loop: false,
              plane_inputs: false,
@@ -136,7 +136,7 @@ index 69a98f1098a39600e8403da92ef0e63f56ef7ffc..0a644c1972dc4fad45f901b851a7cfb3
              view_formats: self.view_formats.clone(),
              ..*self
          }
-@@ -3138,6 +3143,7 @@ impl Plan {
+@@ -3153,6 +3158,7 @@ impl Plan {
              linear_inputs: false,
              plane_loop: false,
              plane_inputs: false,
@@ -144,7 +144,7 @@ index 69a98f1098a39600e8403da92ef0e63f56ef7ffc..0a644c1972dc4fad45f901b851a7cfb3
              ..self.unextended()
          }
      }
-@@ -3149,7 +3155,8 @@ impl Plan {
+@@ -3164,7 +3170,8 @@ impl Plan {
      /// those its swizzle reads alpha into, the translator's `lower::texture::extended_unorm`);
      /// where a pass renders it, of the color attachment usage; at home in the attachment feedback
      /// layout, of its usage, under `plane_loop`, else in the general layout, with the input
@@ -154,7 +154,7 @@ index 69a98f1098a39600e8403da92ef0e63f56ef7ffc..0a644c1972dc4fad45f901b851a7cfb3
      /// attachment layout where they do not; cleared in its move home, and no other view or use.
      fn second_plane(&self, format: vk::Format, components: vk::ComponentMapping) -> Plan {
          let render = self.usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT);
-@@ -3179,11 +3186,11 @@ impl Plan {
+@@ -3194,11 +3201,11 @@ impl Plan {
              storage: false,
              alias: None,
              storage_reads: false,
@@ -171,7 +171,7 @@ index 69a98f1098a39600e8403da92ef0e63f56ef7ffc..0a644c1972dc4fad45f901b851a7cfb3
              },
              extended: false,
              attachment_word: None,
-@@ -3200,6 +3207,7 @@ impl Plan {
+@@ -3215,6 +3222,7 @@ impl Plan {
              linear_inputs: false,
              plane_loop: false,
              plane_inputs: false,
@@ -179,7 +179,7 @@ index 69a98f1098a39600e8403da92ef0e63f56ef7ffc..0a644c1972dc4fad45f901b851a7cfb3
              ..*self
          }
      }
-@@ -3342,6 +3350,7 @@ impl Plan {
+@@ -3357,6 +3365,7 @@ impl Plan {
              linear_inputs,
              plane_loop,
              plane_inputs,
@@ -187,7 +187,7 @@ index 69a98f1098a39600e8403da92ef0e63f56ef7ffc..0a644c1972dc4fad45f901b851a7cfb3
          } = self;
          let mapping = |m: &vk::ComponentMapping| [m.r, m.g, m.b, m.a];
          let sampled_of = |s: &Option<(vk::ComponentMapping, vk::ImageAspectFlags)>| {
-@@ -3378,6 +3387,7 @@ impl Plan {
+@@ -3393,6 +3402,7 @@ impl Plan {
              ("linear_inputs", *linear_inputs == asked.linear_inputs),
              ("plane_loop", *plane_loop == asked.plane_loop),
              ("plane_inputs", *plane_inputs == asked.plane_inputs),
@@ -195,7 +195,7 @@ index 69a98f1098a39600e8403da92ef0e63f56ef7ffc..0a644c1972dc4fad45f901b851a7cfb3
          ];
          let differ: Vec<&str> = (fields.iter())
              .filter(|(_, same)| !same)
-@@ -4468,7 +4478,9 @@ fn planned(
+@@ -4484,7 +4494,9 @@ fn planned(
          && takes(&ask(&with(image_usage | input)));
      if inputs {
          image_usage |= input;
@@ -206,7 +206,7 @@ index 69a98f1098a39600e8403da92ef0e63f56ef7ffc..0a644c1972dc4fad45f901b851a7cfb3
      }
      // Under unified image layouts every image is at home in the general layout (`Core::home`).
      plan.home = core.home(plan.home);
-@@ -4507,7 +4519,9 @@ fn planned(
+@@ -4523,7 +4535,9 @@ fn planned(
      // (`Plan::plane_inputs`), so an own-inputs render pass can read it in place via `subpassLoad`.
      if core.render_pass_inputs && plan.usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT) {
          plan.plane_inputs = true;
@@ -216,7 +216,7 @@ index 69a98f1098a39600e8403da92ef0e63f56ef7ffc..0a644c1972dc4fad45f901b851a7cfb3
      }
      if !plan.read && !attachment_reads {
          plan.sampled = None;
-@@ -4920,6 +4934,7 @@ fn form(
+@@ -4936,6 +4950,7 @@ fn form(
          linear_inputs: false,
          plane_loop: false,
          plane_inputs: false,
