@@ -52,9 +52,9 @@ static DuoLayoutConf gConf = {
   .lbottom = 66.0,
   .lright = 16.0,
   .ttop = 48.0,
-  .tleft = 22.0,
+  .tleft = 28.0,
   .tbottom = 66.0,
-  .tright = 26.0,
+  .tright = 24.0,
   .ptop = 120.0,
   .pleft = 75.0,
   .pbottom = 235.0,
@@ -87,6 +87,7 @@ static IMP gOrigDockListLayoutSubviews = NULL;
 static IMP gOrigLibSearchLayout = NULL;
 static IMP gOrigSearchBarSetFrame = NULL;
 static IMP gOrigSearchBarSetBounds = NULL;
+static IMP gOrigSearchBarSetCenter = NULL;
 static const void *kAdjustedKey = &kAdjustedKey;
 static const void *kWidgetLoggedKey = &kWidgetLoggedKey;
 static const void *kScrollMaskKey = &kScrollMaskKey;
@@ -301,6 +302,23 @@ static void centerPageControl(id folderView, CGSize rootSize) {
 static CGFloat targetSearchBarWidth(void) {
   CGFloat w = floor(334.0 * gConf.widgetScale);
   return (w >= 220.0 && w <= 320.0) ? w : 260.0;
+}
+
+static void hookedSearchBarSetCenter(id self, SEL _cmd, CGPoint c) {
+  UIView *tf = (UIView *)self;
+  UIWindow *win = tf.window;
+  if (win && win.bounds.size.width > win.bounds.size.height && win.bounds.size.width >= 700.0 &&
+      innerIsShorterThanNative(NULL, NULL) && tf.superview) {
+    CGFloat targetW = targetSearchBarWidth();
+    CGFloat shift = (334.0 - targetW) * 0.5;
+    CGFloat supMid = tf.superview.bounds.size.width * 0.5;
+    if (shift > 5.0 && c.x < supMid + shift * 0.5) {
+      c.x += shift;
+    }
+  }
+  if (gOrigSearchBarSetCenter) {
+    ((void (*)(id, SEL, CGPoint))gOrigSearchBarSetCenter)(self, _cmd, c);
+  }
 }
 
 static void hookedSearchBarSetBounds(id self, SEL _cmd, CGRect b) {
@@ -687,6 +705,7 @@ __attribute__((constructor)) static void installDuoLayout(void) {
   Class searchFieldCls = objc_lookUpClass("SBHSearchTextField");
   hookMethodSafe(searchFieldCls, "setFrame:", (IMP)hookedSearchBarSetFrame, &gOrigSearchBarSetFrame, NULL);
   hookMethodSafe(searchFieldCls, "setBounds:", (IMP)hookedSearchBarSetBounds, &gOrigSearchBarSetBounds, NULL);
+  hookMethodSafe(searchFieldCls, "setCenter:", (IMP)hookedSearchBarSetCenter, &gOrigSearchBarSetCenter, NULL);
   duoLog([NSString stringWithFormat:
       @"installed DuoLayout (4+4 icon=%.2f widget=%.2f dock=%.2f dockW=%.1f clipR=%.1f hooks=%d/%d/%d/%d/%d/%d/%d/%d)",
       gConf.iconScale, gConf.widgetScale, gConf.dockScale, gConf.dockWidth, gConf.clipRight,
