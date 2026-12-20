@@ -48,9 +48,9 @@ static DuoLayoutConf gConf = {
   .widgetScale = 0.78,
   .dockScale = 0.74,
   .ltop = 48.0,
-  .lleft = 40.0,
+  .lleft = 48.0,
   .lbottom = 66.0,
-  .lright = 24.0,
+  .lright = 16.0,
   .ttop = 48.0,
   .tleft = 36.0,
   .tbottom = 66.0,
@@ -86,6 +86,7 @@ static IMP gOrigFolderScrollDidScroll = NULL;
 static IMP gOrigDockListLayoutSubviews = NULL;
 static IMP gOrigLibSearchLayout = NULL;
 static IMP gOrigSearchBarSetFrame = NULL;
+static IMP gOrigSearchBarSetBounds = NULL;
 static const void *kAdjustedKey = &kAdjustedKey;
 static const void *kWidgetLoggedKey = &kWidgetLoggedKey;
 static const void *kScrollMaskKey = &kScrollMaskKey;
@@ -297,13 +298,39 @@ static void centerPageControl(id folderView, CGSize rootSize) {
   }
 }
 
+static CGFloat targetSearchBarWidth(void) {
+  CGFloat w = floor(334.0 * gConf.widgetScale);
+  return (w >= 220.0 && w <= 320.0) ? w : 260.0;
+}
+
+static void hookedSearchBarSetBounds(id self, SEL _cmd, CGRect b) {
+  UIView *sb = (UIView *)self;
+  UIWindow *win = sb.window;
+  if (win && win.bounds.size.width > win.bounds.size.height && win.bounds.size.width >= 700.0 &&
+      innerIsShorterThanNative(NULL, NULL)) {
+    CGFloat targetW = targetSearchBarWidth();
+    if (b.size.width > targetW + 10.0 && b.size.height < 90.0) {
+      static BOOL loggedSB = NO;
+      if (!loggedSB) {
+        loggedSB = YES;
+        duoLog([NSString stringWithFormat:@"  -> SBHSearchBar setBounds %.1fx%.1f -> %.1fx%.1f",
+            b.size.width, b.size.height, targetW, b.size.height]);
+      }
+      b.size.width = targetW;
+    }
+  }
+  if (gOrigSearchBarSetBounds) {
+    ((void (*)(id, SEL, CGRect))gOrigSearchBarSetBounds)(self, _cmd, b);
+  }
+}
+
 static void hookedSearchBarSetFrame(id self, SEL _cmd, CGRect f) {
   UIView *sb = (UIView *)self;
   UIWindow *win = sb.window;
   if (win && win.bounds.size.width > win.bounds.size.height && win.bounds.size.width >= 700.0 &&
       innerIsShorterThanNative(NULL, NULL)) {
-    CGFloat targetW = floor(334.0 * gConf.widgetScale);
-    if (targetW >= 220.0 && targetW <= 320.0 && f.size.width > targetW + 10.0 && f.size.height < 90.0) {
+    CGFloat targetW = targetSearchBarWidth();
+    if (f.size.width > targetW + 10.0 && f.size.height < 90.0) {
       CGFloat dx = f.size.width - targetW;
       f = CGRectMake(f.origin.x + dx, f.origin.y, targetW, f.size.height);
     }
@@ -327,16 +354,30 @@ static void hookedLibSearchViewDidLayoutSubviews(id self, SEL _cmd) {
   UIView *sb = ((id (*)(id, SEL))objc_msgSend)(self, sbSel);
   if (![sb isKindOfClass:[UIView class]]) return;
 
+  CGFloat targetW = targetSearchBarWidth();
   CGRect f = sb.frame;
-  CGFloat targetW = floor(334.0 * gConf.widgetScale);
-  if (targetW < 220.0 || targetW > 320.0) return;
+  static BOOL loggedLS = NO;
+  if (!loggedLS) {
+    loggedLS = YES;
+    NSMutableArray<NSString *> *subs = [NSMutableArray array];
+    for (UIView *sub in sb.subviews) {
+      [subs addObject:[NSString stringWithFormat:@"%@(%.0fx%.0f)",
+          NSStringFromClass([sub class]), sub.frame.size.width, sub.frame.size.height]];
+    }
+    duoLog([NSString stringWithFormat:@"  -> LibSearchBar cls=%@ frame=(%.1f,%.1f,%.1f,%.1f) subs=[%@]",
+        NSStringFromClass([sb class]), f.origin.x, f.origin.y, f.size.width, f.size.height,
+        [subs componentsJoinedByString:@", "]]);
+  }
   if (f.size.width > targetW + 10.0) {
     CGFloat dx = f.size.width - targetW;
-    CGRect nf = CGRectMake(f.origin.x + dx, f.origin.y, targetW, f.size.height);
-    sb.frame = nf;
-    [sb layoutIfNeeded];
+    sb.frame = CGRectMake(f.origin.x + dx, f.origin.y, targetW, f.size.height);
   }
-  // Ensure inner searchTextField / backgroundView also stays within targetW.
+  // Also clamp any width constraint on sb or its superview so AutoLayout matches targetW.
+  for (NSLayoutConstraint *c in sb.constraints) {
+    if (c.firstItem == sb && c.firstAttribute == NSLayoutAttributeWidth && c.constant > targetW + 10.0) {
+      c.constant = targetW;
+    }
+  }
   for (UIView *sub in sb.subviews) {
     CGRect sf = sub.frame;
     if (sf.size.width > targetW + 4.0) {
@@ -433,6 +474,32 @@ static void compactDockListFrame(id rootFolderView, CGSize rootSize) {
   }
 }
 
+static void unclipIconListViews(id folderView) {
+  SEL ilvSel = sel_registerName("iconListViews");
+  if (![folderView respondsToSelector:ilvSel]) return;
+  NSArray *listViews = ((id (*)(id, SEL))objc_msgSend)(folderView, ilvSel);
+  if (![listViews isKindOfClass:[NSArray class]]) return;
+  static BOOL loggedLV = NO;
+  for (NSUInteger i = 0; i < listViews.count; i++) {
+    UIView *lv = listViews[i];
+    if (![lv isKindOfClass:[UIView class]]) continue;
+    if (!loggedLV && i < 3) {
+      duoLog([NSString stringWithFormat:@"  -> listView[%lu] frame=(%.1f,%.1f,%.1f,%.1f) clips=%d sup=%@(%.1f) supClips=%d",
+          (unsigned long)i, lv.frame.origin.x, lv.frame.origin.y, lv.frame.size.width, lv.frame.size.height,
+          (int)lv.clipsToBounds, NSStringFromClass([lv.superview class]),
+          lv.superview ? lv.superview.frame.size.width : 0.0,
+          lv.superview ? (int)lv.superview.clipsToBounds : 0]);
+    }
+    if (lv.clipsToBounds) lv.clipsToBounds = NO;
+    // Also unclip tight single-page wrapper if present (never touch UIScrollView itself).
+    UIView *sup = lv.superview;
+    if (sup && ![sup isKindOfClass:[UIScrollView class]] && sup.frame.size.width < 420.0 && sup.clipsToBounds) {
+      sup.clipsToBounds = NO;
+    }
+  }
+  if (listViews.count > 0) loggedLV = YES;
+}
+
 static void hookedRootLayoutSubviews(id self, SEL _cmd) {
   if (gOrigRootLayoutSubviews) {
     ((void (*)(id, SEL))gOrigRootLayoutSubviews)(self, _cmd);
@@ -454,6 +521,7 @@ static void hookedRootLayoutSubviews(id self, SEL _cmd) {
     return;
   }
 
+  unclipIconListViews(self);
   compactDockListFrame(self, b.size);
   centerPageControl(self, b.size);
 
@@ -631,13 +699,14 @@ __attribute__((constructor)) static void installDuoLayout(void) {
       "layoutSubviews", (IMP)hookedDockListLayoutSubviews, &gOrigDockListLayoutSubviews, NULL);
   hookMethodSafe(objc_lookUpClass("SBHLibrarySearchController"),
       "viewDidLayoutSubviews", (IMP)hookedLibSearchViewDidLayoutSubviews, &gOrigLibSearchLayout, NULL);
-  hookMethodSafe(objc_lookUpClass("SBHSearchBar"),
-      "setFrame:", (IMP)hookedSearchBarSetFrame, &gOrigSearchBarSetFrame, NULL);
+  Class searchBarCls = objc_lookUpClass("SBHSearchBar");
+  hookMethodSafe(searchBarCls, "setFrame:", (IMP)hookedSearchBarSetFrame, &gOrigSearchBarSetFrame, NULL);
+  hookMethodSafe(searchBarCls, "setBounds:", (IMP)hookedSearchBarSetBounds, &gOrigSearchBarSetBounds, NULL);
   duoLog([NSString stringWithFormat:
-      @"installed DuoLayout (4+4 icon=%.2f widget=%.2f dock=%.2f dockW=%.1f clipR=%.1f hooks=%d/%d/%d/%d/%d/%d/%d)",
+      @"installed DuoLayout (4+4 icon=%.2f widget=%.2f dock=%.2f dockW=%.1f clipR=%.1f hooks=%d/%d/%d/%d/%d/%d/%d/%d)",
       gConf.iconScale, gConf.widgetScale, gConf.dockScale, gConf.dockWidth, gConf.clipRight,
       gOrigGridInfoForClassOrient != NULL, gOrigGridInfoForClass != NULL,
       gOrigRootLayoutSubviews != NULL, gOrigFolderScrollDidScroll != NULL,
       gOrigDockListLayoutSubviews != NULL, gOrigLibSearchLayout != NULL,
-      gOrigSearchBarSetFrame != NULL]);
+      gOrigSearchBarSetFrame != NULL, gOrigSearchBarSetBounds != NULL]);
 }
