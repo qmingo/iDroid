@@ -25,4 +25,9 @@
     <string name="duo_panel_auto">Follow the screen · the outer panel folded, the inner one unfolded</string>
     <string name="duo_panel_outer">Outer panel</string>
     <string name="duo_panel_inner">Inner panel</string>
+    <string name="duo_fit">Screen fit</string>
+    <string name="duo_fit_native">Native aspect</string>
+    <string name="duo_fit_fullscreen">Fit this screen · native inner ratio &amp; auto orientation</string>
+    <string name="duo_fit_stretch">Stretch to fill</string>
+    <string name="duo_fit_detail">Fit this screen adapts the inner panel\'s native resolution to this foldable\'s aspect ratio (applies at the next iPhone boot), aligns portrait/landscape naturally, and fills both screens without black bars. Stretch to fill keeps the Duo\'s original resolution and fills both screens immediately.</string>
 </resources>

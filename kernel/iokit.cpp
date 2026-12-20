@@ -1146,13 +1146,36 @@ void set_prop(Value& dict, const char* key, Value val) {
 }
 
 void sync_display_timing() {
-  if (!g_panel_width && !g_panel_height && hostlink::g_refresh_hz <= 0) return;
+  if (!g_panel_width && !g_panel_height && !g_panel2_width && !g_panel2_height && hostlink::g_refresh_hz <= 0) return;
   auto find_mut = [](Value& dict, const char* key) -> Value* {
     if (dict.t != Value::kDict) return nullptr;
     for (auto& kv : dict.dict)
       if (kv.first == key) return &kv.second;
     return nullptr;
   };
+  if (g_panel2_width && g_panel2_height) {
+    // Keep the secondary display pipe's DeviceTree canvas dimensions in sync with --panel2 so
+    // backboardd creates the inner framebuffer at the overridden size (e.g. Fold6 aspect ratio).
+    for (auto& n : g_nodes) {
+      if (n.name != "dispsec") continue;
+      if (Value* cw = find_mut(n.props, "canvas-width")) {
+        if (cw->t == Value::kData && cw->s.size() == 4) {
+          uint32_t v = g_panel2_width;
+          memcpy(&cw->s[0], &v, 4);
+        } else if (cw->t == Value::kNumber) {
+          cw->num = g_panel2_width;
+        }
+      }
+      if (Value* ch = find_mut(n.props, "canvas-height")) {
+        if (ch->t == Value::kData && ch->s.size() == 4) {
+          uint32_t v = g_panel2_height;
+          memcpy(&ch->s[0], &v, 4);
+        } else if (ch->t == Value::kNumber) {
+          ch->num = g_panel2_height;
+        }
+      }
+    }
+  }
   const uint32_t w = kPanelWidth;
   const uint32_t h = kPanelHeight;
   const uint32_t ppi = kPanelPpi ? kPanelPpi : 227;

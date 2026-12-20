@@ -15,4 +15,9 @@
     <string name="duo_panel_auto">画面に合わせる · 折りたたみ時は外側、開いた時は内側</string>
     <string name="duo_panel_outer">外側のパネル</string>
     <string name="duo_panel_inner">内側のパネル</string>
+    <string name="duo_fit">画面フィット</string>
+    <string name="duo_fit_native">元の比率</string>
+    <string name="duo_fit_fullscreen">この画面に合わせる · 内側比率と自然な回転</string>
+    <string name="duo_fit_stretch">引き伸ばして全画面</string>
+    <string name="duo_fit_detail">「この画面に合わせる」は内側パネルの解像度を本機の比率に合わせ（次回起動時に適用）、縦横を自然に回転し、内外画面を黒帯なしで全画面表示します。「引き伸ばして全画面」は元の解像度を保ったまま即座に全画面表示します。</string>
 </resources>

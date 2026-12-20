@@ -18,13 +18,52 @@ import android.view.Display;
  */
 final class DuoDisplay {
     static final int[] OUTER = {1398, 2034}, INNER = {2007, 2853};
-    static final String PREFS = "duo-display", CHOICE = "panel";
+    static final String PREFS = "duo-display", CHOICE = "panel", FIT = "fit";
     /** Settings' choice: follow the screen, or one panel always. */
     static final int AUTO = 0, ALWAYS_OUTER = 1, ALWAYS_INNER = 2;
+    /** Settings' screen fit mode: native Duo aspect, native inner resolution + full fill, or stretch fill. */
+    static final int FIT_NATIVE = 0, FIT_FULLSCREEN = 1, FIT_STRETCH = 2;
     /** The panels' widths in points, the measure the screen's smallest width is held against. */
     private static final int OUTER_POINTS = 466, INNER_POINTS = 669;
 
     private DuoDisplay() {}
+
+    static int fitMode(Context c) {
+        int mode = c.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getInt(FIT, FIT_NATIVE);
+        return mode >= FIT_NATIVE && mode <= FIT_STRETCH ? mode : FIT_NATIVE;
+    }
+
+    static boolean fillScreen(Context c) {
+        return fitMode(c) != FIT_NATIVE;
+    }
+
+    /**
+     * The inner panel size in pixels for iOS: Duo's native 2007 x 2853, or under FIT_FULLSCREEN
+     * scaled along the long side (aligned to 6 px = even @3x points) to match the unfolded
+     * Android screen's aspect ratio (e.g. 2007 x 2334 on a Galaxy Z Fold6 1856 x 2160).
+     */
+    static int[] innerSize(Context c) {
+        if (fitMode(c) != FIT_FULLSCREEN) return INNER;
+        float uw = 0f, uh = 0f;
+        if (onUnfoldedScreen(c)) {
+            float[] in = naturalInches(c);
+            if (in != null) {
+                uw = in[0];
+                uh = in[1];
+            }
+        }
+        if (!(uw > 0f) || !(uh > 0f)) {
+            android.content.SharedPreferences prefs = c.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+            uw = prefs.getFloat(UNFOLDED_WIDTH, 0f);
+            uh = prefs.getFloat(UNFOLDED_HEIGHT, 0f);
+        }
+        if (!(uw > 0f) || !(uh > 0f)) return INNER;
+        float shortSide = Math.min(uw, uh), longSide = Math.max(uw, uh);
+        int h = Math.round(INNER[0] * (longSide / shortSide) / 6f) * 6;
+        if (h < INNER[0]) h = INNER[0];
+        if (h > INNER[1]) h = INNER[1];
+        return h == INNER[1] ? INNER : new int[] {INNER[0], h};
+    }
 
     /** Whether iOS is to show the inner panel now: Settings' choice, or the screen in use's. */
     static boolean wantsInner(Context c) {
@@ -46,7 +85,7 @@ final class DuoDisplay {
 
     /** The panel iOS shows now. */
     static int[] shown(Context c) {
-        return wantsInner(c) ? INNER : OUTER;
+        return wantsInner(c) ? innerSize(c) : OUTER;
     }
 
     /**
@@ -68,6 +107,12 @@ final class DuoDisplay {
         }
         int book = DuoTurns.bookTurns(prefs.getFloat(UNFOLDED_WIDTH, 0f), prefs.getFloat(UNFOLDED_HEIGHT, 0f),
                 prefs.getFloat(FOLDED_LONG, 0f));
+        // On portrait-unfolded foldables (book == 0, e.g. Galaxy Z Fold6 1856 x 2160), full-screen
+        // mode aligns the inner panel's natural portrait/landscape orientation with the physical
+        // screen so portrait fills vertically (Dock at bottom) and landscape fills horizontally
+        // (Dock at right) without black bars.
+        if (fillScreen(c) && wantsInner(c) && unfolded && book == 0)
+            return screenTurns & 3;
         return DuoTurns.pictureTurns(screenTurns, wantsInner(c), unfolded, book);
     }
 

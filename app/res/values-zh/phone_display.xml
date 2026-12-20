@@ -20,4 +20,9 @@
     <string name="duo_panel_auto">跟随屏幕 · 折叠时用外屏，展开时用内屏</string>
     <string name="duo_panel_outer">外屏</string>
     <string name="duo_panel_inner">内屏</string>
+    <string name="duo_fit">屏幕适配</string>
+    <string name="duo_fit_native">原生比例</string>
+    <string name="duo_fit_fullscreen">适配本机满屏 · 内屏原生比例与自然旋转</string>
+    <string name="duo_fit_stretch">拉伸铺满</string>
+    <string name="duo_fit_detail">“适配本机满屏”按本机内屏长宽比自适应 iOS 内屏分辨率（下次启动生效），并按自然竖屏/横屏旋转，内外屏无黑边满屏显示。“拉伸铺满”保留 Duo 原生分辨率，立即将内外屏铺满显示。</string>
 </resources>

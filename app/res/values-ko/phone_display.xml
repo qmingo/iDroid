@@ -16,4 +16,9 @@
     <string name="duo_panel_auto">화면에 맞춤 · 접으면 바깥쪽, 펼치면 안쪽 패널</string>
     <string name="duo_panel_outer">바깥쪽 패널</string>
     <string name="duo_panel_inner">안쪽 패널</string>
+    <string name="duo_fit">화면 맞춤</string>
+    <string name="duo_fit_native">원본 비율</string>
+    <string name="duo_fit_fullscreen">이 화면에 맞춤 · 내부 비율 및 자연 회전</string>
+    <string name="duo_fit_stretch">늘려서 가득 채우기</string>
+    <string name="duo_fit_detail">\'이 화면에 맞춤\'은 안쪽 패널 해상도를 기기 비율에 맞추고(다음 부팅 시 적용) 세로/가로를 자연스럽게 회전하며 안팎 화면을 여백 없이 가득 채웁니다. \'늘려서 가득 채우기\'는 원본 해상도를 유지한 채 즉시 화면을 채웁니다.</string>
 </resources>

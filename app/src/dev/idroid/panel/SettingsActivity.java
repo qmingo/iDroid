@@ -1438,6 +1438,17 @@ public final class SettingsActivity extends Activity {
                     render();
                 });
             });
+            int fit = DuoDisplay.fitMode(this);
+            int[] fitLabels = {R.string.duo_fit_native, R.string.duo_fit_fullscreen, R.string.duo_fit_stretch};
+            row(screen, getString(R.string.duo_fit), getString(fitLabels[fit]), v -> {
+                String[] names = new String[fitLabels.length];
+                for (int i = 0; i < fitLabels.length; i++) names[i] = getString(fitLabels[i]);
+                ui.choose(getString(R.string.duo_fit), names, fit, which -> {
+                    prefs.edit().putInt(DuoDisplay.FIT, which).apply();
+                    render();
+                });
+            });
+            ui.footer(screen, getString(R.string.duo_fit_detail));
         }
         g = group(getString(R.string.panel_brightness));
         android.widget.SeekBar brightness = new android.widget.SeekBar(this);
