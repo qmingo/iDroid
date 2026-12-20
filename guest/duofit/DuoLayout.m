@@ -17,6 +17,7 @@
 //   dragging icons in the rightmost columns and Dock always hit their targets reliably.
 // - Supports live tuning via /private/var/idroid/duo-layout.conf without rebuilding the APK.
 
+static const NSUInteger kDuoOuterScreenType = 31;  // iPhone XX (D76, used by SBIconModel capacity)
 static const NSUInteger kDuoInnerScreenType = 32;  // iPhone XX (D77)
 static const CGFloat kNativeInnerLongPt = 951.0;
 
@@ -35,17 +36,17 @@ typedef struct {
 
 static DuoLayoutConf gConf = {
   .slots = 1,
-  .pcols = 4,
+  .pcols = 6,
   .prows = 6,
   .ptop = 54.0,
   .pleft = 28.0,
   .pbottom = 120.0,
   .pright = 28.0,
   .lcols = 6,
-  .lrows = 4,
-  .ltop = 56.0,
+  .lrows = 6,
+  .ltop = 46.0,
   .lleft = -12.0,
-  .lbottom = 64.0,
+  .lbottom = 72.0,
   .lright = -240.0,
   .dockCols = 1,
   .dockRows = 4,
@@ -226,7 +227,25 @@ static id hookedLayoutForIconLocation(id self, SEL _cmd, id location) {
       (unsigned long)pCols, (unsigned long)pRows, (unsigned long)lCols, (unsigned long)lRows,
       pIns.top, pIns.left, pIns.bottom, pIns.right, lIns.top, lIns.left, lIns.bottom, lIns.right]);
 
-  if (!narrow || screenType != kDuoInnerScreenType) return layout;
+  if (!narrow) return layout;
+
+  // st=31 (D76) is returned by _SBHScreenTypeForCurrentDevice() and governs SBIconModel's
+  // per-page grid capacity (outer screen itself uses st=17 on Fold6 390x958 pt). Raising
+  // st=31's root capacity to pcols x prows (6x6 = 36 slots) lets the inner screen accept
+  // drags into all 6x6 slots without snapping icons back to page 2.
+  if (screenType == kDuoOuterScreenType) {
+    if ([locStr isEqualToString:@"SBIconLocationRoot"] ||
+        [locStr isEqualToString:@"SBIconLocationRootWithWidgets"]) {
+      if (gConf.pcols > 0 && [cfg respondsToSelector:setPColsSel])
+        callSetUInt(cfg, setPColsSel, (NSUInteger)gConf.pcols);
+      if (gConf.prows > 0 && [cfg respondsToSelector:setPRowsSel])
+        callSetUInt(cfg, setPRowsSel, (NSUInteger)gConf.prows);
+      duoLog([NSString stringWithFormat:@"  -> st=31 model capacity %dx%d", gConf.pcols, gConf.prows]);
+    }
+    return layout;
+  }
+
+  if (screenType != kDuoInnerScreenType) return layout;
 
   if ([locStr isEqualToString:@"SBIconLocationRoot"] ||
       [locStr isEqualToString:@"SBIconLocationRootWithWidgets"]) {
@@ -245,6 +264,13 @@ static id hookedLayoutForIconLocation(id self, SEL _cmd, id location) {
       callSetInsets(cfg, setLInsSel, adj);
       duoLog([NSString stringWithFormat:@"  -> root p=%dx%d l=%dx%d lIns=(%.1f,%.1f,%.1f,%.1f)",
           gConf.pcols, gConf.prows, gConf.lcols, gConf.lrows, adj.top, adj.left, adj.bottom, adj.right]);
+    }
+  } else if ([locStr isEqualToString:@"SBIconLocationTodayView"]) {
+    if ([cfg respondsToSelector:setLInsSel]) {
+      UIEdgeInsets adj = UIEdgeInsetsMake(46.0, 24.0, 40.0, -180.0);
+      callSetInsets(cfg, setLInsSel, adj);
+      duoLog([NSString stringWithFormat:@"  -> todayView lIns=(%.1f,%.1f,%.1f,%.1f)",
+          adj.top, adj.left, adj.bottom, adj.right]);
     }
   } else if ([locStr isEqualToString:@"SBIconLocationDock"]) {
     if (gConf.dockCols > 0 && [cfg respondsToSelector:setLColsSel])
