@@ -769,6 +769,11 @@ final class Gpu {
         // Otherwise the press highlight turns a light button and its glyph white together.
         if (device.ios() && (a.probe == Probe.YES || a.probe == Probe.EXPERIMENTAL))
             Collections.addAll(o, "--system-env", "CA_VIBRANT_CLAMP_LIMIT=1");
+        // The Duo's device tree advertises supports-apt (ProMotion Adaptive Panel Timing) on
+        // disp0/dispsec; without hardware APT support QuartzCore falls back to a 60 Hz beat
+        // even with CA_HEARTBEAT_RATE=120. Disabling APT lets it pace at --refresh (120 Hz).
+        if (device == Device.DUO)
+            Collections.addAll(o, "--system-env", "CA_DISABLE_APT=1");
         String rbDisable = supportsRenderBoxGpu(a) ? "RB_DISABLE_GPU=0" : "RB_DISABLE_GPU=1";
         Collections.addAll(o, "--system-env", rbDisable,
                 "--system-env", "CA_DISABLE_COMPUTE_BLUR=1",
