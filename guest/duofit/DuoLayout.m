@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #import <Foundation/Foundation.h>
+#import <QuartzCore/QuartzCore.h>
 #import <UIKit/UIKit.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
@@ -37,11 +38,12 @@ typedef struct {
   double dockWidth;
   double dockBgTop, dockBgLeft, dockBgBottom, dockBgRight;
   double dockListTop, dockListLeft, dockListBottom, dockListRight;
+  double clipRight;
 } DuoLayoutConf;
 
 static DuoLayoutConf gConf = {
-  .iconScale = 0.76,
-  .widgetScale = 0.78,
+  .iconScale = 0.78,
+  .widgetScale = 0.80,
   .dockScale = 0.74,
   .ltop = 34.0,
   .lleft = 14.0,
@@ -53,27 +55,30 @@ static DuoLayoutConf gConf = {
   .tright = 14.0,
   .dockCols = 1,
   .dockRows = 4,
-  .dockTop = 10.0,
+  .dockTop = 135.0,
   .dockLeft = 8.0,
-  .dockBottom = 10.0,
+  .dockBottom = 270.0,
   .dockRight = 8.0,
   .dockWidth = 76.0,
   .dockBgTop = 6.0,
-  .dockBgLeft = 170.0,
+  .dockBgLeft = 150.0,
   .dockBgBottom = 12.0,
-  .dockBgRight = 110.0,
+  .dockBgRight = 240.0,
   .dockListTop = 0.0,
-  .dockListLeft = 10.0,
+  .dockListLeft = 0.0,
   .dockListBottom = 12.0,
-  .dockListRight = 10.0,
+  .dockListRight = 0.0,
+  .clipRight = 110.0,
 };
 
 static IMP gOrigLayoutForLocation = NULL;
 static IMP gOrigGridInfoForClassOrient = NULL;
 static IMP gOrigGridInfoForClass = NULL;
 static IMP gOrigRootLayoutSubviews = NULL;
+static IMP gOrigFolderScrollDidScroll = NULL;
 static const void *kAdjustedKey = &kAdjustedKey;
 static const void *kWidgetLoggedKey = &kWidgetLoggedKey;
+static const void *kScrollMaskKey = &kScrollMaskKey;
 
 static void duoLog(NSString *line) {
   static FILE *fp = NULL;
@@ -120,6 +125,7 @@ static void loadConf(void) {
     else if (strcmp(key, "dock_list_left") == 0) gConf.dockListLeft = val;
     else if (strcmp(key, "dock_list_bottom") == 0) gConf.dockListBottom = val;
     else if (strcmp(key, "dock_list_right") == 0) gConf.dockListRight = val;
+    else if (strcmp(key, "clip_right") == 0) gConf.clipRight = val;
   }
   fclose(fp);
 }
@@ -235,31 +241,60 @@ static DuoIconImageInfo hookedGridInfoForClass(id self, SEL _cmd, id gsc) {
   return maybeScaleWidgetInfo(self, gsc, info, "plain");
 }
 
+static void syncScrollMask(UIScrollView *sv, CGFloat viewWidth) {
+  CALayer *mask = objc_getAssociatedObject(sv, kScrollMaskKey);
+  if (!mask) return;
+  CGFloat visW = viewWidth - (CGFloat)gConf.clipRight;
+  if (visW < 200.0) visW = viewWidth;
+  CGRect sb = sv.bounds;
+  [CATransaction begin];
+  [CATransaction setDisableActions:YES];
+  mask.frame = CGRectMake(sb.origin.x, sb.origin.y, visW, sb.size.height);
+  [CATransaction commit];
+}
+
+static void hookedFolderScrollViewDidScroll(id self, SEL _cmd, id scrollView) {
+  if (gOrigFolderScrollDidScroll) {
+    ((void (*)(id, SEL, id))gOrigFolderScrollDidScroll)(self, _cmd, scrollView);
+  }
+  if (![scrollView isKindOfClass:[UIScrollView class]]) return;
+  UIScrollView *sv = (UIScrollView *)scrollView;
+  if (objc_getAssociatedObject(sv, kScrollMaskKey)) {
+    syncScrollMask(sv, sv.bounds.size.width);
+  }
+}
+
 static void hookedRootLayoutSubviews(id self, SEL _cmd) {
   if (gOrigRootLayoutSubviews) {
     ((void (*)(id, SEL))gOrigRootLayoutSubviews)(self, _cmd);
   }
-  UIView *v = (UIView *)self;
-  CGRect b = v.bounds;
-  if (b.size.width <= b.size.height || b.size.width < 700.0) return;
-  if (!innerIsShorterThanNative(NULL, NULL)) return;
-
   SEL svSel = sel_registerName("scrollView");
   if (![self respondsToSelector:svSel]) return;
   UIScrollView *sv = ((id (*)(id, SEL))objc_msgSend)(self, svSel);
   if (![sv isKindOfClass:[UIScrollView class]]) return;
 
-  static BOOL loggedSV = NO;
-  if (!loggedSV) {
-    loggedSV = YES;
-    duoLog([NSString stringWithFormat:@"  -> SBRootFolderView bounds=(%.1f,%.1f) sv.frame=(%.1f,%.1f,%.1f,%.1f) clips=%d",
-        b.size.width, b.size.height,
-        sv.frame.origin.x, sv.frame.origin.y, sv.frame.size.width, sv.frame.size.height,
-        (int)sv.clipsToBounds]);
+  UIView *v = (UIView *)self;
+  CGRect b = v.bounds;
+  BOOL shouldClip = (b.size.width > b.size.height && b.size.width >= 700.0 &&
+                     gConf.clipRight > 0.0 && innerIsShorterThanNative(NULL, NULL));
+  if (!shouldClip) {
+    if (objc_getAssociatedObject(sv, kScrollMaskKey)) {
+      sv.layer.mask = nil;
+      objc_setAssociatedObject(sv, kScrollMaskKey, nil, OBJC_ASSOCIATION_ASSIGN);
+    }
+    return;
   }
-  if (!sv.clipsToBounds) {
-    sv.clipsToBounds = YES;
+
+  CALayer *mask = objc_getAssociatedObject(sv, kScrollMaskKey);
+  if (!mask) {
+    mask = [CALayer layer];
+    mask.backgroundColor = [UIColor blackColor].CGColor;
+    objc_setAssociatedObject(sv, kScrollMaskKey, mask, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    sv.layer.mask = mask;
+    duoLog([NSString stringWithFormat:@"  -> SBRootFolderView installed scroll mask clipRight=%.1f (visW=%.1f)",
+        gConf.clipRight, b.size.width - gConf.clipRight]);
   }
+  syncScrollMask(sv, b.size.width);
 }
 
 static void adjustRootVisualConfig(id cfg, NSString *tag) {
@@ -397,9 +432,11 @@ __attribute__((constructor)) static void installDuoLayout(void) {
       (IMP)hookedGridInfoForClass, &gOrigGridInfoForClass, "dd}dd");
   hookMethodSafe(objc_lookUpClass("SBRootFolderView"),
       "layoutSubviews", (IMP)hookedRootLayoutSubviews, &gOrigRootLayoutSubviews, NULL);
+  hookMethodSafe(objc_lookUpClass("SBFolderView"),
+      "scrollViewDidScroll:", (IMP)hookedFolderScrollViewDidScroll, &gOrigFolderScrollDidScroll, NULL);
   duoLog([NSString stringWithFormat:
-      @"installed DuoLayout (4+4 icon=%.2f widget=%.2f dock=%.2f dockW=%.1f hooks=%d/%d/%d)",
-      gConf.iconScale, gConf.widgetScale, gConf.dockScale, gConf.dockWidth,
+      @"installed DuoLayout (4+4 icon=%.2f widget=%.2f dock=%.2f dockW=%.1f clipR=%.1f hooks=%d/%d/%d/%d)",
+      gConf.iconScale, gConf.widgetScale, gConf.dockScale, gConf.dockWidth, gConf.clipRight,
       gOrigGridInfoForClassOrient != NULL, gOrigGridInfoForClass != NULL,
-      gOrigRootLayoutSubviews != NULL]);
+      gOrigRootLayoutSubviews != NULL, gOrigFolderScrollDidScroll != NULL]);
 }

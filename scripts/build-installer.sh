@@ -68,7 +68,7 @@ codesign -f -s - "$O/idroid-sensors.dylib"
 # SpringBoard Home Screen layout adapter for iPhone Duo on non-native inner screen aspect ratios.
 xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=27.0 -Os -fobjc-arc -Wall -Werror \
   -dynamiclib -install_name /usr/libexec/idroid-duo-layout.dylib -framework Foundation \
-  -framework UIKit -framework CoreGraphics guest/duofit/DuoLayout.m -o "$O/idroid-duo-layout.dylib"
+  -framework UIKit -framework CoreGraphics -framework QuartzCore guest/duofit/DuoLayout.m -o "$O/idroid-duo-layout.dylib"
 codesign -f -s - "$O/idroid-duo-layout.dylib"
 
 # User-session input source for the Mac key bar.
