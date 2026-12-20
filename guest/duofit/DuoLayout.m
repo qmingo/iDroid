@@ -47,13 +47,13 @@ static DuoLayoutConf gConf = {
   .widgetScale = 0.80,
   .dockScale = 0.74,
   .ltop = 48.0,
-  .lleft = 42.0,
+  .lleft = 34.0,
   .lbottom = 66.0,
-  .lright = 14.0,
+  .lright = 30.0,
   .ttop = 48.0,
-  .tleft = 40.0,
+  .tleft = 34.0,
   .tbottom = 66.0,
-  .tright = 40.0,
+  .tright = 30.0,
   .dockCols = 1,
   .dockRows = 4,
   .dockTop = 10.0,
@@ -79,6 +79,7 @@ static IMP gOrigGridInfoForClass = NULL;
 static IMP gOrigRootLayoutSubviews = NULL;
 static IMP gOrigFolderScrollDidScroll = NULL;
 static IMP gOrigDockListLayoutSubviews = NULL;
+static IMP gOrigLibSearchLayout = NULL;
 static const void *kAdjustedKey = &kAdjustedKey;
 static const void *kWidgetLoggedKey = &kWidgetLoggedKey;
 static const void *kScrollMaskKey = &kScrollMaskKey;
@@ -273,17 +274,40 @@ static void centerPageControl(id folderView, CGSize rootSize) {
   if (![folderView respondsToSelector:pcSel]) return;
   UIView *pc = ((id (*)(id, SEL))objc_msgSend)(folderView, pcSel);
   if (![pc isKindOfClass:[UIView class]] || !pc.superview) return;
+  UIView *targetView = pc;
+  // PageControl lives inside a tight SBFolderScrollAccessoryView wrapper; move the wrapper itself.
+  if (pc.superview.superview && pc.superview.bounds.size.width < rootSize.width * 0.5) {
+    targetView = pc.superview;
+  }
   UIView *fv = (UIView *)folderView;
   CGPoint targetInRoot = CGPointMake((rootSize.width - (CGFloat)gConf.dockWidth) * 0.5, rootSize.height - 22.0);
-  CGPoint targetInSup = [pc.superview convertPoint:targetInRoot fromView:fv];
-  static BOOL loggedPC = NO;
-  if (!loggedPC) {
-    loggedPC = YES;
-    duoLog([NSString stringWithFormat:@"  -> pageControl orig=(%.1f,%.1f) targetInSup=(%.1f,%.1f) sup=%@",
-        pc.center.x, pc.center.y, targetInSup.x, targetInSup.y, NSStringFromClass([pc.superview class])]);
+  CGPoint targetInSup = [targetView.superview convertPoint:targetInRoot fromView:fv];
+  if (fabs(targetView.center.x - targetInSup.x) > 4.0) {
+    targetView.center = CGPointMake(targetInSup.x, targetView.center.y);
   }
-  if (fabs(pc.center.x - targetInSup.x) > 4.0) {
-    pc.center = CGPointMake(targetInSup.x, pc.center.y);
+}
+
+static void hookedLibSearchViewDidLayoutSubviews(id self, SEL _cmd) {
+  if (gOrigLibSearchLayout) {
+    ((void (*)(id, SEL))gOrigLibSearchLayout)(self, _cmd);
+  }
+  UIViewController *vc = (UIViewController *)self;
+  UIView *v = vc.view;
+  UIWindow *win = v.window;
+  if (!win || win.bounds.size.width <= win.bounds.size.height || win.bounds.size.width < 700.0) return;
+  if (!innerIsShorterThanNative(NULL, NULL)) return;
+  SEL sbSel = sel_registerName("searchBar");
+  if (![self respondsToSelector:sbSel]) return;
+  UIView *sb = ((id (*)(id, SEL))objc_msgSend)(self, sbSel);
+  if (![sb isKindOfClass:[UIView class]]) return;
+
+  CGRect f = sb.frame;
+  CGFloat targetW = floor(334.0 * gConf.widgetScale);
+  if (targetW < 220.0 || targetW > 320.0) return;
+  if (f.size.width > targetW + 10.0) {
+    // Keep right edge aligned with the 2-column App Library pods below.
+    CGFloat dx = f.size.width - targetW;
+    sb.frame = CGRectMake(f.origin.x + dx, f.origin.y, targetW, f.size.height);
   }
 }
 
@@ -560,10 +584,12 @@ __attribute__((constructor)) static void installDuoLayout(void) {
       "scrollViewDidScroll:", (IMP)hookedFolderScrollViewDidScroll, &gOrigFolderScrollDidScroll, NULL);
   hookMethodSafe(objc_lookUpClass("SBDockIconListView"),
       "layoutSubviews", (IMP)hookedDockListLayoutSubviews, &gOrigDockListLayoutSubviews, NULL);
+  hookMethodSafe(objc_lookUpClass("SBHLibrarySearchController"),
+      "viewDidLayoutSubviews", (IMP)hookedLibSearchViewDidLayoutSubviews, &gOrigLibSearchLayout, NULL);
   duoLog([NSString stringWithFormat:
-      @"installed DuoLayout (4+4 icon=%.2f widget=%.2f dock=%.2f dockW=%.1f clipR=%.1f hooks=%d/%d/%d/%d/%d)",
+      @"installed DuoLayout (4+4 icon=%.2f widget=%.2f dock=%.2f dockW=%.1f clipR=%.1f hooks=%d/%d/%d/%d/%d/%d)",
       gConf.iconScale, gConf.widgetScale, gConf.dockScale, gConf.dockWidth, gConf.clipRight,
       gOrigGridInfoForClassOrient != NULL, gOrigGridInfoForClass != NULL,
       gOrigRootLayoutSubviews != NULL, gOrigFolderScrollDidScroll != NULL,
-      gOrigDockListLayoutSubviews != NULL]);
+      gOrigDockListLayoutSubviews != NULL, gOrigLibSearchLayout != NULL]);
 }
