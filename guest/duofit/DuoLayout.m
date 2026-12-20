@@ -88,6 +88,7 @@ static IMP gOrigLibSearchLayout = NULL;
 static IMP gOrigSearchBarSetFrame = NULL;
 static IMP gOrigSearchBarSetBounds = NULL;
 static IMP gOrigSearchBarSetCenter = NULL;
+static IMP gOrigStatusBarLayoutSubviews = NULL;
 static const void *kAdjustedKey = &kAdjustedKey;
 static const void *kWidgetLoggedKey = &kWidgetLoggedKey;
 static const void *kScrollMaskKey = &kScrollMaskKey;
@@ -311,6 +312,53 @@ static void centerPageControl(id folderView, CGSize rootSize) {
 static CGFloat targetSearchBarWidth(void) {
   CGFloat w = floor(334.0 * gConf.widgetScale);
   return (w >= 220.0 && w <= 320.0) ? w : 260.0;
+}
+
+static void hookedStatusBarLayoutSubviews(id self, SEL _cmd) {
+  if (gOrigStatusBarLayoutSubviews) {
+    ((void (*)(id, SEL))gOrigStatusBarLayoutSubviews)(self, _cmd);
+  }
+  UIView *sb = (UIView *)self;
+  UIWindow *win = sb.window;
+  if (!win) return;
+  CGFloat ww = win.bounds.size.width;
+  CGFloat wh = win.bounds.size.height;
+  // Only adjust on narrow cover screen portrait (e.g. Fold6 outer 390x958 pt).
+  if (!(ww > 300.0 && ww < 450.0 && wh > 700.0)) return;
+
+  CGRect f = sb.frame;
+  static BOOL loggedOuterSB = NO;
+  if (!loggedOuterSB && f.size.width > 50.0) {
+    loggedOuterSB = YES;
+    NSString *vpName = @"?";
+    SEL vpSel = sel_registerName("visualProvider");
+    if ([sb respondsToSelector:vpSel]) {
+      id vp = ((id (*)(id, SEL))objc_msgSend)(sb, vpSel);
+      if (vp) vpName = NSStringFromClass([vp class]);
+    }
+    NSMutableArray<NSString *> *subs = [NSMutableArray array];
+    for (UIView *sub in sb.subviews) {
+      if (sub.hidden || sub.alpha < 0.01) continue;
+      [subs addObject:[NSString stringWithFormat:@"%@(%.0f,%.0f,%.0fx%.0f)",
+          NSStringFromClass([sub class]),
+          sub.frame.origin.x, sub.frame.origin.y, sub.frame.size.width, sub.frame.size.height]];
+    }
+    duoLog([NSString stringWithFormat:@"  -> outer _UIStatusBar win=%.0fx%.0f frame=(%.1f,%.1f,%.1f,%.1f) vp=%@ subs=[%@]",
+        ww, wh, f.origin.x, f.origin.y, f.size.width, f.size.height, vpName,
+        [subs componentsJoinedByString:@", "]]);
+  }
+  // If status bar was laid out wider than the 390pt cover screen (or shifted right),
+  // clamp it cleanly into [0..ww] so trailing Wi-Fi and battery icons remain visible.
+  if (f.size.width > ww + 4.0 || fabs(f.origin.x) > 4.0) {
+    sb.frame = CGRectMake(0.0, f.origin.y, ww, f.size.height);
+  }
+  // Also ensure its container subview (e.g. foregroundView) is clamped to ww.
+  for (UIView *sub in sb.subviews) {
+    CGRect sf = sub.frame;
+    if (sf.size.width > ww + 4.0 || sf.origin.x > 4.0) {
+      sub.frame = CGRectMake(0.0, sf.origin.y, ww, sf.size.height);
+    }
+  }
 }
 
 static void hookedSearchBarSetCenter(id self, SEL _cmd, CGPoint c) {
@@ -715,11 +763,14 @@ __attribute__((constructor)) static void installDuoLayout(void) {
   hookMethodSafe(searchFieldCls, "setFrame:", (IMP)hookedSearchBarSetFrame, &gOrigSearchBarSetFrame, NULL);
   hookMethodSafe(searchFieldCls, "setBounds:", (IMP)hookedSearchBarSetBounds, &gOrigSearchBarSetBounds, NULL);
   hookMethodSafe(searchFieldCls, "setCenter:", (IMP)hookedSearchBarSetCenter, &gOrigSearchBarSetCenter, NULL);
+  hookMethodSafe(objc_lookUpClass("_UIStatusBar"),
+      "layoutSubviews", (IMP)hookedStatusBarLayoutSubviews, &gOrigStatusBarLayoutSubviews, NULL);
   duoLog([NSString stringWithFormat:
-      @"installed DuoLayout (4+4 icon=%.2f widget=%.2f dock=%.2f dockW=%.1f clipR=%.1f hooks=%d/%d/%d/%d/%d/%d/%d/%d)",
+      @"installed DuoLayout (4+4 icon=%.2f widget=%.2f dock=%.2f dockW=%.1f clipR=%.1f hooks=%d/%d/%d/%d/%d/%d/%d/%d/%d)",
       gConf.iconScale, gConf.widgetScale, gConf.dockScale, gConf.dockWidth, gConf.clipRight,
       gOrigGridInfoForClassOrient != NULL, gOrigGridInfoForClass != NULL,
       gOrigRootLayoutSubviews != NULL, gOrigFolderScrollDidScroll != NULL,
       gOrigDockListLayoutSubviews != NULL, gOrigLibSearchLayout != NULL,
-      gOrigSearchBarSetFrame != NULL, gOrigSearchBarSetBounds != NULL]);
+      gOrigSearchBarSetFrame != NULL, gOrigSearchBarSetBounds != NULL,
+      gOrigStatusBarLayoutSubviews != NULL]);
 }
