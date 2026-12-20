@@ -64,7 +64,6 @@ static IMP gOrigMaxSlots = NULL;
 static IMP gOrigMaxSlotsCurrent = NULL;
 static IMP gOrigRootPageWidth = NULL;
 static IMP gOrigFrameForIconList = NULL;
-static IMP gOrigListLayoutSubviews = NULL;
 static const void *kAdjustedKey = &kAdjustedKey;
 
 static void duoLog(NSString *line) {
@@ -203,30 +202,6 @@ static CGRect hookedFrameForIconList(UIView *self, SEL _cmd, NSUInteger index) {
     }
   }
   return f;
-}
-
-static void hookedListLayoutSubviews(UIView *self, SEL _cmd) {
-  ((void (*)(id, SEL))gOrigListLayoutSubviews)(self, _cmd);
-  static BOOL loggedDock = NO;
-  if (loggedDock) return;
-  SEL locSel = sel_registerName("iconLocation");
-  NSString *loc = [self respondsToSelector:locSel]
-      ? ((id (*)(id, SEL))objc_msgSend)(self, locSel)
-      : nil;
-  if ([loc isKindOfClass:[NSString class]] && [loc isEqualToString:@"SBIconLocationDock"] &&
-      self.bounds.size.height > 200.0) {
-    loggedDock = YES;
-    UIView *sup = self.superview;
-    UIView *sup2 = sup ? sup.superview : nil;
-    duoLog([NSString stringWithFormat:@"DOCK list=(%.1f,%.1f,%.1f,%.1f) sup=%s(%.1f,%.1f,%.1f,%.1f) sup2=%s(%.1f,%.1f,%.1f,%.1f)",
-        self.frame.origin.x, self.frame.origin.y, self.frame.size.width, self.frame.size.height,
-        sup ? object_getClassName(sup) : "nil",
-        sup ? sup.frame.origin.x : 0, sup ? sup.frame.origin.y : 0,
-        sup ? sup.frame.size.width : 0, sup ? sup.frame.size.height : 0,
-        sup2 ? object_getClassName(sup2) : "nil",
-        sup2 ? sup2.frame.origin.x : 0, sup2 ? sup2.frame.origin.y : 0,
-        sup2 ? sup2.frame.size.width : 0, sup2 ? sup2.frame.size.height : 0]);
-  }
 }
 
 static BOOL hookedPointInside(UIView *self, SEL _cmd, CGPoint point, UIEvent *event) {
@@ -377,9 +352,13 @@ static uint32_t hookedGridSize(id self, SEL _cmd) {
 static void hookMethod(const char *clsName, const char *selName, IMP replacement, IMP *outOrig) {
   Class cls = objc_lookUpClass(clsName);
   if (!cls) return;
-  Method m = class_getInstanceMethod(cls, sel_registerName(selName));
+  SEL sel = sel_registerName(selName);
+  Method m = class_getInstanceMethod(cls, sel);
   if (!m) return;
-  IMP orig = method_setImplementation(m, replacement);
+  IMP orig = method_getImplementation(m);
+  if (!class_addMethod(cls, sel, replacement, method_getTypeEncoding(m))) {
+    orig = method_setImplementation(m, replacement);
+  }
   if (outOrig) *outOrig = orig;
   duoLog([NSString stringWithFormat:@"hooked -[%s %s]", clsName, selName]);
 }
@@ -432,8 +411,6 @@ __attribute__((constructor)) static void installDuoLayout(void) {
              (IMP)hookedRootPageWidth, &gOrigRootPageWidth);
   hookMethod("SBFolderView", "_frameForIconListAtIndex:",
              (IMP)hookedFrameForIconList, &gOrigFrameForIconList);
-  hookMethod("SBIconListView", "layoutSubviews",
-             (IMP)hookedListLayoutSubviews, &gOrigListLayoutSubviews);
   hookIconListHitTest();
   hookIconListModelGridSize();
   duoLog([NSString stringWithFormat:@"installed DuoLayout (full-width single-slot, root=%dx%d lIns=(%.0f,%.0f,%.0f,%.0f))",
