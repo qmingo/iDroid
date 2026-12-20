@@ -45,12 +45,12 @@ typedef struct {
 
 static DuoLayoutConf gConf = {
   .iconScale = 0.78,
-  .widgetScale = 0.80,
+  .widgetScale = 0.78,
   .dockScale = 0.74,
   .ltop = 48.0,
-  .lleft = 38.0,
+  .lleft = 52.0,
   .lbottom = 66.0,
-  .lright = 26.0,
+  .lright = 12.0,
   .ttop = 48.0,
   .tleft = 36.0,
   .tbottom = 66.0,
