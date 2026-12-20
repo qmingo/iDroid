@@ -568,8 +568,9 @@ final class Kernel {
 
     /** Finish a requested restart even if its activity goes away while the guest stops. */
     static synchronized void restartPhone(Context c) {
-        if (Device.current(c) != Device.PHONE || !hasFirmware(c)) return;
-        switchTo(c, Device.PHONE);
+        Device d = Device.current(c);
+        if (!d.iphone() || !hasFirmware(c)) return;
+        switchTo(c, d);
         boot(c);
     }
 

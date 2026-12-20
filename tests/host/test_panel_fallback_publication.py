@@ -43,6 +43,7 @@ public class PanelFrames {
  int getWidth(){return 1;} int getHeight(){return 1;}
  void layoutScreen(int w,int h){}
  void draw(){synchronized(drawLock) {}}
+ boolean keptAside(int w,int h,ByteBuffer p){return false;}  // PanelView's: an iPhone Duo's other panel
  __METHODS__
  static void waitFor(CountDownLatch l) {
   try {if(!l.await(2,TimeUnit.SECONDS)) throw new AssertionError("fixture deadline");}

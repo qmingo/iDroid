@@ -31,7 +31,8 @@ import android.view.WindowManager;
  */
 final class MotionSensors implements SensorEventListener {
     static final int ACCELEROMETER = 1, GYRO = 2, MAGNETOMETER = 3, DEVICE_MOTION = 4,
-            ORIENTATION = PanelOutbox.ORIENTATION, AMBIENT_LIGHT = PanelOutbox.AMBIENT_LIGHT;
+            ORIENTATION = PanelOutbox.ORIENTATION, AMBIENT_LIGHT = PanelOutbox.AMBIENT_LIGHT,
+            HINGE = PanelOutbox.HINGE;
     // 200 Hz: faster needs HIGH_SAMPLING_RATE_SENSORS (Android 12), and iOS asks 100 at most.
     private static final int FASTEST_US = 5000;
     private static final float G = SensorManager.GRAVITY_EARTH;

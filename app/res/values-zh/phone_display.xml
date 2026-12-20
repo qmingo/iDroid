@@ -16,4 +16,8 @@
     <string name="settings_dynamic_island_activities">有实时活动时显示</string>
     <string name="settings_dynamic_island_always">始终显示</string>
     <string name="settings_dynamic_island_detail">由 iOS 自己显示灵动岛，取代 iPhone 14 的刘海，大小随界面大小而定。“有实时活动时显示”只在有实时活动时出现；“始终显示”在空闲时也显示药丸，与 iPhone 一致。下次在 iPhone 上启动时生效。</string>
+    <string name="duo_panel">屏幕</string>
+    <string name="duo_panel_auto">跟随屏幕 · 折叠时用外屏，展开时用内屏</string>
+    <string name="duo_panel_outer">外屏</string>
+    <string name="duo_panel_inner">内屏</string>
 </resources>

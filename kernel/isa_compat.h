@@ -18,6 +18,10 @@ void set_pacga_stubs(bool on);
 void set_soft_pacga(bool on);
 bool pacga_stubs();
 bool emulate(ucontext_t* uc);
+// Whether the firmware's code is arm64e_x1's (an iPhone Duo's): its Armv9.5 instructions get their
+// plain forms as their pages first trap, or are done in software. Set where the shared cache is
+// mapped, from its main file's name.
+void set_x1(bool x1);
 
 // Code outside the shared cache: an image whose header was mapped at `header` with the `len` bytes
 // of its file after it, executable and private to this process. Its pages lose the instructions

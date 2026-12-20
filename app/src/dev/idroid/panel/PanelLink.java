@@ -119,7 +119,7 @@ final class PanelLink {
         this.path = path;
         started = true;
         sensors = new MotionSensors(context, this);
-        sensors.setDisplayQuarterTurns(displayQuarterTurns);
+        sensors.setDisplayQuarterTurns(told(displayQuarterTurns));
         reader = new Thread(this::readLoop, "panel-link-in");
         writer = new Thread(this::writeLoop, "panel-link-out");
         reader.start();
@@ -138,6 +138,7 @@ final class PanelLink {
     }
 
     void stop() {
+        main.removeCallbacks(tellTurns);
         HostSocket s;
         Thread r, w;
         MotionSensors ms;
@@ -193,9 +194,33 @@ final class PanelLink {
     /** Syncs iOS's device orientation sensor with Android's display rotation (0..3). */
     void setDisplayQuarterTurns(int quarterTurns) {
         displayQuarterTurns = quarterTurns & 3;
+        if (Device.current(context) == Device.DUO) {
+            // An iPhone Duo's turn goes with the screen in use: as the foldable moves to the other
+            // screen, the display's rotation and the screen in use change one after the other,
+            // and between them a turn neither screen is at. The turn is told once both settle.
+            main.removeCallbacks(tellTurns);
+            main.postDelayed(tellTurns, TURNS_SETTLE_MS);
+            return;
+        }
+        tellTurns.run();
+    }
+
+    private static final long TURNS_SETTLE_MS = 150;
+    private final android.os.Handler main = new android.os.Handler(android.os.Looper.getMainLooper());
+    private final Runnable tellTurns = () -> {
         MotionSensors ms;
         synchronized (this) { ms = sensors; }
-        if (ms != null) ms.setDisplayQuarterTurns(displayQuarterTurns);
+        if (ms != null) ms.setDisplayQuarterTurns(told(displayQuarterTurns));
+    };
+
+    /** The device's turn iOS is told for the screen's: an iPhone Duo's panels are not both upright (DuoDisplay). */
+    private int told(int quarterTurns) {
+        return Device.current(context) == Device.DUO ? DuoDisplay.deviceTurns(context, quarterTurns) : quarterTurns;
+    }
+
+    /** Tells iOS the device's turn again, where the screen's means another now (an iPhone Duo opened or closed). */
+    void retellQuarterTurns() {
+        setDisplayQuarterTurns(displayQuarterTurns);
     }
 
     /** Re-emits the current display orientation once iOS's Home Screen is up. */
@@ -216,6 +241,25 @@ final class PanelLink {
         if (!running || socket == null) return;
         if (outbox.isEmpty()) notifyAll();
         outbox.reading(nanos, sensor, x, y, z);
+    }
+
+    private volatile float hingeDegrees = -1;  // what the hinge was last said to be; -1: nothing
+    private volatile boolean hingeInner;       // and the screen in use with it
+
+    /**
+     * How far an iPhone Duo's hinge is open (0 shut, 180 flat), and the screen in use (`inner`:
+     * the unfolded one), the panel iOS is to end on: said now and to each new server.
+     */
+    void hinge(float degrees, boolean inner) {
+        if (degrees == hingeDegrees && inner == hingeInner) return;
+        hingeDegrees = degrees;
+        hingeInner = inner;
+        sendHinge();
+    }
+
+    private void sendHinge() {
+        float degrees = hingeDegrees;
+        if (degrees >= 0) sensor(System.nanoTime(), MotionSensors.HINGE, degrees, hingeInner ? 2 : 1, 0);
     }
 
     /** Device motion: attitude x, y, z, w, rotation rate, user acceleration (hostlink.h). */
@@ -427,6 +471,7 @@ final class PanelLink {
                 sensors.seedHostOrientation();
                 keyboard.connected();
                 gamepad.connected(this);
+                sendHinge();
                 listener.onConnection(this, connection);
                 notified = true;
                 DataInputStream in = new DataInputStream(s.getInputStream());

@@ -25,9 +25,9 @@
 //     whatever the last frame was; the rate, in Hz, is how often iOS draws at most, which
 //     is what the client's screen should refresh at: 0 from a server that does not say);
 //   a motion sensor's rate: u32 'IDSR', u32 sensor (1 accelerometer, 2 gyro, 3 magnetometer,
-//     4 device motion, 5 orientation, 6 ambient light), u32 microseconds between samples,
-//     0: none (sensor off), u32 0. Sent when it changes and, for the sensors that are on, to
-//     a client that connects.
+//     4 device motion, 5 orientation, 6 ambient light, 7 hinge), u32 microseconds between
+//     samples, 0: none (sensor off), u32 0. Sent when it changes and, for the sensors that are
+//     on, to a client that connects.
 //   a hardware cursor image: u32 'IDCB', u32 width, u32 height, u32 sequence, then
 //     width * height * 4 bytes of RGBA8888 (sent when the cursor pixels change);
 //   a hardware cursor position: u32 'IDCP', u32 (x_i16 | y_i16 << 16),
@@ -78,6 +78,9 @@
 //     is held, as UIDeviceOrientation numbers it (1 portrait, 2 upside down, 3 landscape with
 //     the top to the left, 4 to the right, 5 face up, 6 face down), sent when it changes.
 //     Ambient light: CIE X, Y, Z with Y in lux;
+//     Hinge (a foldable's, for an iPhone Duo's angle service): x is how far it is open, in
+//     degrees (0 shut, 180 flat), y the screen in use (1 the folded one, 2 the unfolded one,
+//     0 not said), sent when either changes whether iOS asked or not;
 //   a device motion sample, 48 bytes: u32 'IDDM', f32 attitude (a quaternion x, y, z, w, from
 //     a reference frame with z vertical to the device's axes), f32 rotation rate x, y, z
 //     (radians a second, without the gyro's bias), f32 user acceleration x, y, z (g, without
@@ -140,9 +143,10 @@ extern int g_refresh_hz;  // --refresh: the panel's refresh rate
 // The host's sensors, by their number in 'IDSR' and 'IDSN'. The ambient light sensor's samples
 // are the light's CIE XYZ, Y in lux.
 enum Sensor : int {
-  kAccelerometer = 1, kGyro = 2, kMagnetometer = 3, kDeviceMotion = 4, kOrientation = 5, kAmbientLight = 6
+  kAccelerometer = 1, kGyro = 2, kMagnetometer = 3, kDeviceMotion = 4, kOrientation = 5, kAmbientLight = 6,
+  kHinge = 7
 };
-inline constexpr int kSensors = 6;
+inline constexpr int kSensors = 7;
 
 inline constexpr unsigned kKeyboards = 8;
 inline constexpr unsigned kMice = 8;
@@ -253,6 +257,7 @@ struct Picture {
   uint32_t width, height;
   uint64_t bytes_per_row;
   bool rgba16f;
+  bool bgr10xr = false;  // 10-bit extended-range BGR in 32 bits (MTLPixelFormatBGR10_XR)
 };
 inline constexpr int kMaxFps = 60;
 // Nominal-deadline scanout pacer: advances `next_scan_us` by the full refresh period while

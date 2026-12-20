@@ -88,6 +88,42 @@ func TestPlainPauth(t *testing.T) {
 	}
 }
 
+// Encodings from the assembler (clang -march=armv9.5-a+pauth-lr+cpa).
+func TestPlainPcPauthAndCpa(t *testing.T) {
+	for _, c := range []struct {
+		name     string
+		f        func(uint32) uint32
+		in, want uint32
+	}{
+		{"pacibsppc -> pacibsp", plainPcPauth, 0xDAC1A7FE, 0xD503237F},
+		{"paciasppc -> paciasp", plainPcPauth, 0xDAC1A3FE, 0xD503233F},
+		{"pacnbibsppc -> pacibsp", plainPcPauth, 0xDAC187FE, 0xD503237F},
+		{"pacib171615 -> pacib1716", plainPcPauth, 0xDAC18FFE, 0xD503215F},
+		{"autia171615 -> autia1716", plainPcPauth, 0xDAC1BBFE, 0xD503219F},
+		{"autiasppc . -> autiasp", plainPcPauth, 0xF380001F, 0xD50323BF},
+		{"autibsppc label -> autibsp", plainPcPauth, 0xF3A0045F, 0xD50323FF},
+		{"autibsppcr x7 -> autibsp", plainPcPauth, 0xDAC194FE, 0xD50323FF},
+		{"retabsppc label -> ret", plainPcPauth, 0x5520039F, insnRet},
+		{"retabsppcr x9 -> ret", plainPcPauth, 0xD65F0FE9, insnRet},
+		{"pacibsp: left", plainPcPauth, 0xD503237F, 0},
+		{"retab: plainPauth's", plainPcPauth, insnRetab, 0},
+		{"pacia x9, x13: not this one's", plainPcPauth, 0xDAC101A9, 0},
+		{"addpt x1, x2, x3, lsl #2 -> add uxtx", plainCpa, 0x9A032841, 0x8B236841},
+		{"addpt sp, sp, x3 -> add sp, sp, x3", plainCpa, 0x9A0323FF, 0x8B2363FF},
+		{"subpt x9, x20, x13, lsl #3 -> sub uxtx", plainCpa, 0xDA0D2E89, 0xCB2D6E89},
+		{"addpt x9, x8, x20, lsl #6 -> add lsl", plainCpa, 0x9A143909, 0x8B141909},
+		{"addpt sp, x8, x20, lsl #6: no ADD takes it", plainCpa, 0x9A14391F, 0},
+		{"maddpt -> madd", plainCpa, 0x9B631041, 0x9B031041},
+		{"msubpt -> msub", plainCpa, 0x9B639041, 0x9B039041},
+		{"madd: left", plainCpa, 0x9B031041, 0},
+		{"adc x1, x2, x3: left", plainCpa, 0x9A030041, 0},
+	} {
+		if got := c.f(c.in); got != c.want {
+			t.Errorf("%s: %#08x -> %#08x, want %#08x", c.name, c.in, got, c.want)
+		}
+	}
+}
+
 // One image in an executable mapping, named name (LC_ID_DYLIB): a retab and a pacia in its
 // __text, data that looks like a pacia in its __const.
 func pauthImage(name string) ([]byte, mapping) {
@@ -991,7 +1027,14 @@ func TestPacgaByCore(t *testing.T) {
 
 // Where the cores do not agree on PACGA, a cache that has it is rewritten before a boot, once, in
 // the images that have it, and nothing else is looked at. Where they agree it stays.
+// An iPhone Duo's cache (arm64e_x1) is refreshed as a phone's is.
 func TestRefreshSoftPacga(t *testing.T) {
+	for _, base := range []string{"dyld_shared_cache_arm64e", "dyld_shared_cache_arm64e_x1"} {
+		t.Run(base, func(t *testing.T) { testRefreshSoftPacga(t, base) })
+	}
+}
+
+func testRefreshSoftPacga(t *testing.T, base string) {
 	const pacgaInsn, udfInsn = 0x9AC23020, 0x8820
 	agree := func() []coreCode { return []coreCode{{0, 1 << 32, false}, {1, 1 << 32, false}} }
 	differ := func() []coreCode { return []coreCode{{0, 1 << 32, false}, {1, 2 << 32, false}} }
@@ -1027,7 +1070,7 @@ func TestRefreshSoftPacga(t *testing.T) {
 		}
 		return b
 	}
-	main := file("dyld_shared_cache_arm64e", "/usr/lib/libother.dylib")
+	main := file(base, "/usr/lib/libother.dylib")
 	_, m := pauthImage("")
 	put(main, 0x1C0, 0x300) // imagesOffset, imagesCount
 	put(main, 0x1C4, 2)
@@ -1039,10 +1082,10 @@ func TestRefreshSoftPacga(t *testing.T) {
 	put(main, 0x338, 0x440)
 	copy(main[0x440:], pacgaImages[0]+"\x00")
 	binary.LittleEndian.PutUint64(main[0x200:], m.addr+other)
-	if err := os.WriteFile(filepath.Join(dir, "dyld_shared_cache_arm64e"), main, 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, base), main, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	file("dyld_shared_cache_arm64e.01", pacgaImages[0])
+	file(base+".01", pacgaImages[0])
 
 	at := func(name string, off uint64) uint32 {
 		b, err := os.ReadFile(filepath.Join(dir, name))
@@ -1055,7 +1098,7 @@ func TestRefreshSoftPacga(t *testing.T) {
 		if err := refreshSoftPacga(root, cores); err != nil {
 			t.Fatal(err)
 		}
-		if got := at("dyld_shared_cache_arm64e.01", 0x1000); got != pacgaInsn {
+		if got := at(base+".01", 0x1000); got != pacgaInsn {
 			t.Errorf("libobjc's PACGA is %#08x though no cores differ", got)
 		}
 		if _, err := os.Stat(stamp); !os.IsNotExist(err) {
@@ -1065,24 +1108,24 @@ func TestRefreshSoftPacga(t *testing.T) {
 	if err := refreshSoftPacga(root, differ); err != nil {
 		t.Fatal(err)
 	}
-	if got := at("dyld_shared_cache_arm64e.01", 0x1000); got != udfInsn {
+	if got := at(base+".01", 0x1000); got != udfInsn {
 		t.Errorf("libobjc's PACGA is %#08x, want %#08x", got, udfInsn)
 	}
-	if got := at("dyld_shared_cache_arm64e.01", 0x2000); got != pacgaInsn {
+	if got := at(base+".01", 0x2000); got != pacgaInsn {
 		t.Errorf("libobjc's data changed: %#08x", got)
 	}
-	if got := at("dyld_shared_cache_arm64e", 0x1000); got != pacgaInsn {
+	if got := at(base, 0x1000); got != pacgaInsn {
 		t.Errorf("an image not listed changed: %#08x", got)
 	}
 	if b, err := os.ReadFile(stamp); err != nil || string(b) != softPacgaVersion {
 		t.Fatalf("stamp %q, %v", b, err)
 	}
 	// Stamped: not done again.
-	file("dyld_shared_cache_arm64e.01", pacgaImages[0])
+	file(base+".01", pacgaImages[0])
 	if err := refreshSoftPacga(root, differ); err != nil {
 		t.Fatal(err)
 	}
-	if got := at("dyld_shared_cache_arm64e.01", 0x1000); got != pacgaInsn {
+	if got := at(base+".01", 0x1000); got != pacgaInsn {
 		t.Errorf("done again though stamped: %#08x", got)
 	}
 }
@@ -1144,5 +1187,35 @@ func TestRefreshSoftPacgaMacOS(t *testing.T) {
 	stamp := filepath.Join(root, "System/Library/Caches/idroid/soft-pacga.version")
 	if sb, err := os.ReadFile(stamp); err != nil || string(sb) != softPacgaVersion {
 		t.Fatalf("stamp %q, %v", sb, err)
+	}
+}
+
+// A cache prepared anew (cache -from into a prepared directory) gets islands of its own: the
+// file of the ones made for the files it replaces goes with them.
+func TestCloneCacheDropsIslands(t *testing.T) {
+	src, dir := t.TempDir(), t.TempDir()
+	for _, name := range []string{"dyld_shared_cache_arm64e_x1", "dyld_shared_cache_arm64e_x1.01"} {
+		if err := os.WriteFile(filepath.Join(src, name), []byte("new "+name), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("old "+name), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, islandFile), []byte("old islands"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := cloneCache(src, dir); err != nil {
+		t.Fatal(err)
+	}
+	if fileExists(filepath.Join(dir, islandFile)) {
+		t.Error("the islands of the replaced cache are still there")
+	}
+	if b, err := os.ReadFile(filepath.Join(dir, "dyld_shared_cache_arm64e_x1.01")); err != nil || string(b) != "new dyld_shared_cache_arm64e_x1.01" {
+		t.Errorf("subcache = %q, %v; want the new one", b, err)
+	}
+	// And again, with no islands there: nothing to remove is no error.
+	if err := cloneCache(src, dir); err != nil {
+		t.Fatal(err)
 	}
 }

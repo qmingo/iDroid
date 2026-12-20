@@ -3,7 +3,10 @@
 // The plain forms ikernel writes over the instructions a processor lacks, and the sections of an
 // image it looks for them in (kernel/plain_forms.h). The cases are those of
 // tools/fwprep/cache_test.go: the two must do the same to the same instruction.
+#include <sys/mman.h>
+
 #include <cstdio>
+#include <cstdlib>
 #include <vector>
 
 #include "../../kernel/plain_forms.h"
@@ -69,6 +72,35 @@ constexpr Case kCntpct[] = {
     {"mrs x0, cntfrq_el0: left", 0xd53be000u, 0},
 };
 
+// arm64e_x1's Armv9.5 forms (an iPhone Duo's firmware), as TestPlainPcPauthAndCpa has them.
+constexpr Case kX1[] = {
+    {"pacibsppc -> pacibsp", 0xdac1a7feu, 0xd503237fu},
+    {"paciasppc -> paciasp", 0xdac1a3feu, 0xd503233fu},
+    {"pacnbibsppc -> pacibsp", 0xdac187feu, 0xd503237fu},
+    {"pacib171615 -> pacib1716", 0xdac18ffeu, 0xd503215fu},
+    {"autia171615 -> autia1716", 0xdac1bbfeu, 0xd503219fu},
+    {"autiasppc . -> autiasp", 0xf380001fu, 0xd50323bfu},
+    {"autibsppc label -> autibsp", 0xf3a0045fu, 0xd50323ffu},
+    {"autibsppcr x7 -> autibsp", 0xdac194feu, 0xd50323ffu},
+    {"retabsppc label -> retab", 0x5520039fu, 0xd65f0fffu},
+    {"retaasppcr x9 -> retaa", 0xd65f0be9u, 0xd65f0bffu},
+    {"addpt x1, x2, x3, lsl #2 -> add uxtx", 0x9a032841u, 0x8b236841u},
+    {"addpt sp, sp, x3 -> add sp, sp, x3", 0x9a0323ffu, 0x8b2363ffu},
+    {"subpt x9, x20, x13, lsl #3 -> sub uxtx", 0xda0d2e89u, 0xcb2d6e89u},
+    {"addpt x9, x8, x20, lsl #6 -> add lsl", 0x9a143909u, 0x8b141909u},
+    {"addpt sp, x8, x20, lsl #6: no ADD takes it", 0x9a14391fu, 0u},
+    {"maddpt -> madd", 0x9b631041u, 0x9b031041u},
+    {"msubpt -> msub", 0x9b639041u, 0x9b039041u},
+    {"ctz x1, x2: left (done in software)", 0xdac01841u, 0u},
+};
+
+// Without PAuth as well, a PAuth_LR return goes on to RET.
+constexpr Case kX1NoPauth[] = {
+    {"retabsppc label -> ret", 0x5520039fu, 0xd65f03c0u},
+    {"retabsppcr x9 -> ret", 0xd65f0fe9u, 0xd65f03c0u},
+    {"pacibsppc -> pacibsp (a NOP there)", 0xdac1a7feu, 0xd503237fu},
+};
+
 template <size_t N>
 void test_cases(const char* what, const Case (&cases)[N], Lacks lacks) {
   bool right = true, known = true, none = true;
@@ -78,7 +110,10 @@ void test_cases(const char* what, const Case (&cases)[N], Lacks lacks) {
       printf("  %s: %#010x -> %#010x, want %#010x\n", c.name, c.in, got, c.want);
       right = false;
     }
-    if (got && (!is_plain(got) || is_plain(c.in) || plain_form(got, lacks))) known = false;
+    if (got && (!is_plain(got, lacks) || is_plain(c.in, lacks) || plain_form(got, lacks))) {
+      printf("  %s: %#010x -> %#010x is not known as plain, or is again rewritten\n", c.name, c.in, got);
+      known = false;
+    }
     if (plain_form(c.in, {})) none = false;
   }
   printf("%s:\n", what);
@@ -183,15 +218,106 @@ void test_ranges() {
         "forgetting a partial instruction splits its range at word boundaries");
 }
 
+#if defined(__aarch64__)
+// What a CSSC instruction gives, from the Arm ARM's pseudocode.
+uint64_t cssc_ref(uint32_t w, const uint64_t* x) {
+  const bool wide = w >> 31;
+  const uint64_t mask = wide ? ~0ull : 0xffffffffull, n = x[(w >> 5) & 31] & mask;
+  const auto sx = [&](uint64_t v) { return wide ? static_cast<int64_t>(v) : static_cast<int64_t>(static_cast<int32_t>(v)); };
+  switch (cssc_kind(w)) {
+    case kCtz: return n ? __builtin_ctzll(n) : (wide ? 64 : 32);
+    case kCnt: return __builtin_popcountll(n);
+    case kAbs: return (sx(n) < 0 ? 0 - n : n) & mask;
+    default: break;
+  }
+  unsigned opc;
+  uint64_t b;
+  if (cssc_kind(w) == kMinMax) {
+    opc = (w >> 10) & 3;
+    b = x[(w >> 16) & 31] & mask;
+  } else {
+    opc = (w >> 18) & 3;
+    const uint32_t imm8 = (w >> 10) & 0xff;
+    b = ((opc & 1) ? imm8 : static_cast<uint64_t>(static_cast<int64_t>(static_cast<int8_t>(imm8)))) & mask;
+  }
+  const bool less = (opc & 1) ? n < b : sx(n) < sx(b);
+  return (less == static_cast<bool>(opc & 2)) ? n : b;
+}
+
+// Each island, run: it gives what the instruction would, into its register alone, and keeps the
+// flags (where it is to), x9 and v31.
+void test_islands() {
+  void* mapped = mmap(nullptr, 4096, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  printf("CSSC islands:\n");
+  if (mapped == MAP_FAILED) {
+    check(false, "a page to run them in");
+    return;
+  }
+  auto* page = static_cast<uint32_t*>(mapped);
+  srand(7);
+  const uint64_t special[] = {0, 1, 2, 0x7f, 0x80, 0xff, 200, 0x7fffffff, 0x80000000, 0xffffffff, 0x100000000ull,
+                              0x7fffffffffffffffull, 0x8000000000000000ull, ~0ull, 0xfffffffffffffffdull, 0x8000000000000001ull};
+  const auto any = [&] { return (rand() & 1) ? special[rand() % 16] : (uint64_t(rand()) << 33) ^ (uint64_t(rand()) << 2) ^ rand(); };
+  int wrong = 0, runs = 0;
+  for (int c = 0; c < 3000; ++c) {
+    const uint32_t sf = uint32_t(rand() & 1) << 31, rd = 1 + rand() % 5, rn = 1 + rand() % 5, rm = 1 + rand() % 5;
+    const uint32_t kinds[] = {sf | 0x5ac01800u | rn << 5 | rd, sf | 0x5ac01c00u | rn << 5 | rd, sf | 0x5ac02000u | rn << 5 | rd,
+                              sf | 0x1ac06000u | rm << 16 | uint32_t(rand() % 4) << 10 | rn << 5 | rd,
+                              sf | 0x11c00000u | uint32_t(rand() % 4) << 18 | uint32_t(rand() % 256) << 10 | rn << 5 | rd};
+    const uint32_t w = kinds[rand() % 5];
+    const bool dead = rand() & 1;
+    const uint64_t at = reinterpret_cast<uint64_t>(page), pc = at + 2048;
+    const int n = cssc_island(w, pc, at, dead, page);
+    if (n <= 0 || n > kIslandMax) { ++wrong; continue; }
+    page[n - 1] = 0xd65f03c0u;  // RET for the branch back
+    for (int i = 0; i < n - 1; ++i)
+      if ((page[i] & 0xfc000000u) == 0x14000000u && at + i * 4 + (int64_t(int32_t(page[i] << 6)) >> 4) == pc + 4)
+        page[i] = 0xd65f03c0u;
+    __builtin___clear_cache(reinterpret_cast<char*>(page), reinterpret_cast<char*>(page + n));
+    for (int t = 0; t < 30; ++t) {
+      uint64_t x[10], want[10], v[2] = {0x1122334455667788ull, 0x99aabbccddeeff00ull};
+      for (uint64_t& r : x) r = any();
+      memcpy(want, x, sizeof x);
+      want[rd] = cssc_ref(w, x);
+      const uint64_t flags = uint64_t(rand() & 15) << 28;  // NZCV going in
+      uint64_t out;                                           // and coming out
+      asm volatile(
+          "ldr q31, [%[v]]\n msr nzcv, %[flags]\n ldp x1, x2, [%[x], #8]\n ldp x3, x4, [%[x], #24]\n"
+          "ldr x5, [%[x], #40]\n ldr x9, [%[x], #72]\n blr %[code]\n stp x1, x2, [%[x], #8]\n"
+          "stp x3, x4, [%[x], #24]\n str x5, [%[x], #40]\n str x9, [%[x], #72]\n mrs %[out], nzcv\n"
+          "str q31, [%[v]]\n"
+          : [out] "=&r"(out)
+          : [x] "r"(x), [v] "r"(v), [code] "r"(page), [flags] "r"(flags)
+          : "x1", "x2", "x3", "x4", "x5", "x9", "x30", "v31", "cc", "memory");
+      ++runs;
+      const bool flags_kept = dead || cssc_kind(w) == kCtz || cssc_kind(w) == kCnt || out == flags;
+      if (memcmp(x + 1, want + 1, 5 * 8) || x[9] != want[9] || v[0] != 0x1122334455667788ull ||
+          v[1] != 0x99aabbccddeeff00ull || !flags_kept) {
+        if (wrong++ < 5) printf("  %#010x (flags %s): x%u %#llx, want %#llx\n", w, dead ? "dead" : "kept", rd,
+                                (unsigned long long)x[rd], (unsigned long long)want[rd]);
+      }
+    }
+  }
+  check(wrong == 0 && runs > 0, "each does what its instruction does, and keeps the rest");
+  check(cssc_island(0x5ac0181fu, 0x1000, 0x2000, true, page) == -1, "a result into ZR is a NOP");
+  munmap(page, 4096);
+}
+#endif
+
 }  // namespace
 
 int main() {
   test_cases("without PAuth", kPauth, {.address_pac = true, .rcpc = false, .cntpct = false});
   test_cases("without RCpc", kRcpc, {.address_pac = false, .rcpc = true, .cntpct = false});
   test_cases("trapped CNTPCT_EL0", kCntpct, {.address_pac = false, .rcpc = false, .cntpct = true});
+  test_cases("arm64e_x1", kX1, {.address_pac = false, .rcpc = false, .cntpct = false, .x1 = true});
+  test_cases("arm64e_x1 without PAuth", kX1NoPauth, {.address_pac = true, .rcpc = false, .cntpct = false, .x1 = true});
   test_sections();
   test_corecrypto_kept();
   test_ranges();
+#if defined(__aarch64__)
+  test_islands();
+#endif
   printf("plainformtest: %s\n", g_fails ? "FAILED" : "all ok");
   return g_fails ? 1 : 0;
 }
