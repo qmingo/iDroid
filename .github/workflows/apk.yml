@@ -28,7 +28,7 @@ name: APK
 
 on:
   push:
-    branches: [main]
+    branches: [main, fold6-duo]
     tags: ['v*']
     paths-ignore: ['site/**', '**/*.md', '.github/workflows/site.yml', '.github/workflows/issues.yml', '.github/workflows/pr-review.yml', '.github/workflows/docker.yml', '.github/workflows/cache-prune.yml', '.github/ISSUE_TEMPLATE/**', '.github/scripts/**', '.github/prompts/**']
   pull_request:
@@ -41,7 +41,7 @@ on:
 # for itself. Pushes to main while one builds wait, the newest only: it is the next beta.
 concurrency:
   group: apk-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.ref == 'refs/heads/fold6-duo' }}
 
 permissions:
   contents: read
