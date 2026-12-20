@@ -78,6 +78,7 @@ static IMP gOrigGridInfoForClassOrient = NULL;
 static IMP gOrigGridInfoForClass = NULL;
 static IMP gOrigRootLayoutSubviews = NULL;
 static IMP gOrigFolderScrollDidScroll = NULL;
+static IMP gOrigDockListLayoutSubviews = NULL;
 static const void *kAdjustedKey = &kAdjustedKey;
 static const void *kWidgetLoggedKey = &kWidgetLoggedKey;
 static const void *kScrollMaskKey = &kScrollMaskKey;
@@ -271,11 +272,18 @@ static void centerPageControl(id folderView, CGSize rootSize) {
   SEL pcSel = sel_registerName("pageControl");
   if (![folderView respondsToSelector:pcSel]) return;
   UIView *pc = ((id (*)(id, SEL))objc_msgSend)(folderView, pcSel);
-  if (![pc isKindOfClass:[UIView class]]) return;
-  CGFloat targetX = (rootSize.width - (CGFloat)gConf.dockWidth) * 0.5;
-  CGPoint c = pc.center;
-  if (fabs(c.x - targetX) > 20.0) {
-    pc.center = CGPointMake(targetX, c.y);
+  if (![pc isKindOfClass:[UIView class]] || !pc.superview) return;
+  UIView *fv = (UIView *)folderView;
+  CGPoint targetInRoot = CGPointMake((rootSize.width - (CGFloat)gConf.dockWidth) * 0.5, rootSize.height - 22.0);
+  CGPoint targetInSup = [pc.superview convertPoint:targetInRoot fromView:fv];
+  static BOOL loggedPC = NO;
+  if (!loggedPC) {
+    loggedPC = YES;
+    duoLog([NSString stringWithFormat:@"  -> pageControl orig=(%.1f,%.1f) targetInSup=(%.1f,%.1f) sup=%@",
+        pc.center.x, pc.center.y, targetInSup.x, targetInSup.y, NSStringFromClass([pc.superview class])]);
+  }
+  if (fabs(pc.center.x - targetInSup.x) > 4.0) {
+    pc.center = CGPointMake(targetInSup.x, pc.center.y);
   }
 }
 
@@ -291,38 +299,79 @@ static void hookedFolderScrollViewDidScroll(id self, SEL _cmd, id scrollView) {
   }
 }
 
+static NSUInteger arrangeDockIconsInView(UIView *dlv) {
+  Class iconViewCls = objc_lookUpClass("SBIconView");
+  if (!iconViewCls) return 0;
+  NSMutableArray<UIView *> *icons = [NSMutableArray array];
+  for (UIView *sub in dlv.subviews) {
+    if ([sub isKindOfClass:iconViewCls] && !sub.hidden && sub.alpha > 0.01) {
+      [icons addObject:sub];
+    }
+  }
+  NSUInteger n = icons.count;
+  if (n == 0) return 0;
+
+  CGRect db = dlv.bounds;
+  BOOL isVertical = (db.size.height >= db.size.width);
+  CGFloat pad = 12.0;
+  CGFloat longSpan = (isVertical ? db.size.height : db.size.width) - 2.0 * pad;
+  CGFloat shortMid = (isVertical ? db.size.width : db.size.height) * 0.5;
+  if (longSpan < 100.0) return n;
+  CGFloat slot = longSpan / (CGFloat)n;
+
+  for (NSUInteger i = 0; i < n; i++) {
+    UIView *iv = icons[i];
+    CGFloat pos = pad + slot * ((CGFloat)i + 0.5);
+    CGPoint nc = isVertical ? CGPointMake(shortMid, pos) : CGPointMake(pos, shortMid);
+    if (fabs(iv.center.x - nc.x) > 0.5 || fabs(iv.center.y - nc.y) > 0.5) {
+      iv.center = nc;
+    }
+  }
+  return n;
+}
+
+static void hookedDockListLayoutSubviews(id self, SEL _cmd) {
+  if (gOrigDockListLayoutSubviews) {
+    ((void (*)(id, SEL))gOrigDockListLayoutSubviews)(self, _cmd);
+  }
+  UIView *dlv = (UIView *)self;
+  UIWindow *win = dlv.window;
+  if (!win || win.bounds.size.width <= win.bounds.size.height || win.bounds.size.width < 700.0) return;
+  if (!innerIsShorterThanNative(NULL, NULL)) return;
+  arrangeDockIconsInView(dlv);
+}
+
 static void compactDockListFrame(id rootFolderView, CGSize rootSize) {
   SEL dlSel = sel_registerName("dockListView");
   if (![rootFolderView respondsToSelector:dlSel]) return;
   UIView *dlv = ((id (*)(id, SEL))objc_msgSend)(rootFolderView, dlSel);
-  if (![dlv isKindOfClass:[UIView class]]) return;
+  if (![dlv isKindOfClass:[UIView class]] || !dlv.superview) return;
 
-  CGRect f = dlv.frame;
-  static BOOL loggedDL = NO;
-  if (!loggedDL) {
-    loggedDL = YES;
-    duoLog([NSString stringWithFormat:@"  -> dockListView orig frame=(%.1f,%.1f,%.1f,%.1f) root=(%.1f,%.1f)",
-        f.origin.x, f.origin.y, f.size.width, f.size.height, rootSize.width, rootSize.height]);
+  UIView *rfv = (UIView *)rootFolderView;
+  CGFloat pillX = rootSize.width - (CGFloat)gConf.dockWidth + (CGFloat)gConf.dockBgTop;
+  CGFloat pillW = (CGFloat)gConf.dockWidth - (CGFloat)gConf.dockBgTop - (CGFloat)gConf.dockBgBottom;
+  CGFloat pillY = (CGFloat)gConf.dockBgRight;
+  CGFloat pillH = rootSize.height - (CGFloat)gConf.dockBgRight - (CGFloat)gConf.dockBgLeft;
+  if (pillW < 40.0 || pillH < 180.0) return;
+
+  CGRect pillInRoot = CGRectMake(pillX, pillY, pillW, pillH);
+  CGRect pillInSup = [dlv.superview convertRect:pillInRoot fromView:rfv];
+  if (pillInSup.size.width > 20.0 && pillInSup.size.height > 20.0) {
+    if (fabs(dlv.frame.origin.x - pillInSup.origin.x) > 0.5 ||
+        fabs(dlv.frame.origin.y - pillInSup.origin.y) > 0.5 ||
+        fabs(dlv.frame.size.width - pillInSup.size.width) > 0.5 ||
+        fabs(dlv.frame.size.height - pillInSup.size.height) > 0.5) {
+      dlv.frame = pillInSup;
+    }
   }
-  CGFloat pillTop = (CGFloat)gConf.dockBgRight + 8.0;
-  CGFloat pillBottom = (CGFloat)gConf.dockBgLeft + 8.0;
-  CGFloat pillSpan = rootSize.height - pillTop - pillBottom;
-  if (pillSpan < 180.0 || pillSpan > rootSize.height - 20.0) return;
 
-  if (f.size.height > 320.0 && f.size.width < 160.0) {
-    // Vertical (unrotated) coordinate space inside dockView.
-    CGRect nf = CGRectMake(f.origin.x, pillTop, f.size.width, pillSpan);
-    if (fabs(nf.origin.y - f.origin.y) > 0.5 || fabs(nf.size.height - f.size.height) > 0.5) {
-      dlv.frame = nf;
-      [dlv setNeedsLayout];
-    }
-  } else if (f.size.width > 320.0 && f.size.height < 160.0) {
-    // Rotated 90-deg coordinate space inside dockView.
-    CGRect nf = CGRectMake(pillBottom, f.origin.y, pillSpan, f.size.height);
-    if (fabs(nf.origin.x - f.origin.x) > 0.5 || fabs(nf.size.width - f.size.width) > 0.5) {
-      dlv.frame = nf;
-      [dlv setNeedsLayout];
-    }
+  NSUInteger n = arrangeDockIconsInView(dlv);
+  static BOOL loggedDL = NO;
+  if (!loggedDL && n > 0) {
+    loggedDL = YES;
+    duoLog([NSString stringWithFormat:@"  -> dockListView aligned frame=(%.1f,%.1f,%.1f,%.1f) icons=%lu",
+        dlv.frame.origin.x, dlv.frame.origin.y, dlv.frame.size.width, dlv.frame.size.height,
+        (unsigned long)n]);
   }
 }
 
@@ -509,9 +558,12 @@ __attribute__((constructor)) static void installDuoLayout(void) {
       "layoutSubviews", (IMP)hookedRootLayoutSubviews, &gOrigRootLayoutSubviews, NULL);
   hookMethodSafe(objc_lookUpClass("SBFolderView"),
       "scrollViewDidScroll:", (IMP)hookedFolderScrollViewDidScroll, &gOrigFolderScrollDidScroll, NULL);
+  hookMethodSafe(objc_lookUpClass("SBDockIconListView"),
+      "layoutSubviews", (IMP)hookedDockListLayoutSubviews, &gOrigDockListLayoutSubviews, NULL);
   duoLog([NSString stringWithFormat:
-      @"installed DuoLayout (4+4 icon=%.2f widget=%.2f dock=%.2f dockW=%.1f clipR=%.1f hooks=%d/%d/%d/%d)",
+      @"installed DuoLayout (4+4 icon=%.2f widget=%.2f dock=%.2f dockW=%.1f clipR=%.1f hooks=%d/%d/%d/%d/%d)",
       gConf.iconScale, gConf.widgetScale, gConf.dockScale, gConf.dockWidth, gConf.clipRight,
       gOrigGridInfoForClassOrient != NULL, gOrigGridInfoForClass != NULL,
-      gOrigRootLayoutSubviews != NULL, gOrigFolderScrollDidScroll != NULL]);
+      gOrigRootLayoutSubviews != NULL, gOrigFolderScrollDidScroll != NULL,
+      gOrigDockListLayoutSubviews != NULL]);
 }
