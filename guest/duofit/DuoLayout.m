@@ -4,20 +4,19 @@
 #import <objc/message.h>
 #import <objc/runtime.h>
 #include <dlfcn.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 // SpringBoardHome layout adapter for iPhone Duo (D77, screenType 32) on shorter unfolded
 // foldables (e.g. Galaxy Z Fold6 2007x2334 = 669x778 pt).
-// - Caps landscape visible page slots to 1 (no multi-page overlap).
-// - Uses a 6x4 landscape grid (24 slots, matching the 4x6 outer page model 1:1) spread across
-//   the full unfolded width beside the right vertical Dock (1x4, centered in its pill).
-// - Expands SBIconListView pointInside:withEvent: to match negative insets so tapping and
-//   dragging icons in the rightmost columns and Dock always hit their targets reliably.
-// - Supports live tuning via /private/var/idroid/duo-layout.conf without rebuilding the APK.
+// Disables SBFolderView's multi-slot side-by-side splitting so each icon page and TodayView
+// gets the real full-width bounds (no negative-inset hacks, no long-press edge-scroll bounce,
+// full 6x6 drag-and-drop inside bounds, intact TodayView corners, and centered page control).
+// Supports live tuning via /private/var/idroid/duo-layout.conf without rebuilding the APK.
 
-static const NSUInteger kDuoOuterScreenType = 31;  // iPhone XX (D76, used by SBIconModel capacity)
+static const NSUInteger kDuoOuterScreenType = 31;  // iPhone XX (D76, SBIconModel capacity)
 static const NSUInteger kDuoInnerScreenType = 32;  // iPhone XX (D77)
 static const CGFloat kNativeInnerLongPt = 951.0;
 
@@ -45,9 +44,9 @@ static DuoLayoutConf gConf = {
   .lcols = 6,
   .lrows = 6,
   .ltop = 46.0,
-  .lleft = -12.0,
+  .lleft = 24.0,
   .lbottom = 72.0,
-  .lright = -240.0,
+  .lright = 108.0,
   .dockCols = 1,
   .dockRows = 4,
   .dockTop = 45.0,
@@ -59,6 +58,12 @@ static DuoLayoutConf gConf = {
 static IMP gOrigLayoutForLocation = NULL;
 static IMP gOrigPointInside = NULL;
 static IMP gOrigGridSize = NULL;
+static IMP gOrigCanHaveMultiSlots = NULL;
+static IMP gOrigMaxSlotsForOrient = NULL;
+static IMP gOrigMaxSlots = NULL;
+static IMP gOrigMaxSlotsCurrent = NULL;
+static IMP gOrigRootPageWidth = NULL;
+static IMP gOrigDockListFrame = NULL;
 static const void *kAdjustedKey = &kAdjustedKey;
 
 static void duoLog(NSString *line) {
@@ -148,10 +153,49 @@ static NSUInteger hookedMaxVisibleLandscapeSlots(id self, SEL _cmd) {
   return innerIsShorterThanNative(NULL, NULL) ? (NSUInteger)gConf.slots : 2;
 }
 
-static BOOL hookedRotationChangesSlots(id self, SEL _cmd) {
-  (void)self;
-  (void)_cmd;
-  return innerIsShorterThanNative(NULL, NULL) && gConf.slots == 1 ? NO : YES;
+static BOOL hookedCanHaveMultiSlots(id self, SEL _cmd) {
+  if (innerIsShorterThanNative(NULL, NULL) && gConf.slots == 1) return NO;
+  return ((BOOL (*)(id, SEL))gOrigCanHaveMultiSlots)(self, _cmd);
+}
+
+static NSUInteger hookedMaxSlotsForOrient(id self, SEL _cmd, NSInteger orientation) {
+  if (innerIsShorterThanNative(NULL, NULL) && gConf.slots == 1) return 1;
+  return ((NSUInteger (*)(id, SEL, NSInteger))gOrigMaxSlotsForOrient)(self, _cmd, orientation);
+}
+
+static NSUInteger hookedMaxSlots(id self, SEL _cmd) {
+  if (innerIsShorterThanNative(NULL, NULL) && gConf.slots == 1) return 1;
+  return ((NSUInteger (*)(id, SEL))gOrigMaxSlots)(self, _cmd);
+}
+
+static NSUInteger hookedMaxSlotsCurrent(id self, SEL _cmd) {
+  if (innerIsShorterThanNative(NULL, NULL) && gConf.slots == 1) return 1;
+  return ((NSUInteger (*)(id, SEL))gOrigMaxSlotsCurrent)(self, _cmd);
+}
+
+static CGFloat hookedRootPageWidth(id self, SEL _cmd) {
+  CGFloat w = ((CGFloat (*)(id, SEL))gOrigRootPageWidth)(self, _cmd);
+  static CGFloat lastLogged = -1;
+  if (fabs(w - lastLogged) > 1.0) {
+    lastLogged = w;
+    duoLog([NSString stringWithFormat:@"SBRootFolderView _pageWidth=%.1f", w]);
+  }
+  return w;
+}
+
+static CGRect hookedDockListFrame(id self, SEL _cmd) {
+  CGRect f = ((CGRect (*)(id, SEL))gOrigDockListFrame)(self, _cmd);
+  static CGRect lastLogged = {{0, 0}, {0, 0}};
+  if (fabs(f.size.width - lastLogged.size.width) > 1.0 ||
+      fabs(f.size.height - lastLogged.size.height) > 1.0 ||
+      fabs(f.origin.y - lastLogged.origin.y) > 1.0) {
+    lastLogged = f;
+    CGRect sb = [self isKindOfClass:[UIView class]] ? ((UIView *)self).bounds : CGRectZero;
+    duoLog([NSString stringWithFormat:@"SBDockView bounds=(%.1f,%.1f,%.1f,%.1f) listFrame=(%.1f,%.1f,%.1f,%.1f)",
+        sb.origin.x, sb.origin.y, sb.size.width, sb.size.height,
+        f.origin.x, f.origin.y, f.size.width, f.size.height]);
+  }
+  return f;
 }
 
 static BOOL hookedPointInside(UIView *self, SEL _cmd, CGPoint point, UIEvent *event) {
@@ -160,8 +204,6 @@ static BOOL hookedPointInside(UIView *self, SEL _cmd, CGPoint point, UIEvent *ev
     return YES;
   }
   if (!innerIsShorterThanNative(NULL, NULL)) return NO;
-  // Expand hit-test area to include icons placed outside self.bounds by negative insets
-  // (e.g. rightmost columns when lright < 0, or top of vertical dock when dockTop < 0).
   CGRect b = self.bounds;
   SEL locSel = sel_registerName("iconLocation");
   NSString *loc = [self respondsToSelector:locSel]
@@ -236,10 +278,6 @@ static id hookedLayoutForIconLocation(id self, SEL _cmd, id location) {
 
   if (!narrow) return layout;
 
-  // st=31 (D76) is returned by _SBHScreenTypeForCurrentDevice() and governs SBIconModel's
-  // per-page grid capacity (outer screen itself uses st=17 on Fold6 390x958 pt). Raising
-  // st=31's root capacity to pcols x prows (6x6 = 36 slots) lets the inner screen accept
-  // drags into all 6x6 slots without snapping icons back to page 2.
   if (screenType == kDuoOuterScreenType) {
     if ([locStr isEqualToString:@"SBIconLocationRoot"] ||
         [locStr isEqualToString:@"SBIconLocationRootWithWidgets"]) {
@@ -273,10 +311,8 @@ static id hookedLayoutForIconLocation(id self, SEL _cmd, id location) {
           gConf.pcols, gConf.prows, gConf.lcols, gConf.lrows, adj.top, adj.left, adj.bottom, adj.right]);
     }
   } else if ([locStr isEqualToString:@"SBIconLocationTodayView"]) {
-    // Keep positive horizontal insets inside TodayView's clipped scroll container so
-    // Notes and Reminders widgets keep full rounded corners without right-edge clipping.
     if ([cfg respondsToSelector:setLInsSel]) {
-      UIEdgeInsets adj = UIEdgeInsetsMake(46.0, 12.0, 40.0, 12.0);
+      UIEdgeInsets adj = UIEdgeInsetsMake(46.0, 24.0, 40.0, 108.0);
       callSetInsets(cfg, setLInsSel, adj);
       duoLog([NSString stringWithFormat:@"  -> todayView lIns=(%.1f,%.1f,%.1f,%.1f)",
           adj.top, adj.left, adj.bottom, adj.right]);
@@ -296,39 +332,10 @@ static id hookedLayoutForIconLocation(id self, SEL _cmd, id location) {
   return layout;
 }
 
-static void hookVisiblePageSlots(void) {
-  SEL selMax = sel_registerName("maximumNumberOfVisiblePageSlotsLandscape");
-  SEL selRot = sel_registerName("rotationChangesVisiblePageSlotCount");
-  unsigned int count = 0;
-  Class *classes = objc_copyClassList(&count);
-  if (!classes) return;
-  for (unsigned int i = 0; i < count; i++) {
-    const char *cname = class_getName(classes[i]);
-    if (!cname || strncmp(cname, "SB", 2) != 0) continue;
-    unsigned int mcount = 0;
-    Method *methods = class_copyMethodList(classes[i], &mcount);
-    if (!methods) continue;
-    for (unsigned int j = 0; j < mcount; j++) {
-      SEL mname = method_getName(methods[j]);
-      if (mname == selMax) {
-        method_setImplementation(methods[j], (IMP)hookedMaxVisibleLandscapeSlots);
-        duoLog([NSString stringWithFormat:@"hooked -[%s maximumNumberOfVisiblePageSlotsLandscape]", cname]);
-      } else if (mname == selRot) {
-        method_setImplementation(methods[j], (IMP)hookedRotationChangesSlots);
-        duoLog([NSString stringWithFormat:@"hooked -[%s rotationChangesVisiblePageSlotCount]", cname]);
-      }
-    }
-    free(methods);
-  }
-  free(classes);
-}
-
 static uint32_t hookedGridSize(id self, SEL _cmd) {
   uint32_t orig = ((uint32_t (*)(id, SEL))gOrigGridSize)(self, _cmd);
   uint16_t cols = (uint16_t)(orig & 0xFFFF);
   uint16_t rows = (uint16_t)((orig >> 16) & 0xFFFF);
-  // Only expand root 4x6 pages (24 slots) to pcols x prows (6x6 = 36 slots); leave
-  // Dock (4x1), Folders (3x3), and TodayView (rows == 0xFFFF) untouched.
   if (cols == 4 && rows == 6 && innerIsShorterThanNative(NULL, NULL) &&
       gConf.lcols >= 5 && gConf.lrows >= 5) {
     return ((uint32_t)(uint16_t)gConf.lcols) | (((uint32_t)(uint16_t)gConf.lrows) << 16);
@@ -336,48 +343,14 @@ static uint32_t hookedGridSize(id self, SEL _cmd) {
   return orig;
 }
 
-static void hookIconListModelGridSize(void) {
-  Class model = objc_lookUpClass("SBIconListModel");
-  if (!model) return;
-  SEL sel = sel_registerName("gridSize");
-  Method m = class_getInstanceMethod(model, sel);
-  if (!m) return;
-  const char *enc = method_getTypeEncoding(m);
-  duoLog([NSString stringWithFormat:@"SBIconListModel gridSize enc=%s", enc ? enc : "null"]);
-  // SBHIconGridSize is a 4-byte struct { uint16_t columns; uint16_t rows; } returned in w0.
-  if (enc && strstr(enc, "SS")) {
-    gOrigGridSize = method_setImplementation(m, (IMP)hookedGridSize);
-    duoLog(@"hooked -[SBIconListModel gridSize]");
-  }
-}
-
-static void dumpClassMethods(const char *className) {
-  Class cls = objc_lookUpClass(className);
+static void hookMethod(const char *clsName, const char *selName, IMP replacement, IMP *outOrig) {
+  Class cls = objc_lookUpClass(clsName);
   if (!cls) return;
-  unsigned int count = 0;
-  Method *methods = class_copyMethodList(cls, &count);
-  if (!methods) return;
-  NSMutableArray<NSString *> *hits = [NSMutableArray array];
-  for (unsigned int i = 0; i < count; i++) {
-    const char *name = sel_getName(method_getName(methods[i]));
-    if (!name) continue;
-    if (strstr(name, "Slot") || strstr(name, "slot") ||
-        strstr(name, "PageWidth") || strstr(name, "pageWidth") ||
-        strstr(name, "PageControl") || strstr(name, "pageControl") ||
-        strstr(name, "ListViewFrame") || strstr(name, "FrameForIconList") ||
-        strstr(name, "frameForIconList") || strstr(name, "DockFrame") ||
-        strstr(name, "dockFrame") || strstr(name, "dockHeight") ||
-        strstr(name, "dockWidth") || strstr(name, "VerticalDock") ||
-        strstr(name, "verticalDock") || strstr(name, "VisiblePage") ||
-        strstr(name, "visiblePage")) {
-      [hits addObject:[NSString stringWithUTF8String:name]];
-    }
-  }
-  free(methods);
-  if (hits.count > 0) {
-    duoLog([NSString stringWithFormat:@"METHODS[%s] (%lu): %@",
-        className, (unsigned long)hits.count, [hits componentsJoinedByString:@", "]]);
-  }
+  Method m = class_getInstanceMethod(cls, sel_registerName(selName));
+  if (!m) return;
+  IMP orig = method_setImplementation(m, replacement);
+  if (outOrig) *outOrig = orig;
+  duoLog([NSString stringWithFormat:@"hooked -[%s %s]", clsName, selName]);
 }
 
 static void hookIconListHitTest(void) {
@@ -386,7 +359,6 @@ static void hookIconListHitTest(void) {
   SEL sel = sel_registerName("pointInside:withEvent:");
   Method m = class_getInstanceMethod(listView, sel);
   if (!m) return;
-  // Ensure we override directly on SBIconListView (not UIView globally).
   if (class_addMethod(listView, sel, (IMP)hookedPointInside, method_getTypeEncoding(m))) {
     gOrigPointInside = method_getImplementation(m);
   } else {
@@ -395,28 +367,42 @@ static void hookIconListHitTest(void) {
   duoLog(@"hooked -[SBIconListView pointInside:withEvent:]");
 }
 
+static void hookIconListModelGridSize(void) {
+  Class model = objc_lookUpClass("SBIconListModel");
+  if (!model) return;
+  Method m = class_getInstanceMethod(model, sel_registerName("gridSize"));
+  if (!m) return;
+  const char *enc = method_getTypeEncoding(m);
+  if (enc && strstr(enc, "SS")) {
+    gOrigGridSize = method_setImplementation(m, (IMP)hookedGridSize);
+    duoLog(@"hooked -[SBIconListModel gridSize]");
+  }
+}
+
 __attribute__((constructor)) static void installDuoLayout(void) {
   const char *name = getprogname();
   if (!name || strcmp(name, "SpringBoard") != 0) return;
   loadConf();
   dlopen("/System/Library/PrivateFrameworks/SpringBoardHome.framework/SpringBoardHome",
          RTLD_LAZY | RTLD_LOCAL);
-  Class provider = objc_lookUpClass("SBHDefaultIconListLayoutProvider");
-  if (provider) {
-    Method m = class_getInstanceMethod(provider, sel_registerName("layoutForIconLocation:"));
-    if (m) {
-      gOrigLayoutForLocation = method_setImplementation(m, (IMP)hookedLayoutForIconLocation);
-      duoLog([NSString stringWithFormat:@"installed DuoLayout (slots=%d p=%dx%d l=%dx%d lright=%.1f dock=%dx%d dtop=%.1f)",
-          gConf.slots, gConf.pcols, gConf.prows, gConf.lcols, gConf.lrows, gConf.lright,
-          gConf.dockCols, gConf.dockRows, gConf.dockTop]);
-    }
-  }
-  hookVisiblePageSlots();
+  hookMethod("SBHDefaultIconListLayoutProvider", "layoutForIconLocation:",
+             (IMP)hookedLayoutForIconLocation, &gOrigLayoutForLocation);
+  hookMethod("SBFolderControllerConfiguration", "maximumNumberOfVisiblePageSlotsLandscape",
+             (IMP)hookedMaxVisibleLandscapeSlots, NULL);
+  hookMethod("SBFolderView", "canHaveMultipleVisiblePageSlots",
+             (IMP)hookedCanHaveMultiSlots, &gOrigCanHaveMultiSlots);
+  hookMethod("SBFolderView", "_maximumNumberOfVisiblePageSlotsForOrientation:",
+             (IMP)hookedMaxSlotsForOrient, &gOrigMaxSlotsForOrient);
+  hookMethod("SBFolderView", "_maximumNumberOfVisiblePageSlots",
+             (IMP)hookedMaxSlots, &gOrigMaxSlots);
+  hookMethod("SBFolderView", "maximumNumberOfPageSlotsForCurrentOrientation",
+             (IMP)hookedMaxSlotsCurrent, &gOrigMaxSlotsCurrent);
+  hookMethod("SBRootFolderView", "_pageWidth",
+             (IMP)hookedRootPageWidth, &gOrigRootPageWidth);
+  hookMethod("SBDockView", "dockListViewFrame",
+             (IMP)hookedDockListFrame, &gOrigDockListFrame);
   hookIconListHitTest();
   hookIconListModelGridSize();
-  dumpClassMethods("SBFolderView");
-  dumpClassMethods("SBRootFolderView");
-  dumpClassMethods("SBDockView");
-  dumpClassMethods("SBFloatingDockView");
-  dumpClassMethods("SBIconListPageControl");
+  duoLog([NSString stringWithFormat:@"installed DuoLayout (full-width single-slot, root=%dx%d lIns=(%.0f,%.0f,%.0f,%.0f))",
+      gConf.lcols, gConf.lrows, gConf.ltop, gConf.lleft, gConf.lbottom, gConf.lright]);
 }
