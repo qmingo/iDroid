@@ -85,9 +85,11 @@ final class DuoDisplay {
 
     /**
      * The inner panel size in pixels for iOS: Duo's native 2007 x 2853, or under FIT_FULLSCREEN
-     * keeping the native 2007 px width (so the inner touchscreen digitizer never exceeds native
-     * bounds) and scaling the height (aligned to 6 px = even @3x points) to match the unfolded
-     * Android screen's aspect ratio (e.g. 2007 x 2334 = 669 x 778 pt on a Galaxy Z Fold6 1856 x 2160).
+     * on portrait-unfolded foldables (e.g. Galaxy Z Fold6 1856 x 2160) keeping Duo's native
+     * 2853 px (951 pt) long side intact for the horizontal book-mode width (8 columns + right
+     * vertical Dock + upright status pill) and extending the short side to match the unfolded
+     * screen's vertical height (3318 x 2853 -> rotated 90 deg = 2853 x 3318, 951 x 1106 pt,
+     * eliminating top/bottom black bars with 0.07% aspect match).
      */
     static int[] innerSize(Context c) {
         if (fitMode(c) != FIT_FULLSCREEN) return INNER;
@@ -106,10 +108,10 @@ final class DuoDisplay {
         }
         if (!(uw > 0f) || !(uh > 0f)) return INNER;
         float shortSide = Math.min(uw, uh), longSide = Math.max(uw, uh);
-        int h = Math.round(INNER[0] * (longSide / shortSide) / 6f) * 6;
-        if (h < INNER[0]) h = INNER[0];
-        if (h > INNER[1]) h = INNER[1];
-        return h == INNER[1] ? INNER : new int[] {INNER[0], h};
+        int w = Math.round(INNER[1] * (longSide / shortSide) / 6f) * 6;
+        if (w < INNER[0]) w = INNER[0];
+        if (w > 4092) w = 4092;
+        return w == INNER[0] ? INNER : new int[] {w, INNER[1]};
     }
 
     /** Whether iOS is to show the inner panel now: Settings' choice, or the screen in use's. */
@@ -157,16 +159,6 @@ final class DuoDisplay {
         }
         int book = DuoTurns.bookTurns(prefs.getFloat(UNFOLDED_WIDTH, 0f), prefs.getFloat(UNFOLDED_HEIGHT, 0f),
                 prefs.getFloat(FOLDED_LONG, 0f));
-        // On portrait-unfolded foldables (book == 0, e.g. Galaxy Z Fold6 1856 x 2160), full-screen
-        // mode aligns the inner panel's natural portrait/landscape orientation with the physical
-        // screen so portrait fills vertically (Dock at bottom) and landscape fills horizontally
-        // (Dock at right) without black bars. Map both landscape sides (1 and 3) to pictureTurns 3
-        // (deviceTurns 0, Portrait / native Duo book layout) because pictureTurns 1 would report
-        // deviceTurns 2 (PortraitUpsideDown), which misorients SpringBoard's Dock and status pill.
-        if (fillScreen(c) && wantsInner(c) && unfolded && book == 0) {
-            int t = screenTurns & 3;
-            return (t & 1) != 0 ? 3 : t;
-        }
         return DuoTurns.pictureTurns(screenTurns, wantsInner(c), unfolded, book);
     }
 

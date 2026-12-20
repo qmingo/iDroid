@@ -8,14 +8,15 @@
 #include <stdio.h>
 #include <string.h>
 
-// SpringBoardHome layout adapter for iPhone Duo (D77, screenType 32) running on
-// shorter/squarer unfolded foldables (e.g. Galaxy Z Fold6 2007x2334 = 669x778 pt).
-// Keeps Duo's native D77 Home Screen style (widgets + icon grid + right vertical Dock)
-// and trims columns / horizontal insets when the unfolded long side is narrower than
-// Duo's native 951 pt so adjacent pages and the vertical Dock never overlap.
+// SpringBoardHome layout adapter for iPhone Duo (D77, screenType 32) on tall/squarer
+// unfolded foldables (e.g. Galaxy Z Fold6 3318x2853 -> book-mode 951x1106 pt):
+// keeps Duo's native 951 pt-wide 2-page (4+4 col) book layout, right vertical Dock and
+// upright status pill intact, and adds extra icon rows below to fill the extra vertical
+// height cleanly (e.g. 6 -> 9 rows at 1106 pt height).
 
 static const NSUInteger kDuoInnerScreenType = 32;  // iPhone XX (D77)
-static const CGFloat kNativeInnerLongPt = 951.0;
+static const CGFloat kNativeBookHeightPt = 669.0;  // 2007 px @3x
+static const CGFloat kNativeBookWidthPt = 951.0;   // 2853 px @3x
 
 static IMP gOrigLayoutForLocation = NULL;
 static const void *kAdjustedKey = &kAdjustedKey;
@@ -31,10 +32,10 @@ static void duoLog(NSString *line) {
   fflush(fp);
 }
 
-static BOOL innerNeedsNarrowFit(CGFloat *outLongPt, CGFloat *outShortPt) {
-  // Find the largest connected screen's native bounds (in points) to detect
-  // whether the Duo inner panel has been shortened below 951 pt.
-  CGFloat bestLong = 0, bestShort = 0;
+// Returns the inner panel's book-mode (width, height) in points:
+// native Duo is (951, 669); Fold6 fullscreen is (951, 1106) from panel2=3318x2853.
+static BOOL innerBookDimensions(CGFloat *outBookW, CGFloat *outBookH) {
+  CGFloat bestW = 0, bestH = 0;
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
   NSArray<UIScreen *> *screens = [UIScreen screens];
@@ -42,18 +43,17 @@ static BOOL innerNeedsNarrowFit(CGFloat *outLongPt, CGFloat *outShortPt) {
   for (UIScreen *s in screens) {
     CGRect nb = s.nativeBounds;
     CGFloat scale = s.nativeScale > 0 ? s.nativeScale : 3.0;
-    CGFloat w = nb.size.width / scale;
-    CGFloat h = nb.size.height / scale;
-    CGFloat l = MAX(w, h);
-    CGFloat sh = MIN(w, h);
-    if (sh >= 600.0 && l > bestLong) {
-      bestLong = l;
-      bestShort = sh;
+    // panel2 WxH is rotated 90 deg in book mode: nb.size.height -> bookW (951), nb.size.width -> bookH (1106).
+    CGFloat pw = nb.size.width / scale;
+    CGFloat ph = nb.size.height / scale;
+    if (pw >= 600.0 && ph >= 600.0) {
+      bestW = ph;
+      bestH = pw;
     }
   }
-  if (outLongPt) *outLongPt = bestLong;
-  if (outShortPt) *outShortPt = bestShort;
-  return bestLong > 0 && bestLong < kNativeInnerLongPt - 30.0;
+  if (outBookW) *outBookW = bestW;
+  if (outBookH) *outBookH = bestH;
+  return bestW >= kNativeBookWidthPt - 10.0 && bestH > kNativeBookHeightPt + 60.0;
 }
 
 static NSUInteger callUInt(id obj, SEL sel) {
@@ -68,10 +68,6 @@ static UIEdgeInsets callInsets(id obj, SEL sel) {
   return ((UIEdgeInsets (*)(id, SEL))objc_msgSend)(obj, sel);
 }
 
-static void callSetInsets(id obj, SEL sel, UIEdgeInsets val) {
-  ((void (*)(id, SEL, UIEdgeInsets))objc_msgSend)(obj, sel, val);
-}
-
 static id hookedLayoutForIconLocation(id self, SEL _cmd, id location) {
   id layout = ((id (*)(id, SEL, id))gOrigLayoutForLocation)(self, _cmd, location);
   if (!layout) return nil;
@@ -80,8 +76,8 @@ static id hookedLayoutForIconLocation(id self, SEL _cmd, id location) {
   if (![self respondsToSelector:screenTypeSel]) return layout;
   NSUInteger screenType = callUInt(self, screenTypeSel);
 
-  CGFloat longPt = 0, shortPt = 0;
-  BOOL narrow = innerNeedsNarrowFit(&longPt, &shortPt);
+  CGFloat bookW = 0, bookH = 0;
+  BOOL tall = innerBookDimensions(&bookW, &bookH);
 
   SEL cfgSel = sel_registerName("layoutConfiguration");
   if (![layout respondsToSelector:cfgSel]) return layout;
@@ -95,10 +91,9 @@ static id hookedLayoutForIconLocation(id self, SEL _cmd, id location) {
   SEL pRowsSel = sel_registerName("numberOfPortraitRows");
   SEL lColsSel = sel_registerName("numberOfLandscapeColumns");
   SEL lRowsSel = sel_registerName("numberOfLandscapeRows");
-  SEL setLColsSel = sel_registerName("setNumberOfLandscapeColumns:");
+  SEL setLRowsSel = sel_registerName("setNumberOfLandscapeRows:");
   SEL pInsSel = sel_registerName("portraitLayoutInsets");
   SEL lInsSel = sel_registerName("landscapeLayoutInsets");
-  SEL setLInsSel = sel_registerName("setLandscapeLayoutInsets:");
 
   if (![cfg respondsToSelector:pColsSel] || ![cfg respondsToSelector:lColsSel]) return layout;
 
@@ -111,36 +106,28 @@ static id hookedLayoutForIconLocation(id self, SEL _cmd, id location) {
 
   NSString *locStr = [location isKindOfClass:[NSString class]] ? (NSString *)location : @"";
   duoLog([NSString stringWithFormat:
-      @"loc=%@ st=%lu narrow=%d inner=%.0fx%.0f p=%lux%lu l=%lux%lu pIns=(%.1f,%.1f,%.1f,%.1f) lIns=(%.1f,%.1f,%.1f,%.1f)",
-      locStr, (unsigned long)screenType, narrow ? 1 : 0, shortPt, longPt,
+      @"loc=%@ st=%lu tall=%d book=%.0fx%.0f p=%lux%lu l=%lux%lu pIns=(%.1f,%.1f,%.1f,%.1f) lIns=(%.1f,%.1f,%.1f,%.1f)",
+      locStr, (unsigned long)screenType, tall ? 1 : 0, bookW, bookH,
       (unsigned long)pCols, (unsigned long)pRows, (unsigned long)lCols, (unsigned long)lRows,
       pIns.top, pIns.left, pIns.bottom, pIns.right, lIns.top, lIns.left, lIns.bottom, lIns.right]);
 
-  if (!narrow || screenType != kDuoInnerScreenType) return layout;
+  if (!tall || screenType != kDuoInnerScreenType) return layout;
 
-  // Root Home Screen grid: trim one landscape column (6 -> 5) and tighten horizontal
-  // landscape insets proportionally so the page fits cleanly inside 778 pt without
-  // overflowing into Today View or the right vertical Dock.
-  if ([locStr isEqualToString:@"SBIconLocationRoot"]) {
-    if (lCols >= 6 && [cfg respondsToSelector:setLColsSel]) {
-      callSetUInt(cfg, setLColsSel, lCols - 1);
-      duoLog([NSString stringWithFormat:@"  -> trimmed landscapeCols %lu -> %lu",
-          (unsigned long)lCols, (unsigned long)(lCols - 1)]);
-    }
-    if ([cfg respondsToSelector:setLInsSel]) {
-      CGFloat ratio = longPt / kNativeInnerLongPt;
-      UIEdgeInsets adj = lIns;
-      adj.left = floor(lIns.left * ratio);
-      if (lIns.right > 90.0) {
-        // Keep room for the 80pt vertical Dock rail plus a modest margin.
-        adj.right = MAX(88.0, floor(lIns.right * ratio));
-      } else {
-        adj.right = floor(lIns.right * ratio);
-      }
-      callSetInsets(cfg, setLInsSel, adj);
-      duoLog([NSString stringWithFormat:@"  -> adjusted lIns (%.1f,%.1f,%.1f,%.1f)",
-          adj.top, adj.left, adj.bottom, adj.right]);
-    }
+  // Root Home Screen grid in book mode (st=32, native 4x6 per page, 2 pages side-by-side = 8x6):
+  // keep 4 columns per page (951 pt wide) and expand row count proportionally to bookH (e.g.
+  // 6 -> 9 rows at 1106 pt) so icons fill downward cleanly while top inset stays at 54 pt.
+  if (([locStr isEqualToString:@"SBIconLocationRoot"] ||
+       [locStr isEqualToString:@"SBIconLocationRootWithWidgets"]) &&
+      lRows == 6 && [cfg respondsToSelector:setLRowsSel]) {
+    CGFloat usableNative = kNativeBookHeightPt - lIns.top - lIns.bottom;  // ~550 pt for 6 rows
+    CGFloat rowPitch = usableNative / 6.0;                                // ~91.7 pt per row
+    CGFloat usableTall = bookH - lIns.top - lIns.bottom;
+    NSUInteger targetRows = (NSUInteger)floor(usableTall / (rowPitch + 6.0));
+    if (targetRows < 7) targetRows = 7;
+    if (targetRows > 10) targetRows = 10;
+    callSetUInt(cfg, setLRowsSel, targetRows);
+    duoLog([NSString stringWithFormat:@"  -> expanded landscapeRows %lu -> %lu (bookH=%.0f)",
+        (unsigned long)lRows, (unsigned long)targetRows, bookH]);
   }
   return layout;
 }
@@ -161,5 +148,5 @@ __attribute__((constructor)) static void installDuoLayout(void) {
     return;
   }
   gOrigLayoutForLocation = method_setImplementation(m, (IMP)hookedLayoutForIconLocation);
-  duoLog(@"installed DuoLayout hook on SBHDefaultIconListLayoutProvider");
+  duoLog(@"installed DuoLayout hook on SBHDefaultIconListLayoutProvider (tall-book mode)");
 }
