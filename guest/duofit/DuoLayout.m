@@ -38,6 +38,7 @@ typedef struct {
   double dockWidth;
   double dockBgTop, dockBgLeft, dockBgBottom, dockBgRight;
   double dockListTop, dockListLeft, dockListBottom, dockListRight;
+  double dockListH;
   double clipRight;
 } DuoLayoutConf;
 
@@ -46,28 +47,29 @@ static DuoLayoutConf gConf = {
   .widgetScale = 0.80,
   .dockScale = 0.74,
   .ltop = 34.0,
-  .lleft = 26.0,
+  .lleft = 42.0,
   .lbottom = 44.0,
-  .lright = 26.0,
+  .lright = 14.0,
   .ttop = 34.0,
-  .tleft = 28.0,
+  .tleft = 34.0,
   .tbottom = 44.0,
-  .tright = 28.0,
+  .tright = 34.0,
   .dockCols = 1,
   .dockRows = 4,
-  .dockTop = 65.0,
+  .dockTop = 10.0,
   .dockLeft = 8.0,
-  .dockBottom = 260.0,
+  .dockBottom = 10.0,
   .dockRight = 8.0,
   .dockWidth = 76.0,
   .dockBgTop = 6.0,
-  .dockBgLeft = 48.0,
+  .dockBgLeft = 154.0,
   .dockBgBottom = 12.0,
-  .dockBgRight = 210.0,
+  .dockBgRight = 225.0,
   .dockListTop = 0.0,
   .dockListLeft = 0.0,
   .dockListBottom = 12.0,
   .dockListRight = 0.0,
+  .dockListH = 260.0,
   .clipRight = 110.0,
 };
 
@@ -125,6 +127,7 @@ static void loadConf(void) {
     else if (strcmp(key, "dock_list_left") == 0) gConf.dockListLeft = val;
     else if (strcmp(key, "dock_list_bottom") == 0) gConf.dockListBottom = val;
     else if (strcmp(key, "dock_list_right") == 0) gConf.dockListRight = val;
+    else if (strcmp(key, "dock_list_h") == 0) gConf.dockListH = val;
     else if (strcmp(key, "clip_right") == 0) gConf.clipRight = val;
   }
   fclose(fp);
@@ -244,9 +247,20 @@ static DuoIconImageInfo hookedGridInfoForClass(id self, SEL _cmd, id gsc) {
 static void syncScrollMask(UIScrollView *sv, CGFloat viewWidth) {
   CALayer *mask = objc_getAssociatedObject(sv, kScrollMaskKey);
   if (!mask) return;
-  CGFloat visW = viewWidth - (CGFloat)gConf.clipRight;
-  if (visW < 200.0) visW = viewWidth;
   CGRect sb = sv.bounds;
+  CGFloat clip = (CGFloat)gConf.clipRight;
+  CGFloat maxX = sv.contentSize.width - sb.size.width;
+  if (maxX > 100.0) {
+    CGFloat distToEnd = maxX - sb.origin.x;
+    CGFloat fadeSpan = viewWidth * 0.45;
+    if (distToEnd <= 20.0) {
+      clip = 0.0;
+    } else if (distToEnd < fadeSpan) {
+      clip = clip * ((distToEnd - 20.0) / (fadeSpan - 20.0));
+    }
+  }
+  CGFloat visW = viewWidth - clip;
+  if (visW < 200.0) visW = viewWidth;
   [CATransaction begin];
   [CATransaction setDisableActions:YES];
   mask.frame = CGRectMake(sb.origin.x, sb.origin.y, visW, sb.size.height);
@@ -261,6 +275,41 @@ static void hookedFolderScrollViewDidScroll(id self, SEL _cmd, id scrollView) {
   UIScrollView *sv = (UIScrollView *)scrollView;
   if (objc_getAssociatedObject(sv, kScrollMaskKey)) {
     syncScrollMask(sv, sv.bounds.size.width);
+  }
+}
+
+static void compactDockListFrame(id rootFolderView, CGSize rootSize) {
+  SEL dlSel = sel_registerName("dockListView");
+  if (![rootFolderView respondsToSelector:dlSel]) return;
+  UIView *dlv = ((id (*)(id, SEL))objc_msgSend)(rootFolderView, dlSel);
+  if (![dlv isKindOfClass:[UIView class]]) return;
+
+  CGRect f = dlv.frame;
+  static BOOL loggedDL = NO;
+  if (!loggedDL) {
+    loggedDL = YES;
+    duoLog([NSString stringWithFormat:@"  -> dockListView orig frame=(%.1f,%.1f,%.1f,%.1f) root=(%.1f,%.1f)",
+        f.origin.x, f.origin.y, f.size.width, f.size.height, rootSize.width, rootSize.height]);
+  }
+  CGFloat pillTop = (CGFloat)gConf.dockBgRight + 8.0;
+  CGFloat pillBottom = (CGFloat)gConf.dockBgLeft + 8.0;
+  CGFloat pillSpan = rootSize.height - pillTop - pillBottom;
+  if (pillSpan < 180.0 || pillSpan > rootSize.height - 20.0) return;
+
+  if (f.size.height > 320.0 && f.size.width < 160.0) {
+    // Vertical (unrotated) coordinate space inside dockView.
+    CGRect nf = CGRectMake(f.origin.x, pillTop, f.size.width, pillSpan);
+    if (fabs(nf.origin.y - f.origin.y) > 0.5 || fabs(nf.size.height - f.size.height) > 0.5) {
+      dlv.frame = nf;
+      [dlv setNeedsLayout];
+    }
+  } else if (f.size.width > 320.0 && f.size.height < 160.0) {
+    // Rotated 90-deg coordinate space inside dockView.
+    CGRect nf = CGRectMake(pillBottom, f.origin.y, pillSpan, f.size.height);
+    if (fabs(nf.origin.x - f.origin.x) > 0.5 || fabs(nf.size.width - f.size.width) > 0.5) {
+      dlv.frame = nf;
+      [dlv setNeedsLayout];
+    }
   }
 }
 
@@ -284,6 +333,8 @@ static void hookedRootLayoutSubviews(id self, SEL _cmd) {
     }
     return;
   }
+
+  compactDockListFrame(self, b.size);
 
   CALayer *mask = objc_getAssociatedObject(sv, kScrollMaskKey);
   if (!mask) {
@@ -394,6 +445,16 @@ static id hookedLayoutForIconLocation(id self, SEL _cmd, id location) {
       callSetUInt(cfg, setLColsSel, (NSUInteger)gConf.dockCols);
     if (gConf.dockRows > 0 && [cfg respondsToSelector:setLRowsSel])
       callSetUInt(cfg, setLRowsSel, (NSUInteger)gConf.dockRows);
+    SEL setLSizeSel = sel_registerName("setLandscapeListSizeForIconSpacingCalculation:");
+    if (gConf.dockListH > 100.0 && [cfg respondsToSelector:setLSizeSel]) {
+      Method sm = class_getInstanceMethod(object_getClass(cfg), setLSizeSel);
+      const char *enc = sm ? method_getTypeEncoding(sm) : NULL;
+      if (enc && strstr(enc, "dd")) {
+        CGSize sz = CGSizeMake(gConf.dockWidth > 40.0 ? gConf.dockWidth : 76.0, gConf.dockListH);
+        ((void (*)(id, SEL, CGSize))objc_msgSend)(cfg, setLSizeSel, sz);
+        duoLog([NSString stringWithFormat:@"  -> dock lListSize=(%.1f,%.1f)", sz.width, sz.height]);
+      }
+    }
     if ([cfg respondsToSelector:setLInsSel]) {
       UIEdgeInsets adj = UIEdgeInsetsMake(gConf.dockTop, gConf.dockLeft, gConf.dockBottom, gConf.dockRight);
       callSetInsets(cfg, setLInsSel, adj);
