@@ -932,6 +932,12 @@ var duoCodePatches = []codePatch{
 	// 1170x2874 = 390x958 pt) does not strip Duo identity from the inner Home Screen (mov w0, #31; ret).
 	{addr: 0x1C4EBDBC0, keep: true, sum: "fee0434001e0eae47b65604639d3976b438a5d59978ed5aa3c12dd4d8c765c09",
 		words: []uint32{0x528003E0, 0xD65F03C0}},
+	// SpringBoardHome: in __SBHScreenTypeLookup's fallback for Duo inner screen (case 32 / D77,
+	// 669x951 pt), match by width >= 669 pt (fcmp d9, d2; b.lt) instead of requiring height >= 951 pt
+	// so a shorter unfolded foldable (e.g. Fold6 2007x2334 = 669x778 pt) still gets D77 (0x20)
+	// while the narrow 390 pt outer screen continues to fall through to standard iPhone layout.
+	{addr: 0x1C4E29EE8, keep: true, sum: "da04a3294b55f852387a1170f7daaaf9275cb57fbb687c6ce7a0a89c699a62f3",
+		words: []uint32{0x1E622120, 0xD503201F, 0xD503201F, 0x5400062B}},
 	// SpringBoard: skip the fixed -80 pt trailing width deduction reserved for Duo's outer side rail
 	// (0x22539e474: fadd d9, d9, d0 -> nop) and return empty rail reservation {0, 0.0, 0} for the
 	// cover display (x23 == 1 at 0x22539e0e8) so apps on narrow cover screens fill the full 390 pt width.
@@ -1548,7 +1554,7 @@ func patchCache(dir string) error {
 const (
 	watchCachePatchVersion = "2\n"        // 1: the empty face gallery; 2: appsRestoreFile
 	phoneCachePatchVersion = "phone-10\n" // 1: display gamut; 2: display query retry budget (also iPad); 3: ChronoServices PNG icons; 4: snapshots' gamut; 5: also iPad; 6: SpringBoard snapshot; 7: App Library search; 8: Clock and Calendar bases; 9: skip cameracaptured ISP shader prewarm; 10: AirPlay real-time PTP clock on host time
-	duoCachePatchVersion   = "duo-5\n"    // 1: initial arm64e_x1; 2: 8-bit BGRA framebuffer; 3: pin SBHScreenType to Duo; 4: outer -80pt width; 5: empty outer side-rail reservation
+	duoCachePatchVersion   = "duo-6\n"    // 1: initial arm64e_x1; 2: 8-bit BGRA framebuffer; 3: pin SBHScreenType to Duo; 4: outer -80pt width; 5: empty outer side-rail; 6: match D77 inner screen by width >= 669pt
 )
 
 func refreshCachePatches(root string) error {
