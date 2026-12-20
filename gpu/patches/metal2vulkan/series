@@ -111,5 +111,6 @@ link-allow-half-to-float-vertex-to-fragment-varyings.patch
 Runtime-keep-queued-index-releases-ahead-of-views.patch
 Forward-scalar-fragment-colors-from-known-struct-mem.patch
 Runtime-cache-permanent-graphics-pipeline-creation-f.patch
+Runtime-disable-optimal-color-AFBC-on-PanVK.patch
 AIR-bind-program-scope-textures-and-samplers-as-para.patch
 Runtime-make-a-heap-texture-an-image-of-its-own-wher.patch
