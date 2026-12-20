@@ -46,7 +46,7 @@ static DuoLayoutConf gConf = {
   .ltop = 46.0,
   .lleft = 24.0,
   .lbottom = 72.0,
-  .lright = 108.0,
+  .lright = 24.0,
   .dockCols = 1,
   .dockRows = 4,
   .dockTop = 45.0,
@@ -63,7 +63,8 @@ static IMP gOrigMaxSlotsForOrient = NULL;
 static IMP gOrigMaxSlots = NULL;
 static IMP gOrigMaxSlotsCurrent = NULL;
 static IMP gOrigRootPageWidth = NULL;
-static IMP gOrigDockListFrame = NULL;
+static IMP gOrigFrameForIconList = NULL;
+static IMP gOrigListLayoutSubviews = NULL;
 static const void *kAdjustedKey = &kAdjustedKey;
 
 static void duoLog(NSString *line) {
@@ -183,19 +184,49 @@ static CGFloat hookedRootPageWidth(id self, SEL _cmd) {
   return w;
 }
 
-static CGRect hookedDockListFrame(id self, SEL _cmd) {
-  CGRect f = ((CGRect (*)(id, SEL))gOrigDockListFrame)(self, _cmd);
-  static CGRect lastLogged = {{0, 0}, {0, 0}};
-  if (fabs(f.size.width - lastLogged.size.width) > 1.0 ||
-      fabs(f.size.height - lastLogged.size.height) > 1.0 ||
-      fabs(f.origin.y - lastLogged.origin.y) > 1.0) {
-    lastLogged = f;
-    CGRect sb = [self isKindOfClass:[UIView class]] ? ((UIView *)self).bounds : CGRectZero;
-    duoLog([NSString stringWithFormat:@"SBDockView bounds=(%.1f,%.1f,%.1f,%.1f) listFrame=(%.1f,%.1f,%.1f,%.1f)",
-        sb.origin.x, sb.origin.y, sb.size.width, sb.size.height,
-        f.origin.x, f.origin.y, f.size.width, f.size.height]);
+static CGRect hookedFrameForIconList(UIView *self, SEL _cmd, NSUInteger index) {
+  CGRect f = ((CGRect (*)(id, SEL, NSUInteger))gOrigFrameForIconList)(self, _cmd, index);
+  if (innerIsShorterThanNative(NULL, NULL) && gConf.slots == 1) {
+    CGFloat containerW = self.bounds.size.width;
+    // On Duo inner landscape (containerW ~778 pt), _frameForIconListAtIndex: still sizes each
+    // icon list to D77's half-screen width (~380 pt). Expand it to true full width minus the
+    // right vertical Dock rail (~96 pt) so all 6 columns live natively inside SBIconListView.bounds.
+    if (containerW >= 700.0 && f.size.width > 200.0 && f.size.width < 520.0) {
+      CGFloat targetW = containerW - 96.0;
+      static CGFloat lastOrigW = -1;
+      if (fabs(f.size.width - lastOrigW) > 1.0) {
+        lastOrigW = f.size.width;
+        duoLog([NSString stringWithFormat:@"_frameForIconListAtIndex:%lu orig=(%.1f,%.1f,%.1f,%.1f) -> w=%.1f (containerW=%.1f)",
+            (unsigned long)index, f.origin.x, f.origin.y, f.size.width, f.size.height, targetW, containerW]);
+      }
+      f.size.width = targetW;
+    }
   }
   return f;
+}
+
+static void hookedListLayoutSubviews(UIView *self, SEL _cmd) {
+  ((void (*)(id, SEL))gOrigListLayoutSubviews)(self, _cmd);
+  static BOOL loggedDock = NO;
+  if (loggedDock) return;
+  SEL locSel = sel_registerName("iconLocation");
+  NSString *loc = [self respondsToSelector:locSel]
+      ? ((id (*)(id, SEL))objc_msgSend)(self, locSel)
+      : nil;
+  if ([loc isKindOfClass:[NSString class]] && [loc isEqualToString:@"SBIconLocationDock"] &&
+      self.bounds.size.height > 200.0) {
+    loggedDock = YES;
+    UIView *sup = self.superview;
+    UIView *sup2 = sup ? sup.superview : nil;
+    duoLog([NSString stringWithFormat:@"DOCK list=(%.1f,%.1f,%.1f,%.1f) sup=%s(%.1f,%.1f,%.1f,%.1f) sup2=%s(%.1f,%.1f,%.1f,%.1f)",
+        self.frame.origin.x, self.frame.origin.y, self.frame.size.width, self.frame.size.height,
+        sup ? object_getClassName(sup) : "nil",
+        sup ? sup.frame.origin.x : 0, sup ? sup.frame.origin.y : 0,
+        sup ? sup.frame.size.width : 0, sup ? sup.frame.size.height : 0,
+        sup2 ? object_getClassName(sup2) : "nil",
+        sup2 ? sup2.frame.origin.x : 0, sup2 ? sup2.frame.origin.y : 0,
+        sup2 ? sup2.frame.size.width : 0, sup2 ? sup2.frame.size.height : 0]);
+  }
 }
 
 static BOOL hookedPointInside(UIView *self, SEL _cmd, CGPoint point, UIEvent *event) {
@@ -399,8 +430,10 @@ __attribute__((constructor)) static void installDuoLayout(void) {
              (IMP)hookedMaxSlotsCurrent, &gOrigMaxSlotsCurrent);
   hookMethod("SBRootFolderView", "_pageWidth",
              (IMP)hookedRootPageWidth, &gOrigRootPageWidth);
-  hookMethod("SBDockView", "dockListViewFrame",
-             (IMP)hookedDockListFrame, &gOrigDockListFrame);
+  hookMethod("SBFolderView", "_frameForIconListAtIndex:",
+             (IMP)hookedFrameForIconList, &gOrigFrameForIconList);
+  hookMethod("SBIconListView", "layoutSubviews",
+             (IMP)hookedListLayoutSubviews, &gOrigListLayoutSubviews);
   hookIconListHitTest();
   hookIconListModelGridSize();
   duoLog([NSString stringWithFormat:@"installed DuoLayout (full-width single-slot, root=%dx%d lIns=(%.0f,%.0f,%.0f,%.0f))",
