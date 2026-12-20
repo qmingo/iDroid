@@ -114,3 +114,4 @@ Runtime-cache-permanent-graphics-pipeline-creation-f.patch
 Runtime-disable-optimal-color-AFBC-on-PanVK.patch
 AIR-bind-program-scope-textures-and-samplers-as-para.patch
 Runtime-make-a-heap-texture-an-image-of-its-own-wher.patch
+Runtime-keep-Adreno-sampled-target-layout-full-pass-.patch

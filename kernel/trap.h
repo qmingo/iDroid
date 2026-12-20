@@ -226,6 +226,12 @@ const char* firmlink_mount(const char* guest);
 // The audit user id (auid) for an audit session id (bsd_misc.cpp), or -1 (AU_DEFAUDITID).
 int32_t audit_auid_of(int32_t asid);
 
+// Auto-redeems a received Mach voucher's bank persona for the receiving process, matching
+// XNU's ipc_voucher_receive_postprocessing / bank_task_can_adopt_persona.
+uint32_t voucher_receive_persona(uint32_t sender_persona);
+// Whether the calling process may adopt arbitrary personas (BANK_PERSONA_ADOPT_ANY).
+bool persona_adopt_any();
+
 // Snapshot membership and metadata across session adoption/reclamation. Call outside
 // the IPC lock; message construction already pins its lookup with that lock.
 struct AuditIdentity { int32_t asid, auid; };
@@ -243,6 +249,7 @@ Sys named_sem_unlink(const char* name);
 // APFS fsctl/ffsctl handlers and path getattrlist (bsd_fs.cpp).
 bool apfs_fsctl(int fd, uint64_t path_addr, uint32_t req, uint64_t data, uint64_t options, Sys* out);
 Sys getattrlist_path(const char* guest_path, uint64_t alist, uint64_t buf, size_t size, uint64_t options);
+Sys fsctl_call(int n, const uint64_t* a);
 
 const char* bsd_name(int num);
 const char* mach_name(int num);

@@ -157,6 +157,20 @@ if [ -f "$O/lib/arm64-v8a/libidroid_vulkan.so" ]; then
   cat build/gpu/driver/LICENSES.txt >> "$O/assets/NOTICES.txt"
   (cd "$O" && zip -q base.apk assets/NOTICES.txt)
 fi
+# App Store SAP signer (scripts/build-sapd.sh): packaged beside libgpuhost.so as libsapd.so.
+if [ -f build/android/sapd ]; then
+  mkdir -p "$O/lib/arm64-v8a" "$O/assets"
+  STRIP="$(dirname "$CC")/llvm-strip"
+  if [ -x "$STRIP" ]; then
+    "$STRIP" -o "$O/lib/arm64-v8a/libsapd.so" build/android/sapd
+  else
+    cp build/android/sapd "$O/lib/arm64-v8a/libsapd.so"
+  fi
+  cat tools/sapd/NOTICES.txt >> "$O/assets/NOTICES.txt"
+  (cd "$O" && zip -q base.apk lib/arm64-v8a/libsapd.so assets/NOTICES.txt)
+else
+  echo "build-apk.sh: no build/android/sapd: App Store Mescal/SAP signing unavailable"
+fi
 if [ -f app/libs/LICENSES.txt ]; then
   mkdir -p "$O/assets"
   cat app/libs/LICENSES.txt >> "$O/assets/NOTICES.txt"
@@ -192,10 +206,19 @@ else
 fi
 # GuestFiles installs the bundled daemons in /usr/libexec and registers their jobs.
 mkdir -p "$O/assets/daemons"
-for daemon in build/guest-installer/idroid-installd build/guest-installer/idroid-pkgclient \
-              build/guest-installer/idroid-map-snapshot.dylib build/guest-installer/idroid-sensors.dylib \
-              build/guest-installer/idroid-duo-layout.dylib \
-              build/guest-dns/idroid-dns build/guest-location/idroid-location; do
+for daemon in \
+  build/guest-installer/idroid-installd \
+  build/guest-installer/idroid-pkgclient \
+  build/guest-installer/idroid-map-snapshot.dylib \
+  build/guest-installer/idroid-sensors.dylib \
+  build/guest-installer/idroid-duo-layout.dylib \
+  build/guest-dns/idroid-dns \
+  build/guest-location/idroid-location \
+  build/guest-store/redwood_anisetted \
+  build/guest-store/redwood_fpdec \
+  build/guest-store/redwood_bio_ctl \
+  build/guest-store/libidroid_store.dylib \
+  build/guest-store/idroid-inject.conf; do
   if [ -f "$daemon" ]; then
     cp "$daemon" "$O/assets/daemons/"
   else

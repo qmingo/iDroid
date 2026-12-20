@@ -28,7 +28,7 @@ name: APK
 
 on:
   push:
-    branches: [main, fold6-duo]
+    branches: [main, fold6-duo, fold6-test]
     tags: ['v*']
     paths-ignore: ['site/**', '**/*.md', '.github/workflows/site.yml', '.github/workflows/issues.yml', '.github/workflows/pr-review.yml', '.github/workflows/docker.yml', '.github/workflows/cache-prune.yml', '.github/ISSUE_TEMPLATE/**', '.github/scripts/**', '.github/prompts/**']
   pull_request:
@@ -69,8 +69,8 @@ jobs:
         run: |
           INPUTS=$(git ls-files -s -- guest site/idroid-logo.svg scripts/build-camera.sh \
             scripts/build-audio.sh scripts/build-gamepad.sh scripts/build-installer.sh scripts/build-dns.sh \
-            scripts/build-location.sh \
-            scripts/build-gpu.sh gpu/env.sh gpu/sources.lock gpu/patches/reims-vgpu gpu/bundle)
+            scripts/build-store.sh scripts/build-location.sh scripts/build-gpu.sh \
+            gpu/env.sh gpu/sources.lock gpu/patches/reims-vgpu gpu/bundle .github/workflows/apk.yml)
           [ -n "$INPUTS" ]
           echo "key=ios-xcode-${XCODE_VERSION}-$(printf '%s\n' "$INPUTS" | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v6
@@ -112,6 +112,15 @@ jobs:
           scripts/build-installer.sh
           scripts/build-dns.sh
           scripts/build-location.sh
+      - uses: actions/cache@v6
+        with:
+          path: |
+            work/src/apple-auth
+            work/src/mbedtls
+          key: store-src-${{ hashFiles('scripts/build-store.sh', 'guest/store/apple-auth-store-v1-md.patch') }}
+          restore-keys: store-src-
+      - name: Store, Anisette and FairPlay daemons (iOS)
+        run: scripts/build-store.sh
       - name: Metal bundles
         if: steps.bundle.outputs.cache-hit != 'true'
         run: |
@@ -123,7 +132,7 @@ jobs:
         run: |
           mkdir -p build/ios
           tar -cf build/ios/ios.tar -C build camera guest-audio guest-audio-mac guest-gamepad guest-installer guest-dns \
-            guest-location \
+            guest-store guest-location \
             gpu/bundle/reims-graphics.bundle gpu/bundle-watch/reims-graphics.bundle \
             gpu/bundle-mac/reims-graphics.bundle
           ls -l build/ios
@@ -160,6 +169,7 @@ jobs:
           JAR="$ANDROID_HOME/platforms/android-37.0/android.jar"
           [ -f "$JAR" ] || yes | "$SDKMANAGER" "platforms;android-37.0" >/dev/null
           test -f "$JAR"
+          command -v cmake >/dev/null || { sudo apt-get update -q && sudo apt-get install -y -q cmake; }
           command -v ninja >/dev/null || { sudo apt-get update -q && sudo apt-get install -y -q ninja-build; }
 
       - uses: actions/setup-go@v7
@@ -264,6 +274,19 @@ jobs:
           tar -xf build/ios/ios.tar -C build
           tar -tf build/ios/ios.tar | cut -d/ -f1-3 | sort -u
 
+      - uses: actions/cache@v6
+        with:
+          path: |
+            work/unicorn-2.1.4.tar.gz
+            build/unicorn/android
+            tools/sapd/target
+          key: sapd-linux-${{ hashFiles('scripts/build-sapd.sh', 'tools/sapd/Cargo.lock', 'tools/sapd/patches/**', 'tools/sapd/build.rs', 'tools/sapd/src/**', '.github/workflows/apk.yml') }}
+          restore-keys: sapd-linux-
+      - name: App Store SAP signer (sapd)
+        run: |
+          rustup target add aarch64-linux-android
+          JOBS=$(nproc) scripts/build-sapd.sh android
+
       - name: GPU library
         if: steps.gpu-dist.outputs.cache-hit != 'true'
         run: |
@@ -330,7 +353,7 @@ jobs:
         run: |
           scripts/build-apk.sh | tee build/apk.log
           # Every part is in it: build-apk.sh only warns about a missing one.
-          if grep '^build-apk.sh: no' build/apk.log; then exit 1; fi
+          if grep '^build-apk.sh: no ' build/apk.log | grep -v '^build-apk.sh: no git '; then exit 1; fi
           unzip -l build/apk/idroid.apk > build/apk-contents.txt
           for lib in libidroid_vulkan.so libvulkan_freedreno.so libvulkan_panfrost.so; do
             grep -q "lib/arm64-v8a/$lib\$" build/apk-contents.txt ||

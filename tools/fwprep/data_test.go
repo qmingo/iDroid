@@ -8,6 +8,8 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
+	"syscall"
 	"testing"
 
 	"github.com/blacktop/go-plist"
@@ -350,6 +352,317 @@ func TestPruneLaunchdCache(t *testing.T) {
 	os.Remove(filepath.Join(xpcDir, ".launchd.pruned"))
 	if err := pruneLaunchdCache(root); err != nil {
 		t.Fatalf("re-prune from .orig: %v", err)
+	}
+}
+
+func TestStoreAndICloudDaemonsReenabled(t *testing.T) {
+	reenabled := []string{
+		"com.apple.akd",
+		"com.apple.appleaccountd",
+		"com.apple.appleidsetupd",
+		"com.apple.apsd",
+		"com.apple.appstored",
+		"com.apple.itunesstored",
+		"com.apple.cloudd",
+		"com.apple.cdpd",
+		"com.apple.ind",
+		"com.apple.followupd",
+		"com.apple.familycircled",
+		"com.apple.amsaccountsd",
+		"com.apple.amsengagementd",
+		"com.apple.jetpackassetd",
+		"com.apple.passd",
+		"com.apple.ctkd",
+		"com.apple.identityservicesd",
+		"com.apple.syncdefaultsd",
+		"com.apple.findmy.findmylocated",
+		"com.apple.icloud.findmydeviced",
+		"com.apple.icloud.searchpartyd",
+	}
+	keptDisabled := []string{
+		"com.apple.adid",
+		"com.apple.fairplayd.H2",
+		"com.apple.fairplayd.A2",
+		"com.apple.watchdogd",
+		"com.apple.devicecheckd",
+	}
+
+	disabledSet := make(map[string]bool, len(launchdDisabledLabels))
+	for _, lbl := range launchdDisabledLabels {
+		disabledSet[lbl] = true
+	}
+	for _, lbl := range reenabled {
+		if disabledSet[lbl] {
+			t.Errorf("%s is still in launchdDisabledLabels", lbl)
+		}
+	}
+	for _, lbl := range keptDisabled {
+		if !disabledSet[lbl] {
+			t.Errorf("%s should remain in launchdDisabledLabels", lbl)
+		}
+	}
+	if !launchdCoreKeepLabels["com.apple.apsd"] {
+		t.Error("com.apple.apsd missing from launchdCoreKeepLabels")
+	}
+	if !launchdCoreKeepLabels["com.redwood.anisetted"] {
+		t.Error("com.redwood.anisetted missing from launchdCoreKeepLabels")
+	}
+
+	// Existing roots with the re-enabled daemons disabled in disabled.plist must have them re-enabled.
+	db := filepath.Join(t.TempDir(), "com.apple.xpc.launchd")
+	if err := os.MkdirAll(db, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	oldDisabled := map[string]any{}
+	for _, lbl := range reenabled {
+		oldDisabled[lbl] = true
+	}
+	oldBytes, err := plist.MarshalIndent(oldDisabled, plist.XMLFormat, "\t")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(db, "disabled.plist"), oldBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := disableDaemons(db, false); err != nil {
+		t.Fatalf("disableDaemons: %v", err)
+	}
+	raw, err := os.ReadFile(filepath.Join(db, "disabled.plist"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gotDisabled map[string]any
+	if _, err := plist.Unmarshal(raw, &gotDisabled); err != nil {
+		t.Fatal(err)
+	}
+	for _, lbl := range reenabled {
+		if _, off := gotDisabled[lbl]; off {
+			t.Errorf("%s still disabled in disabled.plist", lbl)
+		}
+	}
+	for _, lbl := range keptDisabled {
+		if gotDisabled[lbl] != true {
+			t.Errorf("%s missing from disabled.plist", lbl)
+		}
+	}
+
+	// Verify pruneLaunchdCache preserves eager apsd, strips eager keys from on-demand akd/appstored,
+	// and removes fairplayd.H2.
+	root := t.TempDir()
+	xpcDir := filepath.Join(root, "System/Library/xpc")
+	if err := os.MkdirAll(xpcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cachePath := filepath.Join(xpcDir, "launchd.plist")
+	if err := writePlist(cachePath, map[string]any{
+		"LaunchDaemons": map[string]any{
+			"/System/Library/LaunchDaemons/com.apple.apsd.plist": map[string]any{
+				"Label":        "com.apple.apsd",
+				"RunAtLoad":    true,
+				"KeepAlive":    true,
+				"LaunchEvents": map[string]any{"com.apple.notifyd.matching": map[string]any{}},
+				"MachServices": map[string]any{"com.apple.apsd": true},
+			},
+			"/System/Library/LaunchDaemons/com.apple.akd.plist": map[string]any{
+				"Label":        "com.apple.akd",
+				"RunAtLoad":    true,
+				"KeepAlive":    true,
+				"MachServices": map[string]any{"com.apple.ak.auth.xpc": true},
+			},
+			"/System/Library/LaunchDaemons/com.apple.appstored.plist": map[string]any{
+				"Label":        "com.apple.appstored",
+				"RunAtLoad":    true,
+				"MachServices": map[string]any{"com.apple.appstored.xpc": true},
+			},
+			"/System/Library/LaunchDaemons/com.apple.fairplayd.H2.plist": map[string]any{
+				"Label":        "com.apple.fairplayd.H2",
+				"MachServices": map[string]any{"com.apple.fairplayd": true},
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := pruneLaunchdCache(root); err != nil {
+		t.Fatalf("pruneLaunchdCache: %v", err)
+	}
+	raw, err = os.ReadFile(cachePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	if _, err := plist.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	lds := doc["LaunchDaemons"].(map[string]any)
+	apsd, ok := lds["/System/Library/LaunchDaemons/com.apple.apsd.plist"].(map[string]any)
+	if !ok || apsd["RunAtLoad"] != true || apsd["KeepAlive"] != true || apsd["LaunchEvents"] == nil {
+		t.Fatalf("apsd did not stay eager: %#v", apsd)
+	}
+	for _, key := range []string{
+		"/System/Library/LaunchDaemons/com.apple.akd.plist",
+		"/System/Library/LaunchDaemons/com.apple.appstored.plist",
+	} {
+		job, ok := lds[key].(map[string]any)
+		if !ok {
+			t.Fatalf("%s missing after prune", key)
+		}
+		for _, k := range []string{"RunAtLoad", "KeepAlive", "LaunchEvents"} {
+			if _, exists := job[k]; exists {
+				t.Errorf("%s still has %s", key, k)
+			}
+		}
+		if _, hasMach := job["MachServices"].(map[string]any); !hasMach {
+			t.Errorf("%s lost MachServices: %#v", key, job)
+		}
+	}
+	if _, ok := lds["/System/Library/LaunchDaemons/com.apple.fairplayd.H2.plist"]; ok {
+		t.Error("com.apple.fairplayd.H2 was not removed")
+	}
+}
+
+func TestAnisettedJob(t *testing.T) {
+	root := t.TempDir()
+	cache := filepath.Join(root, "System/Library/xpc/launchd.plist")
+	daemon := filepath.Join(root, "usr/libexec/redwood_anisetted")
+	if err := os.MkdirAll(filepath.Dir(cache), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := writePlist(cache, map[string]any{"LaunchDaemons": map[string]any{}}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Absent binary -> job is not registered.
+	if err := ensureOwnJobs(root); err != nil {
+		t.Fatalf("ensureOwnJobs (absent): %v", err)
+	}
+	readJobs := func() map[string]any {
+		raw, err := os.ReadFile(cache)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var doc map[string]any
+		if _, err := plist.Unmarshal(raw, &doc); err != nil {
+			t.Fatal(err)
+		}
+		return doc["LaunchDaemons"].(map[string]any)
+	}
+	if got := readJobs()[anisettedJobKey]; got != nil {
+		t.Fatalf("anisetted registered despite absent binary: %#v", got)
+	}
+
+	// Present binary -> job is registered with expected attributes.
+	if err := os.MkdirAll(filepath.Dir(daemon), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(daemon, []byte("stub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureOwnJobs(root); err != nil {
+		t.Fatalf("ensureOwnJobs (present): %v", err)
+	}
+	jobs := readJobs()
+	if !reflect.DeepEqual(jobs[anisettedJobKey], anisettedJob()) {
+		t.Fatalf("anisetted job = %#v, want %#v", jobs[anisettedJobKey], anisettedJob())
+	}
+	job := jobs[anisettedJobKey].(map[string]any)
+	if job["UserName"] != "root" || job["RunAtLoad"] != true || job["KeepAlive"] != true {
+		t.Fatalf("unexpected anisetted job flags: %#v", job)
+	}
+
+	// Idempotent second call leaves file intact.
+	if err := ensureOwnJobs(root); err != nil {
+		t.Fatalf("ensureOwnJobs (idempotent): %v", err)
+	}
+	if !reflect.DeepEqual(readJobs()[anisettedJobKey], anisettedJob()) {
+		t.Fatalf("anisetted job changed on second run")
+	}
+
+	// Removing binary removes job on next run.
+	if err := os.Remove(daemon); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureOwnJobs(root); err != nil {
+		t.Fatalf("ensureOwnJobs (removed): %v", err)
+	}
+	if got := readJobs()[anisettedJobKey]; got != nil {
+		t.Fatalf("anisetted job remained after binary removal: %#v", got)
+	}
+}
+
+func TestPrepareDataStoreAndAPNsPaths(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, "root")
+	if err := os.MkdirAll(filepath.Join(root, "System/Library/CoreServices"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := writePlist(filepath.Join(root, "System/Library/CoreServices/SystemVersion.plist"), map[string]any{
+		"ProductBuildVersion": "24B156",
+		"ProductVersion":      "27.2.1",
+		"ProductName":         "iPhone OS",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Pre-populate non-empty disks/disk0s1 so makeDisk skips invoking ikernel/newfs_apfs.
+	if err := os.MkdirAll(filepath.Join(base, "disks"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(base, "disks/disk0s1"), []byte("NXSB"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate Android Zygote's umask 0077.
+	oldMask := syscall.Umask(0o077)
+	defer syscall.Umask(oldMask)
+
+	if err := prepareData(root, "", false); err != nil {
+		t.Fatalf("prepareData: %v", err)
+	}
+
+	v := filepath.Join(root, "private/var")
+	for _, check := range []struct {
+		rel  string
+		want os.FileMode
+	}{
+		{"hakios_sapd/adi", 0o755},
+		{"hakios/fairplay", 0o700},
+		{"mobile/Library/ApplePushService", 0o755},
+	} {
+		st, err := os.Stat(filepath.Join(v, check.rel))
+		if err != nil {
+			t.Fatalf("stat %s: %v", check.rel, err)
+		}
+		if !st.IsDir() {
+			t.Errorf("%s is not a directory", check.rel)
+		}
+		if st.Mode().Perm() != check.want {
+			t.Errorf("%s mode = %#o, want %#o", check.rel, st.Mode().Perm(), check.want)
+		}
+	}
+
+	aniURLPath := filepath.Join(v, "hakios_sapd/anisette_url.txt")
+	cdpdPath := filepath.Join(v, "hakios_sapd/cdpd_guard.txt")
+	if b, err := os.ReadFile(aniURLPath); err != nil || string(b) != "http://127.0.0.1:6969\n" {
+		t.Fatalf("anisette_url.txt = %q (%v), want default", string(b), err)
+	}
+	if b, err := os.ReadFile(cdpdPath); err != nil || string(b) != "1\n" {
+		t.Fatalf("cdpd_guard.txt = %q (%v), want default", string(b), err)
+	}
+
+	// Existing user configs must not be overwritten on subsequent prepareData runs.
+	if err := os.WriteFile(aniURLPath, []byte("http://10.0.0.2:6969\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cdpdPath, []byte("0\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := prepareData(root, "", false); err != nil {
+		t.Fatalf("second prepareData: %v", err)
+	}
+	if b, err := os.ReadFile(aniURLPath); err != nil || string(b) != "http://10.0.0.2:6969\n" {
+		t.Fatalf("anisette_url.txt overwritten: %q (%v)", string(b), err)
+	}
+	if b, err := os.ReadFile(cdpdPath); err != nil || string(b) != "0\n" {
+		t.Fatalf("cdpd_guard.txt overwritten: %q (%v)", string(b), err)
 	}
 }
 

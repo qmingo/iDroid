@@ -98,6 +98,7 @@ bool net_ctl_fd(int fd);
 Sys net_ctl_write(int fd, const void* buf, size_t len);
 bool net_ioctl(int fd, uint32_t cmd, uint64_t arg, Sys* out);
 bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out);
+Sys fsctl_call(int n, const uint64_t* a);
 const char* mount_point(int32_t fsid);
 bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out);
 Sys csops(Ctx& c, const uint64_t* a, bool with_audit_token);
@@ -3615,6 +3616,14 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         if (args.out_ptr) memcpy(gp<uint8_t>(args.out_ptr), &out, 8);
         return Sys::ok();
       }
+      if (policy && strcmp(policy, "AMFI") == 0 && call == 96) {
+        // amfi_interface_query_bootarg_state: set non-enforcing flags (0x86) so ExtensionKit
+        // accepts /System/Library/xpc/extensions.plist without requiring AMFI IOKit verification.
+        if (!vm::range_in_guest(a[2], 8)) return Sys::fail(d::EFAULT_);
+        uint64_t state = 0x86;
+        memcpy(gp<uint8_t>(a[2]), &state, 8);
+        return Sys::ok();
+      }
       if (policy && strcmp(policy, "AMFI") == 0 && call == 102) {
         // amfi_launch_constraint_matches_process(audit token, lwcr, size, result): every
         // process satisfies every constraint. The result (0x404 bytes) starts with the code,
@@ -3678,7 +3687,9 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         const int32_t target_pid = static_cast<int32_t>(args[1]);
         uint64_t result = 0;
         if (!args[2]) {
-          result = proc::sandboxed(target_pid) ? 1 : 0;
+          bool ls_peer = target_pid != proc::self_pid() &&
+                         (!strcmp(g_exe_path, "/usr/libexec/lsd") || !strcmp(g_exe_path, "/usr/libexec/pkd"));
+          result = (!ls_peer && proc::sandboxed(target_pid)) ? 1 : 0;
         } else {
           char op[64];
           if (int e = copy_in_str(args[2], op, sizeof op)) return Sys::fail(e);
@@ -3775,7 +3786,19 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         if (int e = sandbox::release_extension(handle)) return Sys::fail(e);
         return Sys::ok();
       }
-      if (policy && strcmp(policy, "Sandbox") == 0) return Sys::ok();
+      if (policy && strcmp(policy, "Sandbox") == 0) {
+        uint64_t args[4]{};
+        if (a[2] && vm::range_in_guest(a[2], sizeof args)) {
+          memcpy(args, gp<uint8_t>(a[2]), sizeof args);
+          ILOG(kMissing, "__mac_syscall Sandbox %u (%s) args=[%#llx, %#llx, %#llx, %#llx]",
+               call, g_exe_path, (unsigned long long)args[0], (unsigned long long)args[1],
+               (unsigned long long)args[2], (unsigned long long)args[3]);
+        } else {
+          ILOG(kMissing, "__mac_syscall Sandbox %u (%s) a2=%#llx", call, g_exe_path,
+               (unsigned long long)a[2]);
+        }
+        return Sys::ok();
+      }
       if (policy && strcmp(policy, "Quarantine") == 0) {
         if (d::g_macos_ssv && call >= 80 && call <= 83) return quarantine_file(call, a[2]);
         if (call == 87) return Sys::ok();  // qtn_proc_apply_to_self
@@ -4014,7 +4037,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       // afterwards (fstat, kevent, close), which a plain read-only descriptor answers.
       dflags &= ~d::O_EVTONLY_;
       // The flags are open(2)'s, with O_SYMLINK and O_NOFOLLOW_ANY already among them.
-      const int lflags = d::open_flags_to_linux(dflags);
+      const int base_lflags = d::open_flags_to_linux(dflags);
       // The descriptor is the call's result, and it is answered only if it is the file that was
       // named: the volume it is on and its number in it. A cached path that has since been
       // replaced (the same name, another file) would otherwise hand back the wrong one.
@@ -4024,7 +4047,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       // before the identity below could say it is the wrong one. O_CREAT has nothing to make
       // here in any case - an object number is a file that already exists - so it is dropped
       // and the truncation is the descriptor's own, once the descriptor is known to be right.
-      const int destructive = lflags & (O_TRUNC | O_APPEND);
+      const int destructive = base_lflags & (O_TRUNC | O_APPEND);
       // getattrlist returns object 2 for a volume root. revisiond reopens
       // that directory by ID before it will store a document version. It
       // has no entry in the inode cache and its Linux inode need not be 2.
@@ -4039,6 +4062,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
           *stale_out = (e == d::ENOENT_ || e == d::ENOTDIR_);
           return -1;
         }
+        const int lflags = d::open_flags_to_linux(dflags, host);
         auto path_stale = [&]() {
           struct stat st;
           int rc = (lflags & O_NOFOLLOW) ? lstat(host, &st) : stat(host, &st);
@@ -4158,7 +4182,15 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       memcpy(gp<char>(a[0]), known, len);
       return Sys::ok(len);
     }
+    case B___disable_threadsignal: return Sys::ok();
+    case B_net_qos_guideline: {
+      if (!a[0] || a[1] != 16) return Sys::fail(d::EINVAL_);
+      if (!vm::range_in_guest(a[0], 16)) return Sys::fail(d::EFAULT_);
+      return Sys::ok(0);
+    }
     case B_crossarch_trap: return Sys::fail(d::ENOTSUP_);
+    case B_quotactl: return Sys::fail(d::ENOTSUP_);
+    case B_fsctl: case B_ffsctl: return fsctl_call(n, a);
     case B_proc_info: return proc_info(c, a);
     case B_proc_info_extended_id: return proc_info_extended_id(c, a);
     default: {

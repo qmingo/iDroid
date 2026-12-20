@@ -377,6 +377,25 @@
     <string name="exit_launch">Kernel launch failed</string>
     <string name="exit_status">Guest exited after %1$d s (status %2$d)\nLast log category (may be unrelated) — %3$s</string>
     <string-array name="exit_categories"><item>unknown</item><item>guest breakpoint</item><item>panic</item><item>abort</item><item>exit</item></string-array>
+    <!-- Apple ID / iCloud / App Store (SettingsActivity). -->
+    <string name="store_section">Apple ID / iCloud / App Store</string>
+    <string name="store_apns_import">Import APNs identity (.p12)</string>
+    <string name="store_apns_status_ok">Installed (apns_identity.p12)</string>
+    <string name="store_apns_status_missing">Not imported</string>
+    <string name="store_apns_imported">APNs identity imported</string>
+    <string name="store_apns_invalid">Invalid .p12 file (expected 128 B – 64 KiB)</string>
+    <string name="store_cred_import">Import FairPlay credential</string>
+    <string name="store_cred_status_one">1 credential installed</string>
+    <string name="store_cred_status_ok">%1$d credentials installed</string>
+    <string name="store_cred_status_missing">No credentials imported</string>
+    <string name="store_cred_selector_title">FairPlay credential selector</string>
+    <string name="store_cred_selector_message">Enter &lt;8hex_user&gt;:&lt;8hex_key&gt; for this credential.bin:</string>
+    <string name="store_cred_selector_hint">01234567:89abcdef</string>
+    <string name="store_cred_selector_invalid">Expected 8 hex digits, colon, 8 hex digits</string>
+    <string name="store_cred_invalid">Invalid credential.bin (must be exactly 16 bytes)</string>
+    <string name="store_cred_imported">Imported %1$s</string>
+    <string name="store_import_failed">Import failed: %1$s</string>
+    <string name="store_footer">Credentials apply on the next boot or daemon restart.</string>
     <string name="running_channel">System running</string>
     <string name="running_title">iOS is running</string>
     <string name="running_text">Kept running in the background, so its notifications and timers go on.</string>

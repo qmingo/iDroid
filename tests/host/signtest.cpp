@@ -164,8 +164,9 @@ static std::vector<uint8_t> make_macho(uint32_t cputype, uint32_t filetype, uint
   return b;
 }
 
-static bool verify_signed_slice(const uint8_t* d, size_t len, const char* want_ident,
-                                uint64_t want_exec_flags) {
+static bool verify_signed_slice_ex(const uint8_t* d, size_t len, const char* want_ident,
+                                   const char* want_team, const char* want_ents,
+                                   uint64_t want_exec_flags) {
   if (len < 32 || adhoc_le32(d) != ADHOC_MH_MAGIC_64) return false;
   uint32_t ncmds = adhoc_le32(d + 16), sizeofcmds = adhoc_le32(d + 20);
   if (32u + sizeofcmds > len) return false;
@@ -196,7 +197,8 @@ static bool verify_signed_slice(const uint8_t* d, size_t len, const char* want_i
   const uint8_t* sb = d + cs_off;
   if (adhoc_be32(sb) != ADHOC_CSMAGIC_EMBEDDED_SIGNATURE) return false;
   uint32_t sb_len = adhoc_be32(sb + 4), count = adhoc_be32(sb + 8);
-  if (sb_len > cs_sz || count != 1) return false;
+  bool expect_ents = (want_ents != nullptr && want_ents[0] != '\0');
+  if (sb_len > cs_sz || count != (expect_ents ? 3u : 1u)) return false;
   uint32_t btype = adhoc_be32(sb + 12), boff = adhoc_be32(sb + 16);
   if (btype != 0 || boff + 88 > sb_len) return false;
 
@@ -211,11 +213,46 @@ static bool verify_signed_slice(const uint8_t* d, size_t len, const char* want_i
   uint32_t n_spec = adhoc_be32(cd + 24);
   uint32_t n_code = adhoc_be32(cd + 28);
   uint32_t code_limit = adhoc_be32(cd + 32);
-  if (n_spec != 0 || code_limit != cs_off) return false;
+  uint32_t team_off = adhoc_be32(cd + 48);
+  if (n_spec != (expect_ents ? 5u : 0u) || code_limit != cs_off) return false;
   if (cd[36] != 32 || cd[37] != 2 || cd[39] != 14) return false;
   uint64_t exec_flags = ((uint64_t)adhoc_be32(cd + 80) << 32) | adhoc_be32(cd + 84);
   if (exec_flags != want_exec_flags) return false;
   if (strcmp((const char*)(cd + ident_off), want_ident) != 0) return false;
+  if (want_team && want_team[0]) {
+    if (team_off == 0 || team_off >= hash_off || strcmp((const char*)(cd + team_off), want_team) != 0)
+      return false;
+  } else {
+    if (team_off != 0) return false;
+  }
+
+  if (expect_ents) {
+    uint32_t rtype = adhoc_be32(sb + 20), roff = adhoc_be32(sb + 24);
+    if (rtype != ADHOC_CSSLOT_REQUIREMENTS || roff + ADHOC_REQUIREMENTS_SIZE > sb_len) return false;
+    const uint8_t* rb = sb + roff;
+    if (adhoc_be32(rb) != ADHOC_CSMAGIC_REQUIREMENTS || adhoc_be32(rb + 4) != ADHOC_REQUIREMENTS_SIZE)
+      return false;
+    uint8_t expect_req_hash[32];
+    adhoc_sha256(rb, ADHOC_REQUIREMENTS_SIZE, expect_req_hash);
+    if (memcmp(cd + hash_off - ADHOC_CSSLOT_REQUIREMENTS * 32u, expect_req_hash, 32) != 0) return false;
+
+    uint32_t etype = adhoc_be32(sb + 28), eoff = adhoc_be32(sb + 32);
+    if (etype != ADHOC_CSSLOT_ENTITLEMENTS || eoff + 8 > sb_len) return false;
+    const uint8_t* eb = sb + eoff;
+    uint32_t emagic = adhoc_be32(eb), elen = adhoc_be32(eb + 4);
+    size_t want_len = strlen(want_ents);
+    if (emagic != ADHOC_CSMAGIC_EMBEDDED_ENTITLEMENTS || eoff + elen > sb_len || elen != 8u + want_len)
+      return false;
+    if (memcmp(eb + 8, want_ents, want_len) != 0) return false;
+    uint8_t expect_ent_hash[32];
+    adhoc_sha256(eb, elen, expect_ent_hash);
+    if (memcmp(cd + hash_off - 5u * 32u, expect_ent_hash, 32) != 0) return false;
+    uint8_t zeros[32] = {};
+    for (uint32_t s = 1; s <= 4; ++s) {
+      if (s == ADHOC_CSSLOT_REQUIREMENTS) continue;
+      if (memcmp(cd + hash_off - s * 32u, zeros, 32) != 0) return false;
+    }
+  }
 
   uint32_t expect_slots = (code_limit + 16384u - 1u) / 16384u;
   if (n_code != expect_slots) return false;
@@ -227,6 +264,11 @@ static bool verify_signed_slice(const uint8_t* d, size_t len, const char* want_i
     if (memcmp(cd + hash_off + (size_t)i * 32u, expect, 32) != 0) return false;
   }
   return true;
+}
+
+static bool verify_signed_slice(const uint8_t* d, size_t len, const char* want_ident,
+                                uint64_t want_exec_flags) {
+  return verify_signed_slice_ex(d, len, want_ident, nullptr, nullptr, want_exec_flags);
 }
 
 static bool verify_entitled_slice(const uint8_t* d, size_t len, const char* want_ident,
@@ -1060,6 +1102,103 @@ int main() {
       unlink(ro_bin.c_str());
       rmdir(ro_dir.c_str());
     }
+  }
+
+  // 7. Resigning already-signed thin & fat Mach-O preserves entitlements, ident, and team_id
+  {
+    const char* ents =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
+        "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+        "<plist version=\"1.0\"><dict>"
+        "<key>application-identifier</key><string>ABCDE12345.com.example.entapp</string>"
+        "<key>com.apple.developer.team-identifier</key><string>ABCDE12345</string>"
+        "<key>get-task-allow</key><true/>"
+        "</dict></plist>\n";
+    size_t ents_len = strlen(ents);
+
+    std::string p = std::string(dir) + "/SignedApp";
+    auto raw = make_macho(ADHOC_CPU_TYPE_ARM64, ADHOC_MH_EXECUTE, 0x8000, 0x124);
+    check(write_file(p, raw.data(), raw.size()), "write thin MH_EXECUTE for resign");
+    check(adhoc_resign_with_entitlements(p.c_str(), "com.example.entapp", "ABCDE12345",
+                                         reinterpret_cast<const uint8_t*>(ents),
+                                         ents_len) == ADHOC_SIGN_SIGNED,
+          "initial sign with entitlements and team_id");
+    std::vector<uint8_t> signed_bytes;
+    check(read_file(p, &signed_bytes), "read signed app with entitlements");
+    check(verify_signed_slice_ex(signed_bytes.data(), signed_bytes.size(),
+                                 "com.example.entapp", "ABCDE12345", ents, 1),
+          "verify initial signature with entitlements & team_id");
+    check(adhoc_sign_file(p.c_str(), "should.skip") == ADHOC_SIGN_SKIPPED,
+          "adhoc_sign_file skips already-signed binary with entitlements");
+
+    // Mutate __TEXT bytes (simulating FairPlay page decryption) and resign preserving metadata.
+    signed_bytes[0x4010] ^= 0x5Au;
+    signed_bytes[0x4011] ^= 0xA5u;
+    check(write_file(p, signed_bytes.data(), signed_bytes.size()), "write decrypted mutated binary");
+    check(adhoc_resign_file(p.c_str(), nullptr, nullptr) == ADHOC_SIGN_SIGNED,
+          "adhoc_resign_file strips old sig and re-signs");
+    std::vector<uint8_t> resigned_bytes;
+    check(read_file(p, &resigned_bytes), "read resigned binary");
+    check(verify_signed_slice_ex(resigned_bytes.data(), resigned_bytes.size(),
+                                 "com.example.entapp", "ABCDE12345", ents, 1),
+          "resigned binary preserves ident, team_id, entitlements, and updates page hashes");
+    check(resigned_bytes[0x4010] == signed_bytes[0x4010], "resigned binary preserves decrypted bytes");
+
+    // Resign with explicit ident and team_id overrides while still preserving entitlements.
+    check(adhoc_resign_file(p.c_str(), "com.override.app", "TEAM999999") == ADHOC_SIGN_SIGNED,
+          "adhoc_resign_file with ident & team overrides");
+    std::vector<uint8_t> overridden_bytes;
+    check(read_file(p, &overridden_bytes), "read overridden resigned binary");
+    check(verify_signed_slice_ex(overridden_bytes.data(), overridden_bytes.size(),
+                                 "com.override.app", "TEAM999999", ents, 1),
+          "overridden resign updated ident & team_id and preserved entitlements");
+    unlink(p.c_str());
+
+    // FAT binary resign (x86_64 + signed arm64 with entitlements & team_id)
+    std::string fp = std::string(dir) + "/SignedUniversal";
+    auto x86 = make_macho(0x01000007u, ADHOC_MH_DYLIB, 0x4000, 0x40);
+    auto arm = make_macho(ADHOC_CPU_TYPE_ARM64, ADHOC_MH_DYLIB, 0x8000, 0x94);
+    uint8_t* arm_signed = nullptr;
+    size_t arm_signed_len = 0;
+    check(adhoc_sign_slice_ex(arm.data(), arm.size(), "com.example.fatent", "FATTEAM123",
+                              reinterpret_cast<const uint8_t*>(ents), ents_len,
+                              true, &arm_signed, &arm_signed_len) == ADHOC_SIGN_SIGNED,
+          "sign arm64 slice for universal resign test");
+    uint32_t off0 = 0x4000;
+    uint32_t off1 = static_cast<uint32_t>(adhoc_align_up(off0 + x86.size(), 0x4000));
+    std::vector<uint8_t> fat(off1 + arm_signed_len, 0);
+    adhoc_put_be32(&fat[0], ADHOC_FAT_MAGIC_BE);
+    adhoc_put_be32(&fat[4], 2);
+    adhoc_put_be32(&fat[8], 0x01000007u);
+    adhoc_put_be32(&fat[12], 3);
+    adhoc_put_be32(&fat[16], off0);
+    adhoc_put_be32(&fat[20], static_cast<uint32_t>(x86.size()));
+    adhoc_put_be32(&fat[24], 14);
+    adhoc_put_be32(&fat[28], ADHOC_CPU_TYPE_ARM64);
+    adhoc_put_be32(&fat[32], 2);
+    adhoc_put_be32(&fat[36], off1);
+    adhoc_put_be32(&fat[40], static_cast<uint32_t>(arm_signed_len));
+    adhoc_put_be32(&fat[44], 14);
+    memcpy(&fat[off0], x86.data(), x86.size());
+    memcpy(&fat[off1], arm_signed, arm_signed_len);
+    free(arm_signed);
+
+    // Mutate arm64 __TEXT inside the FAT file and resign.
+    fat[off1 + 0x4020] ^= 0x33u;
+    check(write_file(fp, fat.data(), fat.size()), "write universal FAT with signed arm64 slice");
+    check(adhoc_resign_file(fp.c_str(), nullptr, nullptr) == ADHOC_SIGN_SIGNED,
+          "resign universal FAT preserving slice metadata");
+    std::vector<uint8_t> fat_out;
+    check(read_file(fp, &fat_out), "read resigned FAT");
+    uint32_t fo0 = adhoc_be32(&fat_out[16]), fs0 = adhoc_be32(&fat_out[20]);
+    uint32_t fo1 = adhoc_be32(&fat_out[36]), fs1 = adhoc_be32(&fat_out[40]);
+    check(fs0 == x86.size() && memcmp(&fat_out[fo0], x86.data(), x86.size()) == 0,
+          "FAT resign preserved x86_64 slice verbatim");
+    check((fo1 & 0x3FFFu) == 0 && fo1 + fs1 <= fat_out.size() &&
+              verify_signed_slice_ex(&fat_out[fo1], fs1, "com.example.fatent", "FATTEAM123", ents, 0),
+          "FAT arm64 slice resigned with preserved ident, team_id, and entitlements");
+    unlink(fp.c_str());
   }
 
   rmdir(dir);

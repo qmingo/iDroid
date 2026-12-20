@@ -19,6 +19,7 @@
 #include "../../kernel/shm.h"
 
 namespace idroid {
+char g_exe_path[1024] = "fileporttest";
 // signals.cpp's: no thread here is being ended by thread_terminate.
 bool thread_ending() { return false; }
 bool guest_signal_has_pending(ThreadHost*) { return false; }
@@ -35,6 +36,7 @@ void port_gone(uint32_t) {}
 namespace trap {
 void necp_duplicated(int, int, bool, bool) {}
 void net_fd_closed(int) {}
+uint32_t voucher_receive_persona(uint32_t p) { return p; }
 }
 }  // namespace idroid
 

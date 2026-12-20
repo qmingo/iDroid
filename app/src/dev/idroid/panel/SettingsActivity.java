@@ -110,6 +110,14 @@ public final class SettingsActivity extends Activity {
         }
     }
 
+    private static final int PICK_APNS_P12 = 0x4150;
+    private static final int PICK_FP_CRED = 0x4650;
+    private static final int APNS_P12_MIN_BYTES = 128;
+    private static final int APNS_P12_MAX_BYTES = 65536;
+    private static final int FP_CRED_BYTES = 16;
+    private static final java.util.regex.Pattern FP_SELECTOR_PATTERN =
+            java.util.regex.Pattern.compile("^[0-9a-fA-F]{8}:[0-9a-fA-F]{8}$");
+
     private void refreshMacTouchIfVisible() {
         if (isFinishing() || isDestroyed() || Device.current(this) != Device.MAC) return;
         if (page == Page.CONTROLS && macTouchDetail != null) {
@@ -176,6 +184,18 @@ public final class SettingsActivity extends Activity {
     @Override
     protected void onActivityResult(int request, int result, android.content.Intent data) {
         super.onActivityResult(request, result, data);
+        if (request == PICK_APNS_P12) {
+            if (result == RESULT_OK && data != null && data.getData() != null) {
+                importApnsP12(data.getData());
+            }
+            return;
+        }
+        if (request == PICK_FP_CRED) {
+            if (result == RESULT_OK && data != null && data.getData() != null) {
+                importFpCredential(data.getData());
+            }
+            return;
+        }
         InstallActivity.picked(this, request, result, data);
         AndroidFolder.picked(this, request, result, data);
     }
@@ -1674,6 +1694,21 @@ public final class SettingsActivity extends Activity {
             ui.row(priv, getString(R.string.settings_privilege), privilegeStatusText(),
                     R.string.settings_privilege_help, v -> choosePrivilegeMode());
         }
+        if (current.ios()) {
+            java.io.File guestRoot = new java.io.File(Kernel.home(this), "root");
+            LinearLayout store = group(getString(R.string.store_section));
+            boolean hasP12 = hasApnsIdentity(guestRoot);
+            row(store, getString(R.string.store_apns_import),
+                    getString(hasP12 ? R.string.store_apns_status_ok : R.string.store_apns_status_missing),
+                    v -> pickDocument(PICK_APNS_P12));
+            int credCount = countFairPlayCreds(guestRoot);
+            String credStatus = credCount == 0 ? getString(R.string.store_cred_status_missing)
+                    : credCount == 1 ? getString(R.string.store_cred_status_one)
+                    : getString(R.string.store_cred_status_ok, credCount);
+            row(store, getString(R.string.store_cred_import), credStatus,
+                    v -> pickDocument(PICK_FP_CRED));
+            ui.footer(store, getString(R.string.store_footer));
+        }
         g = group(null);
         if (current.ios())
             locationDetail = row(g, getString(R.string.location_access), getString(locationSummary()),
@@ -1771,6 +1806,171 @@ public final class SettingsActivity extends Activity {
             HostPrivilege.setMode(this, modes[which], true);
             render();
         });
+    }
+
+    private void pickDocument(int requestCode) {
+        android.content.Intent pick = new android.content.Intent(android.content.Intent.ACTION_OPEN_DOCUMENT)
+                .addCategory(android.content.Intent.CATEGORY_OPENABLE)
+                .setType("*/*");
+        try {
+            startActivityForResult(pick, requestCode);
+        } catch (android.content.ActivityNotFoundException e) {
+            android.widget.Toast.makeText(this, R.string.ipa_no_picker, android.widget.Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void importApnsP12(android.net.Uri uri) {
+        byte[] bytes;
+        try {
+            bytes = readUriBytes(uri, APNS_P12_MAX_BYTES);
+        } catch (IOException | SecurityException e) {
+            android.widget.Toast.makeText(this, getString(R.string.store_import_failed, e.getMessage()),
+                    android.widget.Toast.LENGTH_LONG).show();
+            return;
+        }
+        if (bytes == null || bytes.length < APNS_P12_MIN_BYTES || bytes.length > APNS_P12_MAX_BYTES) {
+            android.widget.Toast.makeText(this, R.string.store_apns_invalid, android.widget.Toast.LENGTH_LONG).show();
+            return;
+        }
+        java.io.File guestRoot = new java.io.File(Kernel.home(this), "root");
+        java.io.File primary = new java.io.File(guestRoot, "private/var/hakios_sapd/apns_identity.p12");
+        java.io.File fallback = new java.io.File(guestRoot, "private/var/mobile/Library/ApplePushService/apns_identity.p12");
+        try {
+            writeAtomic(primary, bytes, 0600);
+            writeAtomic(fallback, bytes, 0600);
+        } catch (IOException e) {
+            android.widget.Toast.makeText(this, getString(R.string.store_import_failed, e.getMessage()),
+                    android.widget.Toast.LENGTH_LONG).show();
+            return;
+        }
+        render();
+        android.widget.Toast.makeText(this, R.string.store_apns_imported, android.widget.Toast.LENGTH_SHORT).show();
+    }
+
+    private void importFpCredential(android.net.Uri uri) {
+        byte[] bytes;
+        try {
+            bytes = readUriBytes(uri, FP_CRED_BYTES);
+        } catch (IOException | SecurityException e) {
+            android.widget.Toast.makeText(this, getString(R.string.store_import_failed, e.getMessage()),
+                    android.widget.Toast.LENGTH_LONG).show();
+            return;
+        }
+        if (bytes == null || bytes.length != FP_CRED_BYTES) {
+            android.widget.Toast.makeText(this, R.string.store_cred_invalid, android.widget.Toast.LENGTH_LONG).show();
+            return;
+        }
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(4), dp(4), dp(4), 0);
+        int fieldPad = dp(14);
+        EditText input = new EditText(this);
+        input.setHint(R.string.store_cred_selector_hint);
+        input.setHintTextColor(GREY);
+        input.setTextColor(WHITE);
+        input.setTypeface(Typeface.MONOSPACE);
+        input.setBackgroundResource(R.drawable.dialog_input_bg);
+        input.setPadding(fieldPad, dp(12), fieldPad, dp(12));
+        input.setSingleLine();
+        input.setInputType(InputType.TYPE_CLASS_TEXT
+                | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD);
+        box.addView(input);
+
+        Dialogs.Modal dialog = Dialogs.builder(this)
+                .setTitle(R.string.store_cred_selector_title)
+                .setMessage(R.string.store_cred_selector_message)
+                .setView(box)
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(android.R.string.ok, null)
+                .show();
+        dialog.getButton(android.content.DialogInterface.BUTTON_POSITIVE).setOnClickListener(v -> {
+            String sel = input.getText() == null ? "" : input.getText().toString().trim();
+            if (!FP_SELECTOR_PATTERN.matcher(sel).matches()) {
+                input.setError(getString(R.string.store_cred_selector_invalid));
+                return;
+            }
+            String filename = sel.toLowerCase(java.util.Locale.ROOT).replace(':', '_') + ".cred";
+            java.io.File guestRoot = new java.io.File(Kernel.home(this), "root");
+            java.io.File fairplayDir = new java.io.File(guestRoot, "private/var/hakios/fairplay");
+            java.io.File credFile = new java.io.File(fairplayDir, filename);
+            java.io.File armedFile = new java.io.File(guestRoot, "private/var/containers/Bundle/Application/.rw_fpdec_armed");
+            try {
+                if (!fairplayDir.isDirectory() && !fairplayDir.mkdirs()) {
+                    throw new IOException("cannot create " + fairplayDir);
+                }
+                try {
+                    android.system.Os.chmod(fairplayDir.getPath(), 0700);
+                } catch (android.system.ErrnoException ignored) { }
+                writeAtomic(credFile, bytes, 0600);
+                writeAtomic(armedFile, "1\n".getBytes(java.nio.charset.StandardCharsets.UTF_8), 0644);
+            } catch (IOException e) {
+                android.widget.Toast.makeText(this, getString(R.string.store_import_failed, e.getMessage()),
+                        android.widget.Toast.LENGTH_LONG).show();
+                return;
+            }
+            dialog.dismiss();
+            render();
+            android.widget.Toast.makeText(this, getString(R.string.store_cred_imported, filename),
+                    android.widget.Toast.LENGTH_SHORT).show();
+        });
+    }
+
+    private static boolean hasApnsIdentity(java.io.File guestRoot) {
+        return new java.io.File(guestRoot, "private/var/hakios_sapd/apns_identity.p12").isFile()
+                || new java.io.File(guestRoot, "private/var/mobile/Library/ApplePushService/apns_identity.p12").isFile();
+    }
+
+    private static int countFairPlayCreds(java.io.File guestRoot) {
+        java.io.File dir = new java.io.File(guestRoot, "private/var/hakios/fairplay");
+        java.io.File[] files = dir.listFiles();
+        if (files == null) return 0;
+        int count = 0;
+        for (java.io.File f : files) {
+            if (!f.isFile()) continue;
+            String name = f.getName();
+            if (name.startsWith(".") || name.endsWith(".tmp")) continue;
+            if (name.toLowerCase(java.util.Locale.ROOT).endsWith(".cred")) count++;
+        }
+        return count;
+    }
+
+    private byte[] readUriBytes(android.net.Uri uri, int maxBytes) throws IOException {
+        try (InputStream in = getContentResolver().openInputStream(uri)) {
+            if (in == null) throw new IOException("cannot open selection");
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            byte[] buf = new byte[4096];
+            int total = 0;
+            for (int n; (n = in.read(buf)) > 0; ) {
+                total += n;
+                if (total > maxBytes) return null;
+                out.write(buf, 0, n);
+            }
+            return out.toByteArray();
+        }
+    }
+
+    private static void writeAtomic(java.io.File target, byte[] data, int mode) throws IOException {
+        java.io.File parent = target.getParentFile();
+        if (parent != null && !parent.isDirectory() && !parent.mkdirs()) {
+            throw new IOException("cannot create " + parent);
+        }
+        java.io.File tmp = new java.io.File(parent, "." + target.getName() + ".tmp");
+        try {
+            try (java.io.FileOutputStream out = new java.io.FileOutputStream(tmp)) {
+                out.write(data);
+                out.getFD().sync();
+            }
+            try {
+                android.system.Os.chmod(tmp.getPath(), mode);
+            } catch (android.system.ErrnoException e) {
+                throw new IOException("chmod failed for " + target.getName(), e);
+            }
+            if (!tmp.renameTo(target)) {
+                throw new IOException("cannot put " + target + " in place");
+            }
+        } finally {
+            if (tmp.exists()) tmp.delete();
+        }
     }
 
     /** Inline three-way theme control: System, Light, Dark. */

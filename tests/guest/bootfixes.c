@@ -293,8 +293,9 @@ int main(int argc, char** argv) {
     int st = setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_THREAD, IOPOL_UTILITY);
     int gt = getiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_THREAD);
     int gp2 = getiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_PROCESS);
-    int ok = (sp == 0 && gp == IOPOL_THROTTLE && st == 0 && gt == IOPOL_UTILITY && gp2 == IOPOL_THROTTLE);
-    printf("iopolicy: proc=%d thr=%d proc2=%d -> %s\n", gp, gt, gp2, ok ? "ok" : "FAIL");
+    int mat = getiopolicy_np(3 /* IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES */, IOPOL_SCOPE_PROCESS);
+    int ok = (sp == 0 && gp == IOPOL_THROTTLE && st == 0 && gt == IOPOL_UTILITY && gp2 == IOPOL_THROTTLE && mat == 1);
+    printf("iopolicy: proc=%d thr=%d proc2=%d mat=%d -> %s\n", gp, gt, gp2, mat, ok ? "ok" : "FAIL");
     bad += !ok;
   }
 

@@ -1,0 +1,226 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dgs <47767754+dgscyg@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 16:02:21 +0000
+Subject: [PATCH] Runtime: keep Adreno sampled target layout, full pass
+ barriers, and shadow clean invalidation
+
+On Qualcomm Adreno drivers (adreno_two_subpasses), keep sampled colour targets
+and RGB10A8_2P_XR10 alpha planes at home in SHADER_READ_ONLY_OPTIMAL
+(transitioning cleanly per pass for UBWC), keep pass-start barriers full-reach
+(Reach::Commands), and keep passes with discardable memoryless color
+attachments (pass.discard.colors != 0) on eager own_inputs.
+
+Also invalidate shadow_clean in ComputeCommandEncoder::dispatch when
+interface.writes_unbound is true or writable accesses.declared textures are
+present.
+
+Upstream-Status: Pending
+Signed-off-by: Dgs <47767754+dgscyg@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/encoder.rs    | 21 ++++++++++----
+ .../src/render_encoder.rs                     |  3 +-
+ .../metal2vulkan-runtime/src/render_pass.rs   |  1 +
+ .../src/tests/render_pass.rs                  | 12 ++++----
+ crates/metal2vulkan-runtime/src/texture.rs    | 29 ++++++++++++++-----
+ 5 files changed, 47 insertions(+), 19 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/encoder.rs b/crates/metal2vulkan-runtime/src/encoder.rs
+index 6acdaa0f8785c5913b6c3b8868e409b585cc4e47..e2565211073ec135c89a07095ffe781a17fd1586 100644
+--- a/crates/metal2vulkan-runtime/src/encoder.rs
++++ b/crates/metal2vulkan-runtime/src/encoder.rs
+@@ -1719,11 +1719,22 @@ impl ComputeCommandEncoder {
+                 }
+             }
+             if !building.shadow_clean_empty() {
+-                for &(slot, access) in &interface.textures {
+-                    if let (true, Some(Some(texture))) =
+-                        (access.writes(), self.textures.get(slot as usize))
+-                    {
+-                        building.shadow_invalidate_image(texture.hazard_id());
++                if interface.writes_unbound {
++                    building.shadow_invalidate_all();
++                } else {
++                    for &(slot, access) in &interface.textures {
++                        if let (true, Some(Some(texture))) =
++                            (access.writes(), self.textures.get(slot as usize))
++                        {
++                            building.shadow_invalidate_image(texture.hazard_id());
++                        }
++                    }
++                    for &(_, access, ref texture, ..) in &self.declared {
++                        if access.writes() {
++                            if let Some(texture) = texture {
++                                building.shadow_invalidate_image(texture.hazard_id());
++                            }
++                        }
+                     }
+                 }
+             }
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 7f217a22139d03c2f61f9337e2ea6ced260ec199..e75a39a44d7b60259375eda1c6a423dfcf1a85b5 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -1481,7 +1481,8 @@ fn begin(
+     // image or a load of its own draws before them, or where it counts visibility results: a draw
+     // whose vertex stages read what such a barrier left out ends the rendering, which no query
+     // crosses.
+-    let narrow = away.is_empty() && !planes_in && visibility.is_none();
++    let narrow =
++        !core.adreno_two_subpasses && away.is_empty() && !planes_in && visibility.is_none();
+     let (command, reach) = building.pass_command(narrow)?;
+     // Set 2, which the load reads, bound before anything is marked or moved: nothing after fails.
+     if planes_in {
+diff --git a/crates/metal2vulkan-runtime/src/render_pass.rs b/crates/metal2vulkan-runtime/src/render_pass.rs
+index 209076ed67414fc20172aecdcb80de6ca22e16a3..e460249dede66a4c9ebe0a1d428786992f22f8cb 100644
+--- a/crates/metal2vulkan-runtime/src/render_pass.rs
++++ b/crates/metal2vulkan-runtime/src/render_pass.rs
+@@ -1050,6 +1050,7 @@ pub(crate) fn can_defer_own_inputs(core: &Core, pass: &Pass, desc: &RenderPassDe
+         && !pass.resolving
+         && pass.colors.iter().flatten().count() >= 1
+         && desc.visibility_result_buffer.is_none()
++        && pass.discard.colors == 0
+ }
+ 
+ /// What a pass's begins name, on `core`'s device using render pass input attachments.
+diff --git a/crates/metal2vulkan-runtime/src/tests/render_pass.rs b/crates/metal2vulkan-runtime/src/tests/render_pass.rs
+index 86315c5ff476a52021743e06c68da76d23b53173..b2ac9cd575dc0d64bce0de9fb5ba1c2e1d210d7a 100644
+--- a/crates/metal2vulkan-runtime/src/tests/render_pass.rs
++++ b/crates/metal2vulkan-runtime/src/tests/render_pass.rs
+@@ -956,9 +956,9 @@ mod on_device {
+                 );
+             }
+ 
+-            // Case 7: a pass with discardable memoryless scratch still defers `own_inputs` on
+-            // Adreno and keeps deferred stores (`stores_deferred()`) without opening an eager
+-            // secondary; a mixed pass with memoryless scratch upgrades cleanly.
++            // Case 7: a pass with discardable memoryless scratch keeps eager `own_inputs` on
++            // Adreno (`pass.discard.colors != 0`) while keeping deferred stores
++            // (`stores_deferred()`) without opening an eager secondary.
+             let mut scratch_td = crate::TextureDescriptor::new(
+                 crate::TextureType::Type2D,
+                 PixelFormat::RGBA8Unorm,
+@@ -996,10 +996,10 @@ mod on_device {
+             draw(enc.set_vertex_buffer(Some(&positions), 0, 0));
+             draw(enc.set_vertex_buffer(Some(&colors), 0, 1));
+             draw(enc.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
+-            if adreno {
++            if adreno && uses_own {
+                 assert!(
+-                    !enc.is_own_inputs(),
+-                    "{name}: memoryless scratch plain pass stays single-subpass"
++                    enc.is_own_inputs(),
++                    "{name}: memoryless scratch plain pass uses eager own_inputs"
+                 );
+             }
+             assert!(
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 69a98f1098a39600e8403da92ef0e63f56ef7ffc..0a644c1972dc4fad45f901b851a7cfb35b74777a 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -3040,6 +3040,10 @@ pub(crate) struct Plan {
+     /// so at the texture's extent ([`Plan::second_plane`]), so a render pass object of the own
+     /// inputs form takes it as its own input attachment too (`crate::render_pass`).
+     plane_inputs: bool,
++    /// Without the feedback loop, whether sampled colour targets and `RGB10A8_2P_XR10` alpha planes
++    /// stay at home in `GENERAL` rather than `SHADER_READ_ONLY_OPTIMAL`. Disabled on
++    /// `adreno_two_subpasses` so Qualcomm Adreno drivers transition sampled UBWC targets cleanly.
++    plane_read_general: bool,
+ }
+ 
+ impl Plan {
+@@ -3120,6 +3124,7 @@ impl Plan {
+             linear_inputs: false,
+             plane_loop: false,
+             plane_inputs: false,
++            plane_read_general: false,
+             view_formats: self.view_formats.clone(),
+             ..*self
+         }
+@@ -3138,6 +3143,7 @@ impl Plan {
+             linear_inputs: false,
+             plane_loop: false,
+             plane_inputs: false,
++            plane_read_general: false,
+             ..self.unextended()
+         }
+     }
+@@ -3149,7 +3155,8 @@ impl Plan {
+     /// those its swizzle reads alpha into, the translator's `lower::texture::extended_unorm`);
+     /// where a pass renders it, of the color attachment usage; at home in the attachment feedback
+     /// layout, of its usage, under `plane_loop`, else in the general layout, with the input
+-    /// attachment usage, under `plane_inputs`, else shader-read-only where shaders read it and the
++    /// attachment usage, under `plane_inputs` (or shader-read-only where shaders read it and
++    /// `plane_read_general` is false), else shader-read-only where shaders read it and the
+     /// attachment layout where they do not; cleared in its move home, and no other view or use.
+     fn second_plane(&self, format: vk::Format, components: vk::ComponentMapping) -> Plan {
+         let render = self.usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT);
+@@ -3179,11 +3186,11 @@ impl Plan {
+             storage: false,
+             alias: None,
+             storage_reads: false,
+-            home: match (looped, self.read, inputs) {
+-                (true, _, _) => vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT,
+-                (false, _, true) => vk::ImageLayout::GENERAL,
+-                (false, true, false) => vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+-                (false, false, false) => vk::ImageLayout::ATTACHMENT_OPTIMAL,
++            home: match (looped, self.read, inputs, self.plane_read_general) {
++                (true, _, _, _) => vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT,
++                (false, false, true, _) | (false, true, true, true) => vk::ImageLayout::GENERAL,
++                (false, true, ..) => vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
++                (false, false, false, _) => vk::ImageLayout::ATTACHMENT_OPTIMAL,
+             },
+             extended: false,
+             attachment_word: None,
+@@ -3200,6 +3207,7 @@ impl Plan {
+             linear_inputs: false,
+             plane_loop: false,
+             plane_inputs: false,
++            plane_read_general: false,
+             ..*self
+         }
+     }
+@@ -3342,6 +3350,7 @@ impl Plan {
+             linear_inputs,
+             plane_loop,
+             plane_inputs,
++            plane_read_general,
+         } = self;
+         let mapping = |m: &vk::ComponentMapping| [m.r, m.g, m.b, m.a];
+         let sampled_of = |s: &Option<(vk::ComponentMapping, vk::ImageAspectFlags)>| {
+@@ -3378,6 +3387,7 @@ impl Plan {
+             ("linear_inputs", *linear_inputs == asked.linear_inputs),
+             ("plane_loop", *plane_loop == asked.plane_loop),
+             ("plane_inputs", *plane_inputs == asked.plane_inputs),
++            ("plane_read_general", *plane_read_general == asked.plane_read_general),
+         ];
+         let differ: Vec<&str> = (fields.iter())
+             .filter(|(_, same)| !same)
+@@ -4468,7 +4478,9 @@ fn planned(
+         && takes(&ask(&with(image_usage | input)));
+     if inputs {
+         image_usage |= input;
+-        plan.home = vk::ImageLayout::GENERAL;
++        if !core.adreno_two_subpasses || plan.home == vk::ImageLayout::ATTACHMENT_OPTIMAL {
++            plan.home = vk::ImageLayout::GENERAL;
++        }
+     }
+     // Under unified image layouts every image is at home in the general layout (`Core::home`).
+     plan.home = core.home(plan.home);
+@@ -4507,7 +4519,9 @@ fn planned(
+     // (`Plan::plane_inputs`), so an own-inputs render pass can read it in place via `subpassLoad`.
+     if core.render_pass_inputs && plan.usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT) {
+         plan.plane_inputs = true;
++        plan.plane_read_general = !core.adreno_two_subpasses;
+         plan.plane_inputs = plan.second_of(d).is_some_and(plane_fits);
++        plan.plane_read_general = plan.plane_inputs && !core.adreno_two_subpasses;
+     }
+     if !plan.read && !attachment_reads {
+         plan.sampled = None;
+@@ -4920,6 +4934,7 @@ fn form(
+         linear_inputs: false,
+         plane_loop: false,
+         plane_inputs: false,
++        plane_read_general: false,
+     })
+ }
+ 

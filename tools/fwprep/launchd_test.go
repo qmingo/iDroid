@@ -267,11 +267,11 @@ func repruneRoot(t *testing.T, stamp string, fresh, brokenApp bool) {
 		"com.apple.jetpackassetd", "com.apple.duetexpertd", "com.apple.mobileassetd",
 		"com.apple.cloudd", "com.apple.apsd", "com.apple.appleaccountd",
 		"com.apple.appleidsetupd", "com.apple.akd", "com.apple.cdpd",
-		"com.apple.followupd", "com.apple.adid", "com.apple.ctkd",
+		"com.apple.followupd", "com.apple.ctkd",
 		"com.apple.identityservicesd", "com.apple.syncdefaultsd",
 		"com.apple.findmy.findmylocated", "com.apple.icloud.findmydeviced",
 		"com.apple.icloud.searchpartyd",
-		"com.apple.financed", "com.apple.ScreenTimeAgent", "com.apple.dmd", "com.apple.homed",
+		"com.apple.bookassetd", "com.apple.financed", "com.apple.ScreenTimeAgent", "com.apple.dmd", "com.apple.homed",
 		"com.apple.rapportd",
 		"com.apple.biomed", "com.apple.searchd", "com.apple.spotlight.IndexAgent",
 		"com.apple.accessoryd",
@@ -392,6 +392,9 @@ func repruneRoot(t *testing.T, stamp string, fresh, brokenApp bool) {
 		t.Errorf("weatherd job = %#v, want original events and Mach services", got)
 	}
 	for _, label := range onDemand {
+		if label == "com.apple.apsd" {
+			continue // coreKeep preserves RunAtLoad/KeepAlive/LaunchEvents
+		}
 		want := map[string]any{"Label": label, "MachServices": map[string]any{label + ".example": true}}
 		if got := jobs[jobKey(label)]; !reflect.DeepEqual(got, want) {
 			t.Errorf("%s job = %#v, want its Mach services only on demand", label, got)
@@ -462,8 +465,8 @@ func repruneRoot(t *testing.T, stamp string, fresh, brokenApp bool) {
 	if b, _ := os.ReadFile(filepath.Join(xpc, ".launchd.pruned")); string(b) != launchdPruneStamp(root) {
 		t.Errorf("stamp = %q", b)
 	}
-
-	// 对比再次启动前后的修改时间和文件身份，检查原子替换是否被重复触发。
+	// Compare modification times and file identities across a repeat boot so we verify
+	// atomic rewrites are not triggered redundantly.
 	paths := []string{cache, filepath.Join(db, "disabled.plist"), cache + ".orig"}
 	before := make(map[string]os.FileInfo)
 	for _, path := range paths {
@@ -479,8 +482,33 @@ func repruneRoot(t *testing.T, stamp string, fresh, brokenApp bool) {
 			t.Fatal(err)
 		}
 		if !os.SameFile(before[path], after) || !before[path].ModTime().Equal(after.ModTime()) {
-			t.Errorf("重复启动时重写了 %s", path)
+			t.Errorf("repeat run rewrote %s", path)
 		}
+	}
+	// Stale LaunchServices .csstore files are cleared once when launchdPruneVersion changes,
+	// and left untouched when the stamp already matches.
+	lsDir := filepath.Join(root, "private/var/mobile/Containers/Data/InternalDaemon/UUID-1/Library/Caches")
+	if err := os.MkdirAll(lsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	csstore := filepath.Join(lsDir, "SystemDataOnly-com.apple.LaunchServices-35651614-v2.csstore")
+	if err := os.WriteFile(csstore, []byte("stale"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := pruneLaunchdCache(root); err != nil {
+		t.Fatalf("stamped prune: %v", err)
+	}
+	if _, err := os.Stat(csstore); err != nil {
+		t.Fatalf("fresh csstore removed even though stamp already matched: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(xpc, ".launchd.pruned"), []byte("old-version\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := pruneLaunchdCache(root); err != nil {
+		t.Fatalf("upgrade prune: %v", err)
+	}
+	if _, err := os.Stat(csstore); !os.IsNotExist(err) {
+		t.Fatalf("stale csstore still exists after version bump: err=%v", err)
 	}
 	if brokenApp {
 		if err := writePlist(filepath.Join(stagedApp, "Info.plist"), map[string]any{"CFBundleIdentifier": "com.example.broken"}); err != nil {
@@ -1051,11 +1079,14 @@ func TestBothRestoreFilesAreWrittenTogether(t *testing.T) {
 func TestWatchKeepsAccountServicesDisabled(t *testing.T) {
 	jobs := make(map[string]any)
 	for _, label := range accountServiceLabels {
+		if launchdCoreKeepLabels[label] {
+			continue
+		}
 		jobs[label] = map[string]any{"Label": label}
 	}
 	pruneLaunchdDocFor(map[string]any{"LaunchDaemons": jobs}, true)
 	if len(jobs) != 0 {
-		t.Fatalf("手表保留了账户任务 %v", jobs)
+		t.Fatalf("watchOS unexpectedly kept account jobs: %v", jobs)
 	}
 	db := t.TempDir()
 	if err := disableDaemons(db, true); err != nil {
@@ -1071,7 +1102,7 @@ func TestWatchKeepsAccountServicesDisabled(t *testing.T) {
 	}
 	for _, label := range accountServiceLabels {
 		if disabled[label] != true {
-			t.Errorf("手表缺失禁用记录 %s", label)
+			t.Errorf("watchOS missing disabled override for %s", label)
 		}
 	}
 }

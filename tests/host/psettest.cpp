@@ -28,6 +28,7 @@
 #include "../../kernel/vm.h"
 
 namespace idroid {
+char g_exe_path[1024] = "psettest";
 uint32_t g_log_mask = 0;
 bool thread_ending() { return false; }
 bool guest_signal_has_pending(ThreadHost*) { return false; }
@@ -76,6 +77,7 @@ int32_t asid() { return 100000; }
 }  // namespace proc
 namespace trap {
 int32_t audit_auid_of(int32_t) { return -1; }
+uint32_t voucher_receive_persona(uint32_t p) { return p; }
 }
 namespace gpu {
 void event_port_gone(uint64_t) {}

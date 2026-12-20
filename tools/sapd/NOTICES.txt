@@ -1,0 +1,17 @@
+== sapd (iDroid App Store SAP signer)
+SPDX-License-Identifier: MIT
+Ported from BlueOutside/OneiOS-S26U (tools/sapd), which is a clean Rust
+re-implementation of github.com/majd/ipatool/v2 (v2.7.0 internal/sap, MIT).
+
+== Unicorn Engine 2.1.4 (libunicorn.a linked into libsapd.so)
+SPDX-License-Identifier: GPL-2.0-or-later
+Source: https://github.com/unicorn-engine/unicorn/releases/tag/2.1.4
+Modifications: tools/sapd/patches/unicorn-android-wx.patch (W^X mprotect JIT toggle).
+Components derived from QEMU are licensed under GPL-2.0-or-later, LGPL-2.1-or-later,
+and BSD-style licenses; full license texts are in the Unicorn 2.1.4 source archive.
+
+== Rust crates linked into libsapd.so
+anyhow (MIT OR Apache-2.0), base64 (MIT OR Apache-2.0), bzip2-rs (MIT OR Apache-2.0),
+flate2 (MIT OR Apache-2.0), hex (MIT OR Apache-2.0), libc (MIT OR Apache-2.0),
+plist (MIT), quick-xml (MIT), ring (ISC / OpenSSL / MIT), rustls (Apache-2.0 OR ISC OR MIT),
+sha2 (MIT OR Apache-2.0), url (MIT OR Apache-2.0), webpki (ISC), webpki-roots (MPL-2.0).

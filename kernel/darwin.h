@@ -19,6 +19,7 @@ enum : int {
   ECONNREFUSED_ = 61, ELOOP_ = 62, ENAMETOOLONG_ = 63, ENOTEMPTY_ = 66, ENOLCK_ = 77,
   ENOSYS_ = 78, EOVERFLOW_ = 84, ECANCELED_ = 89, ENOATTR_ = 93, EOPNOTSUPP_ = 102,
   EOWNERDEAD_ = 105,
+  ENOTCAPABLE_ = 107,
 };
 
 // Linux errno -> Darwin errno.
@@ -133,6 +134,11 @@ Owner default_owner(const char* host_path, int fd = -1);
 // Returns 0 or a Darwin errno when the owner could not be recorded (a symbolic link's
 // cannot: Linux gives a link no user xattrs, and answers EPERM).
 int set_owner(const char* host_path, int fd, uint32_t uid, uint32_t gid, bool follow = true, bool is_new = false);
+// Shared implementation for chmod_extended(2) and fchmod_extended(2): validates path/fd
+// and sealed macOS volume, authorizes and updates owner when uid/gid are not -1 or
+// KAUTH_UID_NONE/KAUTH_GID_NONE, and updates guest mode when mode != -1 (ACLs ignored).
+int chmod_extended(const char* host_path, int fd, uint32_t uid, uint32_t gid, int32_t mode,
+                   uint32_t euid);
 // Whether mobile may not remove, rename or replace the entry at host_path, which is in an
 // installed app's directory: EACCES_ where the guest's owner and mode of its parent forbid it,
 // else 0 (also outside those directories, and, with `existing`, where there is no such entry).
@@ -151,6 +157,9 @@ int stage_guest_flags(const char* proc, uint32_t flags, uint32_t id, uint32_t ne
 int read_guest_flags(const char* host_path, int fd, bool follow, uint32_t* flags,
                      uint32_t* document, bool finish = false, bool* readable = nullptr);
 uint32_t get_guest_flags(const char* host_path, int fd, bool follow = true, uint32_t* document = nullptr);
+int cas_guest_flags(const char* host_path, int fd, uint32_t expected_flags,
+                    uint32_t new_flags, uint32_t* actual_flags_out, bool follow = true);
+uint32_t get_guest_docid(const char* host_path, int fd, uint64_t ino, bool follow = true);
 // The creation time (setattrlist ATTR_CMN_CRTIME), persisted in user.idroid.crtime: Linux
 // keeps no settable birth time. Safari's SandboxBroker stamps a download bundle's creation
 // date and refuses to move the finished file out without it reading back (inferred from its

@@ -28,7 +28,8 @@ void log_program(const char* base) {
   if (!g_full) g_full = g_log_mask;
   constexpr uint32_t kDetail = static_cast<uint32_t>(Log::kTrap) | static_cast<uint32_t>(Log::kEnter) |
                                static_cast<uint32_t>(Log::kVm) | static_cast<uint32_t>(Log::kPath) |
-                               static_cast<uint32_t>(Log::kCaller);
+                               static_cast<uint32_t>(Log::kCaller) | static_cast<uint32_t>(Log::kMissing) |
+                               static_cast<uint32_t>(Log::kLoad);
   bool match = false;
   size_t n = strlen(base);
   for (const char* p = g_log_only; *p;) {

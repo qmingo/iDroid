@@ -72,6 +72,8 @@ HOST_TESTS="
   iokittest
   scalertest
   signtest
+  injecttest
+  storetest
   semtest
   codesigntest
   vmforktest
@@ -108,6 +110,7 @@ HOST_TESTS="
   pacgatest
   shmtest
   inocachetest
+  fchmodtest
   procpathtest
   fchmodexttest
   semopentest
@@ -218,7 +221,8 @@ if [ -x "$CXX" ]; then
   link_test netiftest      tests/host/netiftest.cpp kernel/bsd_if.cpp "$OBJ/device_id.o" "$OBJ/darwin.o"
   link_test stattest       tests/host/stattest.cpp "$OBJ/darwin.o" "$OBJ/path.o"
   link_test xattrtest      tests/host/xattrtest.cpp "$OBJ/darwin.o" "$OBJ/path.o"
-  link_test pkgspawntest  tests/host/pkgspawntest.cpp
+  link_test fchmodtest     tests/host/fchmodtest.cpp "$OBJ/darwin.o" "$OBJ/path.o"
+  link_test pkgspawntest   tests/host/pkgspawntest.cpp
   link_test bundletest     tests/host/bundletest.cpp "$OBJ/darwin.o" "$OBJ/path.o" "$OBJ/log.o"
   link_test fileporttest   -Wl,-z,separate-code tests/host/fileporttest.cpp "$OBJ/fileport.o" "$OBJ/ipc.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/log.o"
   link_test audiolinktest  tests/host/audiolinktest.cpp "$OBJ/hostlink.o"
@@ -238,6 +242,8 @@ if [ -x "$CXX" ]; then
   link_test iokittest      tests/host/iokittest.cpp "$OBJ/iokit.o" "$OBJ/device_id.o" "$OBJ/path.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/log.o"
   link_test scalertest     tests/host/scalertest.cpp "$OBJ/scaler.o" "$OBJ/log.o"
   link_test signtest       tests/host/signtest.cpp
+  link_test injecttest     tests/host/injecttest.cpp
+  link_test storetest      tests/host/storetest.cpp
   link_test codesigntest   tests/host/codesigntest.cpp
   link_test knownfiletest tests/host/knownfiletest.cpp
   link_test sysctltest     tests/host/sysctltest.cpp
@@ -355,6 +361,10 @@ if [ "$TARGET" = local ] && [ ! -x build/host/xattrtest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
     tests/host/xattrtest.cpp kernel/darwin.cpp kernel/path.cpp -o build/host/xattrtest
 fi
+if [ "$TARGET" = local ] && [ ! -x build/host/fchmodtest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
+    tests/host/fchmodtest.cpp kernel/darwin.cpp kernel/path.cpp -o build/host/fchmodtest
+fi
 if [ "$TARGET" = local ] && [ ! -x build/host/pkgspawntest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
     tests/host/pkgspawntest.cpp -o build/host/pkgspawntest
@@ -411,6 +421,14 @@ fi
 if [ "$TARGET" = local ] && [ ! -x build/host/signtest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
     tests/host/signtest.cpp -o build/host/signtest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/injecttest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
+    tests/host/injecttest.cpp -o build/host/injecttest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/storetest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
+    tests/host/storetest.cpp -o build/host/storetest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/codesigntest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \

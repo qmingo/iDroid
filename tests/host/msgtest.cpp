@@ -51,6 +51,7 @@ static void* gated_ticket_helper(void*) {
 }
 
 namespace idroid {
+char g_exe_path[1024] = "msgtest";
 // signals.cpp's: no thread here is being ended by thread_terminate.
 static thread_local bool ending;
 bool thread_ending() { return ending; }
@@ -120,6 +121,10 @@ std::atomic<unsigned> queries{0};
 int32_t audit_auid_of(int32_t asid) {
   ++queries;
   return asid == 100011 ? 71 : -1;
+}
+uint32_t g_test_recv_persona_override = 0;
+uint32_t voucher_receive_persona(uint32_t sender_persona) {
+  return g_test_recv_persona_override ? g_test_recv_persona_override : sender_persona;
 }
 }  // namespace trap
 namespace gpu {
@@ -2867,6 +2872,138 @@ int main(int argc, char** argv) {
     check(fired && elapsed_ms < 160, "partial-suspend skew wakes on CLOCK_MONOTONIC bound");
     ipc::mk_timer_destroy(t1);
     ipc::mk_timer_destroy(t2);
+  }
+
+  // Mach IPC voucher propagation (msgh_voucher_port + MACH_RCV_VOUCHER).
+  {
+    const int orig = ipc::current_task();
+    uint32_t tsz = 0, inuse_before = 0, inuse_after = 0;
+    check(ipc::port_space_basic_info(orig, tsz, inuse_before), "voucher test baseline");
+
+    uint32_t kv = ipc::kobject_port(mig::Kobj::kVoucher, 1000);
+    check(kv != 0, "create bank voucher port");
+
+    // 1. Cross-task COPY_SEND + MACH_RCV_VOUCHER survives sender deallocating its own right.
+    int ct = ipc::task_create_for_spawn(301, orig);
+    check(ct >= 0, "create child task for voucher test");
+    ipc::become_task(ct);
+    uint32_t cport = ipc::port_allocate(1);
+    check(cport != 0 && ipc::special_port_set(ct, 4, cport) == 0, "publish child receive port");
+    ipc::become_task(orig);
+
+    uint32_t send_cport = 0;
+    check(ipc::special_port_get(ct, 4, &send_cport) == 0 && send_cport != 0, "acquire send right to child");
+
+    uint8_t msg[24] = {};
+    uint32_t bits = (19u << 16) /*COPY_SEND voucher*/ | 19u /*COPY_SEND remote*/;
+    uint32_t sz = sizeof msg, id = 0x5555;
+    memcpy(msg, &bits, 4);
+    memcpy(msg + 4, &sz, 4);
+    memcpy(msg + 8, &send_cport, 4);
+    memcpy(msg + 16, &kv, 4);
+    memcpy(msg + 20, &id, 4);
+    trap::Ctx ctx{};
+    ipc::MsgArgs a{};
+    a.options = 1;
+    a.bits = bits;
+    a.send_size = sz;
+    a.remote = send_cport;
+    a.voucher = kv;
+    a.id = id;
+    a.buf = reinterpret_cast<uint64_t>(msg);
+    check(ipc::mach_msg(ctx, a) == ipc::MACH_MSG_SUCCESS, "send message with COPY_SEND voucher");
+    check(ipc::port_deallocate(kv) == 0, "sender drops its own voucher right while queued");
+    check(ipc::port_deallocate(send_cport) == 0, "sender drops child port right");
+
+    ipc::become_task(ct);
+    uint8_t rcv[64] = {};
+    ipc::MsgArgs b{};
+    b.options = 2u | 0x800u;  // MACH_RCV_MSG | MACH_RCV_VOUCHER
+    b.buf = reinterpret_cast<uint64_t>(rcv);
+    b.rcv_size = sizeof rcv;
+    b.rcv_name = cport;
+    check(ipc::mach_msg(ctx, b) == ipc::MACH_MSG_SUCCESS, "child receives with MACH_RCV_VOUCHER");
+    uint32_t rbits = 0, rvoucher = 0;
+    memcpy(&rbits, rcv, 4);
+    memcpy(&rvoucher, rcv + 16, 4);
+    uint64_t vdata = 0;
+    check(((rbits >> 16) & 0x1fu) == 17u && rvoucher != 0, "received header carries MOVE_SEND voucher");
+    check(ipc::kobject_of(rvoucher, &vdata) == mig::Kobj::kVoucher && vdata == 1000,
+          "received voucher preserves persona id across processes");
+    check(ipc::port_deallocate(rvoucher) == 0 && ipc::kobject_of(rvoucher) == mig::Kobj::kNone,
+          "receiver deallocates last voucher right cleanly");
+    ipc::become_task(orig);
+    ipc::task_destroy(ct, 301);
+
+    // 2. MOVE_SEND + receive WITHOUT MACH_RCV_VOUCHER drops voucher cleanly.
+    uint32_t kv2 = ipc::kobject_port(mig::Kobj::kVoucher, 1001);
+    bits = (17u << 16) /*MOVE_SEND voucher*/ | 20u /*MAKE_SEND remote*/;
+    memset(msg, 0, sizeof msg);
+    memcpy(msg, &bits, 4);
+    memcpy(msg + 4, &sz, 4);
+    memcpy(msg + 8, &port, 4);
+    memcpy(msg + 16, &kv2, 4);
+    memcpy(msg + 20, &id, 4);
+    a.bits = bits;
+    a.remote = port;
+    a.voucher = kv2;
+    check(ipc::mach_msg(ctx, a) == ipc::MACH_MSG_SUCCESS, "send message with MOVE_SEND voucher");
+    check(ipc::kobject_of(kv2) == mig::Kobj::kNone, "MOVE_SEND removes voucher from sender namespace");
+
+    memset(rcv, 0, sizeof rcv);
+    b.options = 2u;  // MACH_RCV_MSG without MACH_RCV_VOUCHER
+    b.rcv_name = port;
+    check(ipc::mach_msg(ctx, b) == ipc::MACH_MSG_SUCCESS, "receive without MACH_RCV_VOUCHER");
+    memcpy(&rbits, rcv, 4);
+    memcpy(&rvoucher, rcv + 16, 4);
+    check(((rbits >> 16) & 0x1fu) == 0u && rvoucher == 0,
+          "receive without MACH_RCV_VOUCHER zeroes voucher header fields");
+
+    // 3. Invalid voucher (non-voucher port or dead port) returns MACH_SEND_INVALID_VOUCHER.
+    uint32_t reply = ipc::port_allocate(1);
+    bits = (19u << 16) | (20u << 8) | 20u;
+    a.bits = bits;
+    a.remote = port;
+    a.local = reply;
+    a.voucher = port;  // normal port, not a kVoucher
+    check(ipc::mach_msg(ctx, a) == ipc::MACH_SEND_INVALID_VOUCHER, "non-voucher port rejected");
+    a.voucher = UINT32_MAX;  // MACH_PORT_DEAD
+    check(ipc::mach_msg(ctx, a) == ipc::MACH_SEND_INVALID_VOUCHER, "dead voucher port rejected");
+    ipc::port_destruct(reply, 0, 0);
+
+    // 4. MACH_RCV_VOUCHER auto-redeems persona when receiver cannot adopt sender persona.
+    uint32_t kv3 = ipc::kobject_port(mig::Kobj::kVoucher, 200);
+    bits = (19u << 16) /*COPY_SEND voucher*/ | 20u /*MAKE_SEND remote*/;
+    memset(msg, 0, sizeof msg);
+    memcpy(msg, &bits, 4);
+    memcpy(msg + 4, &sz, 4);
+    memcpy(msg + 8, &port, 4);
+    memcpy(msg + 16, &kv3, 4);
+    memcpy(msg + 20, &id, 4);
+    a.bits = bits;
+    a.remote = port;
+    a.voucher = kv3;
+    check(ipc::mach_msg(ctx, a) == ipc::MACH_MSG_SUCCESS, "send message with 200 voucher");
+    check(ipc::port_deallocate(kv3) == 0, "sender drops 200 voucher right");
+
+    trap::g_test_recv_persona_override = 1000;
+    memset(rcv, 0, sizeof rcv);
+    b.options = 2u | 0x800u;  // MACH_RCV_MSG | MACH_RCV_VOUCHER
+    b.rcv_name = port;
+    check(ipc::mach_msg(ctx, b) == ipc::MACH_MSG_SUCCESS, "receive with voucher auto-redeem");
+    trap::g_test_recv_persona_override = 0;
+    memcpy(&rbits, rcv, 4);
+    memcpy(&rvoucher, rcv + 16, 4);
+    uint64_t redeemed = 0;
+    check(((rbits >> 16) & 0x1fu) == 17u && rvoucher != 0,
+          "auto-redeemed voucher header carries MOVE_SEND");
+    check(ipc::kobject_of(rvoucher, &redeemed) == mig::Kobj::kVoucher && redeemed == 1000,
+          "auto-redeemed voucher carries receiver persona");
+    check(ipc::port_deallocate(rvoucher) == 0 && ipc::kobject_of(rvoucher) == mig::Kobj::kNone,
+          "receiver deallocates auto-redeemed voucher cleanly");
+
+    check(ipc::port_space_basic_info(orig, tsz, inuse_after) && inuse_after == inuse_before,
+          "voucher tests leave zero leaked namespace entries");
   }
 
   // Overflow the timer list. The tail must still fire while it doesn't fit, then

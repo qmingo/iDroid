@@ -925,7 +925,7 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
         n = r.simple(KERN_INVALID_ARGUMENT);
         return 0;
       }
-      uint32_t val = command == 3 ? static_cast<uint32_t>(rq.kobj_data) : 1u;
+      uint32_t val = command == 3 ? static_cast<uint32_t>(rq.kobj_data) : (trap::persona_adopt_any() ? 1u : 0u);
       uint32_t payload[2] = {4, val};
       n = r.simple(KERN_SUCCESS, payload, 8);
       return 0;

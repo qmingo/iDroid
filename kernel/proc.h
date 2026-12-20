@@ -5,20 +5,207 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 
 #include <atomic>
+#include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
+#ifndef IDROID_PROC_INJECT_ONLY
 #include "cred.h"
 #include "trap.h"
+#endif
 
 struct rusage;
 
 namespace idroid::proc {
 
+struct InjectRule {
+  std::vector<std::string> procs;
+  std::vector<std::string> dylibs;
+};
+
+inline std::string_view trim_ws(std::string_view s) {
+  while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\r' || s.front() == '\n'))
+    s.remove_prefix(1);
+  while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r' || s.back() == '\n'))
+    s.remove_suffix(1);
+  return s;
+}
+
+inline std::string_view basename_of(std::string_view path) {
+  const size_t slash = path.rfind('/');
+  return slash == std::string_view::npos ? path : path.substr(slash + 1);
+}
+
+inline bool has_colon_segment(std::string_view list, std::string_view item) {
+  size_t pos = 0;
+  while (pos <= list.size()) {
+    const size_t colon = list.find(':', pos);
+    const std::string_view seg =
+        colon == std::string_view::npos ? list.substr(pos) : list.substr(pos, colon - pos);
+    if (seg == item) return true;
+    if (colon == std::string_view::npos) break;
+    pos = colon + 1;
+  }
+  return false;
+}
+
+inline std::string merge_dyld_insert(std::string_view existing, std::string_view extra) {
+  std::string out;
+  auto append_list = [&](std::string_view s) {
+    size_t pos = 0;
+    while (pos <= s.size()) {
+      const size_t colon = s.find(':', pos);
+      const std::string_view seg = trim_ws(
+          colon == std::string_view::npos ? s.substr(pos) : s.substr(pos, colon - pos));
+      if (!seg.empty() && !has_colon_segment(out, seg)) {
+        if (!out.empty()) out.push_back(':');
+        out.append(seg);
+      }
+      if (colon == std::string_view::npos) break;
+      pos = colon + 1;
+    }
+  };
+  append_list(existing);
+  append_list(extra);
+  return out;
+}
+
+inline std::vector<InjectRule> parse_inject_conf(std::string_view text) {
+  std::vector<InjectRule> rules;
+  size_t pos = 0;
+  while (pos <= text.size()) {
+    const size_t nl = text.find('\n', pos);
+    const std::string_view raw_line =
+        nl == std::string_view::npos ? text.substr(pos) : text.substr(pos, nl - pos);
+    const std::string_view line = trim_ws(raw_line);
+    if (!line.empty() && line.front() != '#') {
+      const size_t eq = line.find('=');
+      if (eq != std::string_view::npos) {
+        const std::string_view lhs = trim_ws(line.substr(0, eq));
+        const std::string_view rhs = trim_ws(line.substr(eq + 1));
+        if (!lhs.empty() && !rhs.empty()) {
+          InjectRule rule;
+          size_t p = 0;
+          while (p <= lhs.size()) {
+            const size_t comma = lhs.find(',', p);
+            const std::string_view tok = trim_ws(
+                comma == std::string_view::npos ? lhs.substr(p) : lhs.substr(p, comma - p));
+            if (!tok.empty()) rule.procs.emplace_back(tok);
+            if (comma == std::string_view::npos) break;
+            p = comma + 1;
+          }
+          size_t d = 0;
+          while (d <= rhs.size()) {
+            const size_t colon = rhs.find(':', d);
+            const std::string_view tok = trim_ws(
+                colon == std::string_view::npos ? rhs.substr(d) : rhs.substr(d, colon - d));
+            if (!tok.empty()) rule.dylibs.emplace_back(tok);
+            if (colon == std::string_view::npos) break;
+            d = colon + 1;
+          }
+          if (!rule.procs.empty() && !rule.dylibs.empty())
+            rules.push_back(std::move(rule));
+        }
+      }
+    }
+    if (nl == std::string_view::npos) break;
+    pos = nl + 1;
+  }
+  return rules;
+}
+
+template <typename Fn>
+inline std::string match_inject_dylibs(const std::vector<InjectRule>& rules,
+                                       std::string_view gpath,
+                                       Fn&& dylib_exists) {
+  const std::string_view base = basename_of(gpath);
+  if (base.empty()) return {};
+  std::string out;
+  for (const auto& rule : rules) {
+    bool matched = false;
+    for (const auto& p : rule.procs) {
+      if (p == base) {
+        matched = true;
+        break;
+      }
+    }
+    if (!matched) continue;
+    for (const auto& lib : rule.dylibs) {
+      if (!has_colon_segment(out, lib) && dylib_exists(lib.c_str())) {
+        if (!out.empty()) out.push_back(':');
+        out.append(lib);
+      }
+    }
+  }
+  return out;
+}
+
+// Merges caller_envp and extra[0..nextra-1], combining any DYLD_INSERT_LIBRARIES= entries
+// without creating duplicate keys. Caller owns the returned NULL-terminated array and each
+// string inside it.
+inline char** build_merged_env(const char* const* caller_envp,
+                               const char* const* extra, int nextra,
+                               bool* out_injected = nullptr) {
+  static constexpr std::string_view kDyldInsert = "DYLD_INSERT_LIBRARIES=";
+  std::string merged_dyld;
+  size_t ncaller = 0;
+  while (caller_envp && caller_envp[ncaller]) {
+    std::string_view sv(caller_envp[ncaller]);
+    if (sv.starts_with(kDyldInsert))
+      merged_dyld = merge_dyld_insert(merged_dyld, sv.substr(kDyldInsert.size()));
+    ++ncaller;
+  }
+  for (int i = 0; i < nextra; ++i) {
+    std::string_view sv(extra[i]);
+    if (sv.starts_with(kDyldInsert))
+      merged_dyld = merge_dyld_insert(merged_dyld, sv.substr(kDyldInsert.size()));
+  }
+
+  char** r = static_cast<char**>(calloc(ncaller + static_cast<size_t>(nextra) + 2, sizeof(char*)));
+  size_t out_n = 0;
+  bool wrote_dyld = false;
+  for (size_t i = 0; i < ncaller; ++i) {
+    std::string_view sv(caller_envp[i]);
+    if (sv.starts_with(kDyldInsert)) {
+      if (!wrote_dyld && !merged_dyld.empty()) {
+        std::string full(kDyldInsert);
+        full.append(merged_dyld);
+        r[out_n++] = strdup(full.c_str());
+        wrote_dyld = true;
+      }
+      continue;
+    }
+    r[out_n++] = strdup(caller_envp[i]);
+  }
+  for (int i = 0; i < nextra; ++i) {
+    std::string_view sv(extra[i]);
+    if (sv.starts_with(kDyldInsert)) continue;
+    r[out_n++] = strdup(extra[i]);
+  }
+  if (!wrote_dyld && !merged_dyld.empty()) {
+    std::string full(kDyldInsert);
+    full.append(merged_dyld);
+    r[out_n++] = strdup(full.c_str());
+    wrote_dyld = true;
+  }
+  if (out_injected) *out_injected = !merged_dyld.empty();
+  return r;
+}
+
+#ifndef IDROID_PROC_INJECT_ONLY
 // Sets up the process table with the first process (pid 1, task 0).
 void init_first(int32_t pid);
 int32_t self_pid();
+
+// Loads /usr/libexec/idroid-inject.conf from the guest root into memory.
+void load_inject_conf();
+std::string match_guest_inject_dylibs(const char* gpath);
+bool injected(int32_t pid);
 
 // Private file-table helpers have no guest PID. Pair every successful
 // clone_helper with wait_helper so pid 1 can collect abandoned helpers.
@@ -352,13 +539,16 @@ extern bool g_tweaks_enabled;
 // added to the environment of every program.
 extern const char* g_panel_env;
 // The persona a process runs in (kNoPersona: none, or no such process): the one it was
-// spawned into, or its parent's. A process no spawn put into one is in none on the phone's
-// root, as this kernel has always answered there, and in the system persona on any other
-// (the watch's): its containermanagerd refuses a client that is in no persona. The one answer
-// for every caller, persona(2) and the task's bank voucher alike.
+// spawned into, or its parent's. A process no spawn put into one runs in the system
+// persona on a watch (containermanagerd refuses a client in none) and in the personal
+// default persona (1000) elsewhere (iOS daemons and apps expect uid 501's persona).
+// The one answer for every caller, persona(2) and the task's bank voucher alike.
 inline constexpr uint32_t kNoPersona = 0xffffffffu;
-inline constexpr uint32_t kSystemPersona = 99;  // PERSONA_SYSTEM_UID
+inline constexpr uint32_t kSystemPersona = 99;     // PERSONA_SYSTEM_UID
+inline constexpr uint32_t kDefaultPersona = 1000;  // PERSONA_DEFAULT
 uint32_t persona_of_pid(int32_t pid);
+uint32_t raw_persona();
+uint32_t self_persona();
 // The audit session id (au_asid_t) of this process or another (default 100000).
 int32_t asid();
 void set_asid(int32_t id);
@@ -435,5 +625,6 @@ int task_suspend_resume(int task, bool suspend);
 
 int darwin_signal_to_linux(int sig);
 int linux_signal_to_darwin(int sig);
+#endif  // IDROID_PROC_INJECT_ONLY
 
 }  // namespace idroid::proc

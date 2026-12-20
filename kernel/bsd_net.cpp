@@ -2265,6 +2265,31 @@ Sys send_result(int fd, const Address& dst, bool has_dst, bool dgram, long r, si
 
 // Darwin's msghdr has 32-bit vector and control lengths. The iovec array
 // itself has the native arm64 layout.
+bool is_loopback_addr(const sockaddr_storage& ss) {
+  if (ss.ss_family == AF_INET) {
+    uint32_t ip = ntohl(reinterpret_cast<const sockaddr_in&>(ss).sin_addr.s_addr);
+    return (ip >> 24) == 127;
+  }
+  if (ss.ss_family == AF_INET6)
+    return IN6_IS_ADDR_LOOPBACK(&reinterpret_cast<const sockaddr_in6&>(ss).sin6_addr);
+  return ss.ss_family == AF_UNIX;
+}
+
+bool quic_udp443_blocked(int fd, const Address& dst) {
+  if (is_loopback_addr(dst.storage)) return false;
+  uint16_t dst_port = 0;
+  if (dst.storage.ss_family == AF_INET)
+    dst_port = reinterpret_cast<const sockaddr_in&>(dst.storage).sin_port;
+  else if (dst.storage.ss_family == AF_INET6)
+    dst_port = reinterpret_cast<const sockaddr_in6&>(dst.storage).sin6_port;
+  else
+    return false;
+  if (dst_port != htons(443)) return false;
+  int type = 0;
+  socklen_t length = sizeof type;
+  return getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &length) == 0 && type == SOCK_DGRAM;
+}
+
 Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
   struct Header {
     uint64_t name;
@@ -2356,6 +2381,9 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
     bool lo_udp = lo_routed(peer) || (dgram && lo_bound_port(fd) >= 0);
     // Datagram sendmsg() checks the host IPv6 route synchronously; skip the per-packet
     // global_ipv6_unreachable() probe socket so UDP/QUIC sends avoid 4 extra syscalls.
+    if (h.name && !lo_routed(peer) && quic_udp443_blocked(fd, peer)) {
+      return Sys::fail(d::err(ENETUNREACH));
+    }
     if (h.control && h.control_len && !lo_udp) {
       if (int e = control_to_host(h.control, h.control_len, control)) return Sys::fail(e);
       msg.msg_control = control.empty() ? nullptr : control.data();
@@ -3026,9 +3054,9 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
   const bool out_if = get && level == IPPROTO_IP && opt == kIpOutIf;
   const int darwin_level = level, darwin_opt = opt;
   bool nosigpipe = false;
-  bool policy = false;       // advisory int Darwin options: set is accepted, get answers 0
-  bool uuid_policy = false;  // NECP / delegation uuid_t (16-byte) options
-  bool bytes_policy = false; // variable-length NECP attributes option
+  bool policy = false;        // advisory int Darwin options: set is accepted, get answers 0
+  bool uuid_policy = false;   // NECP / delegation uuid_t (16-byte) options
+  bool bytes_policy = false;  // variable-length NECP attributes option
   bool is_timeval = false;
   bool known = true;
   if (out_if) {
@@ -3121,9 +3149,13 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
       case kSoRecvAnyIf:
       case kSoTrafficMgtBackground:
       case kSoDelegated:
+      case 0x1113:
       case kSoExtBkIdle:
+      case 0x1115:
       case kSoNetServiceType:
+      case 0x1117:
       case kSoNetSvcMarkingLevel:
+      case 0x1137:
       case kSoMarkKnownTracker:
       case kSoWanOnly:
       case kSoNoWakeFromSleep:
@@ -3207,6 +3239,7 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
       case 23:  // Darwin IP_STRIPHDR
       case 25:  // Darwin IP_BOUND_IF (one interface)
       case 28:  // Darwin IP_DONTFRAG
+      case 65:  // Darwin IP_TRAFFIC_MGT_BACKGROUND
       case 69:  // Darwin IP_NO_IFT_CELLULAR
         if (!get) return Sys::ok();
         policy = true;
@@ -3245,9 +3278,9 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
         return option_result(a, value);
       }
       // TCP_NOPUSH, TCP_NOOPT, TCP_CONNECTIONTIMEOUT, TCP_RXT_CONNDROPTIME, TCP_KEEPALIVE_OFFLOAD,
-      // TCP_RXT_FINDROP, TCP_SENDMOREACKS, TCP_ENABLE_ECN, TCP_FASTOPEN, TCP_NOTSENT_LOWAT extras
+      // TCP_RXT_FINDROP, TCP_SENDMOREACKS, TCP_ENABLE_ECN, TCP_FASTOPEN, TCP_NOTSENT_LOWAT extras, TCP_ECN_MODE
       case 4: case 8: case 0x20: case 0x80: case 0x81: case 0x100:
-      case 0x103: case 0x104: case 0x105: case 0x108: case 0x202: case 0x203:
+      case 0x103: case 0x104: case 0x105: case 0x108: case 0x202: case 0x203: case 0x210:
         if (!get) return Sys::ok();
         policy = true;
         break;
@@ -4497,16 +4530,10 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       Address dst, src;
       int e = dst.read(ep.dst, ep.dst_len);
       if (!e && dst.storage.ss_family == AF_INET && is_multipath_fd(fd)) map_ipv4(dst);
-      // WebKit retries QUIC path migration indefinitely without NECP flow
-      // registrations. Let its TCP candidate win before it starts migrating.
-      if (!e && dst.storage.ss_family == AF_INET &&
-          reinterpret_cast<sockaddr_in*>(dst.ptr())->sin_port == htons(443) &&
-          std::string_view(g_exe_path).ends_with("/com.apple.WebKit.Networking")) {
-        int type;
-        socklen_t length = sizeof type;
-        if (!getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &length) && type == SOCK_DGRAM)
-          e = d::err(ENETUNREACH);
-      }
+      // iOS apps and daemons (WebKit, cloudd, nsurlsessiond, AppStore, amsengagementd) stall
+      // or hit ENOPROTOOPT on UDP 443 QUIC without NECP flow registrations or functional
+      // HTTP/3 paths. Refuse non-loopback UDP 443 connects so TCP candidates win immediately.
+      if (!e && quic_udp443_blocked(fd, dst)) e = d::err(ENETUNREACH);
       if (!e && ep.src) {
         e = src.read(ep.src, ep.src_len, true);
         if (!e && src.storage.ss_family == AF_INET && is_multipath_fd(fd)) map_ipv4(src);
@@ -4538,6 +4565,7 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       else {
         bool done = false;
         if ((e = lo_route(fd, addr, n == B_bind, &done))) *out = Sys::fail(e);
+        else if (n != B_bind && quic_udp443_blocked(fd, addr)) *out = Sys::fail(d::err(ENETUNREACH));
         else if (done) *out = Sys::ok();
         else if (n == B_bind) *out = host(bind(fd, addr.ptr(), addr.len));
         else *out = lo_connected(fd, addr, connect_socket(fd, addr));
@@ -4620,6 +4648,8 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       bool done;
       if (!e && a[4]) {
         e = lo_route(fd, addr, false, &done);
+        if (!e && !lo_routed(addr) && quic_udp443_blocked(fd, addr))
+          e = d::err(ENETUNREACH);
       }
       if (!e && is_icmp_v4_fd(fd)) {
         if (a[2] > 65536) { *out = Sys::fail(d::EINVAL_); return true; }

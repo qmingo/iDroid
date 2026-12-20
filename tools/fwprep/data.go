@@ -20,6 +20,46 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// ensureStorePaths creates the directories and default config files needed by
+// Apple ID / iCloud / App Store / APNs daemons if absent, leaving any existing
+// credentials or user-modified configs untouched.
+func ensureStorePaths(root string) error {
+	v := filepath.Join(root, "private/var")
+	for _, d := range []string{"hakios_sapd/adi", "hakios/fairplay", "mobile/Library/ApplePushService"} {
+		if err := os.MkdirAll(filepath.Join(v, d), 0o755); err != nil {
+			return err
+		}
+	}
+	for _, d := range []string{"hakios_sapd", "hakios_sapd/adi", "hakios",
+		"mobile", "mobile/Library", "mobile/Library/ApplePushService"} {
+		if err := os.Chmod(filepath.Join(v, d), 0o755); err != nil {
+			return err
+		}
+	}
+	if err := os.Chmod(filepath.Join(v, "hakios/fairplay"), 0o700); err != nil {
+		return err
+	}
+	// Default Anisette server and CDP guard configuration for iCloud/App Store daemons;
+	// keep any user-modified values on re-run.
+	for _, cfg := range []struct {
+		rel  string
+		body string
+	}{
+		{"hakios_sapd/anisette_url.txt", "http://127.0.0.1:6969\n"},
+		{"hakios_sapd/cdpd_guard.txt", "1\n"},
+	} {
+		p := filepath.Join(v, cfg.rel)
+		if _, err := os.Lstat(p); os.IsNotExist(err) {
+			if err := writeFileAtomic(p, []byte(cfg.body)); err != nil {
+				return err
+			}
+		} else if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // prepareData makes what the restore process makes on a device and the firmware image does
 // not carry, in the Data volume (/private/var) of root and beside it. It may run again on
 // a root that has booted (scripts/prepare-data.sh runs it before every boot from a
@@ -39,9 +79,9 @@ func prepareData(root, ikernel string, lockscreen bool, islandFill string) error
 		return err
 	}
 	for _, d := range []string{"tmp", "vm", "boot", "containers/Shared/SystemGroup", "containers/Data/System",
-		"containers/Bundle/Application", "mobile/Library/Preferences", "mobile/Library/Caches", "mobile/Media",
-		"root/Library/Preferences", "root/Library/Caches", "db/timezone", "run/lockdown", "logs/CrashReporter",
-		"installd/Library/Caches", "keybags"} {
+		"containers/Bundle/Application", "mobile/Library/Preferences", "mobile/Library/Caches",
+		"mobile/Media", "root/Library/Preferences", "root/Library/Caches", "db/timezone",
+		"run/lockdown", "logs/CrashReporter", "installd/Library/Caches", "keybags"} {
 		if err := os.MkdirAll(filepath.Join(v, d), 0o755); err != nil {
 			return err
 		}
@@ -50,6 +90,9 @@ func prepareData(root, ikernel string, lockscreen bool, islandFill string) error
 		return err
 	}
 	if err := os.Chmod(filepath.Join(v, "keybags"), 0o700); err != nil {
+		return err
+	}
+	if err := ensureStorePaths(root); err != nil {
 		return err
 	}
 	localtime := filepath.Join(v, "db/timezone/localtime")

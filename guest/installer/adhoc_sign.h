@@ -62,6 +62,7 @@ enum AdhocSignResult {
 #define ADHOC_LC_SYMTAB 0x02u
 #define ADHOC_LC_DYSYMTAB 0x0Bu
 #define ADHOC_LC_SEGMENT_64 0x19u
+#define ADHOC_LC_SEGMENT_SPLIT_INFO 0x1Eu
 #define ADHOC_LC_CODE_SIGNATURE 0x1Du
 #define ADHOC_LC_DYLD_INFO 0x22u
 #define ADHOC_LC_DYLD_INFO_ONLY 0x80000022u
@@ -69,6 +70,7 @@ enum AdhocSignResult {
 #define ADHOC_LC_DATA_IN_CODE 0x29u
 #define ADHOC_LC_DYLIB_CODE_SIGN_DRS 0x2Bu
 #define ADHOC_LC_LINKER_OPTIMIZATION_HINT 0x2Eu
+#define ADHOC_LC_ATOM_INFO 0x36u
 #define ADHOC_LC_DYLD_EXPORTS_TRIE 0x80000033u
 #define ADHOC_LC_DYLD_CHAINED_FIXUPS 0x80000034u
 
@@ -82,6 +84,9 @@ enum AdhocSignResult {
 #define ADHOC_CSSLOT_REQUIREMENTS 2u
 #define ADHOC_CSSLOT_ENTITLEMENTS 5u
 #define ADHOC_CSSLOT_DER_ENTITLEMENTS 7u
+#define ADHOC_CSSLOT_ALTERNATE_CODEDIRECTORIES 0x1000u
+#define ADHOC_CSSLOT_ALTERNATE_CODEDIRECTORIES_LIMIT 0x1005u
+#define ADHOC_CS_MAX_ENTITLEMENTS_LEN (1024u * 1024u)
 #define ADHOC_CS_VERSION 0x20400u
 #define ADHOC_CS_ADHOC 0x2u
 #define ADHOC_CS_HASHTYPE_SHA256 2u
@@ -1665,16 +1670,546 @@ static inline enum AdhocSignResult adhoc_sign_slice(const uint8_t* slice, size_t
   return ADHOC_SIGN_SIGNED;
 }
 
-// Signs an in-memory thin or fat Mach-O buffer. On ADHOC_SIGN_SIGNED, *out_buf is malloc'd.
-static inline enum AdhocSignResult adhoc_sign_buffer(const uint8_t* data, size_t len,
-                                                     const struct AdhocSignInfo* info,
-                                                     uint8_t** out_buf, size_t* out_len) {
+static inline void adhoc_extract_ent_team(const uint8_t* xml, size_t xml_len,
+                                          char* team_out, size_t team_cap) {
+  if (!xml || xml_len == 0 || !team_out || team_cap < 2u || team_out[0] != '\0') return;
+  static const char key[] = "<key>com.apple.developer.team-identifier</key>";
+  const size_t key_len = sizeof(key) - 1u;
+  for (size_t pos = 0; pos + key_len <= xml_len; ++pos) {
+    if (memcmp(xml + pos, key, key_len) != 0) continue;
+    size_t cur = pos + key_len;
+    while (cur < xml_len &&
+           (xml[cur] == ' ' || xml[cur] == '\t' || xml[cur] == '\r' || xml[cur] == '\n')) {
+      ++cur;
+    }
+    if (cur + 8u > xml_len || memcmp(xml + cur, "<string>", 8u) != 0) continue;
+    size_t vstart = cur + 8u;
+    size_t vend = vstart;
+    while (vend + 9u <= xml_len) {
+      if (memcmp(xml + vend, "</string>", 9u) == 0) {
+        size_t vlen = vend - vstart;
+        if (vlen > 0u && vlen < team_cap) {
+          bool ok = true;
+          for (size_t i = 0; i < vlen; ++i) {
+            unsigned char c = xml[vstart + i];
+            if (!((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'))) {
+              ok = false;
+              break;
+            }
+          }
+          if (ok) {
+            memcpy(team_out, xml + vstart, vlen);
+            team_out[vlen] = '\0';
+            return;
+          }
+        }
+        break;
+      }
+      if (xml[vend] == '<' || xml[vend] == '>' || xml[vend] == '\0') break;
+      ++vend;
+    }
+  }
+}
+
+// Extracts identifier, TeamIdentifier, XML entitlements, and DER entitlements (raw payloads
+// without the 8-byte blob headers) from an existing LC_CODE_SIGNATURE SuperBlob inside a Mach-O slice.
+// Returns true if the SuperBlob structure is valid; on success, non-NULL *xml_ents_out /
+// *der_ents_out are malloc'd and must be freed by the caller.
+static inline bool adhoc_extract_sig_info(const uint8_t* slice, size_t slice_len,
+                                          uint32_t dataoff, uint32_t datasize,
+                                          char* ident_out, size_t ident_cap,
+                                          char* team_out, size_t team_cap,
+                                          uint8_t** xml_ents_out, size_t* xml_ents_len_out,
+                                          uint8_t** der_ents_out, size_t* der_ents_len_out) {
+  if (ident_out && ident_cap > 0u) ident_out[0] = '\0';
+  if (team_out && team_cap > 0u) team_out[0] = '\0';
+  if (xml_ents_out) *xml_ents_out = NULL;
+  if (xml_ents_len_out) *xml_ents_len_out = 0u;
+  if (der_ents_out) *der_ents_out = NULL;
+  if (der_ents_len_out) *der_ents_len_out = 0u;
+
+  if (!slice || datasize < 12u || (uint64_t)dataoff > slice_len ||
+      (uint64_t)datasize > slice_len - dataoff) {
+    return false;
+  }
+  const uint8_t* sb = slice + dataoff;
+  uint32_t sb_magic = adhoc_be32(sb + 0);
+  uint32_t sb_len = adhoc_be32(sb + 4);
+  uint32_t sb_count = adhoc_be32(sb + 8);
+  if (sb_magic != ADHOC_CSMAGIC_EMBEDDED_SIGNATURE || sb_len < 12u || sb_len > datasize ||
+      sb_count == 0u || sb_count > 64u || 12u + (uint64_t)sb_count * 8u > sb_len) {
+    return false;
+  }
+
+  uint32_t hdr_end = 12u + sb_count * 8u;
+  uint8_t* ents = NULL;
+  size_t ents_len = 0u;
+  bool ents_from_slot5 = false;
+  uint8_t* der = NULL;
+  size_t der_len = 0u;
+  bool der_from_slot7 = false;
+
+  for (uint32_t k = 0; k < sb_count; ++k) {
+    uint32_t type = adhoc_be32(sb + 12u + (size_t)k * 8u);
+    uint32_t boff = adhoc_be32(sb + 16u + (size_t)k * 8u);
+    if (boff < hdr_end || boff > sb_len || sb_len - boff < 8u) continue;
+    const uint8_t* b = sb + boff;
+    uint32_t magic = adhoc_be32(b + 0);
+    uint32_t blen = adhoc_be32(b + 4);
+    if (blen < 8u || blen > sb_len - boff) continue;
+
+    if (magic == ADHOC_CSMAGIC_CODEDIRECTORY &&
+        (type == ADHOC_CSSLOT_CODEDIRECTORY ||
+         (type >= ADHOC_CSSLOT_ALTERNATE_CODEDIRECTORIES &&
+          type < ADHOC_CSSLOT_ALTERNATE_CODEDIRECTORIES_LIMIT)) &&
+        blen >= 52u) {
+      uint32_t ver = adhoc_be32(b + 8);
+      uint32_t ioff = adhoc_be32(b + 20);
+      if (ident_out && ident_cap > 1u && (type == ADHOC_CSSLOT_CODEDIRECTORY || ident_out[0] == '\0') &&
+          ioff >= 52u && ioff < blen) {
+        size_t avail = blen - ioff;
+        const void* nul = memchr(b + ioff, '\0', avail);
+        if (nul) {
+          size_t ilen = (size_t)((const uint8_t*)nul - (b + ioff));
+          if (ilen > 0u && ilen < ident_cap) {
+            memcpy(ident_out, b + ioff, ilen + 1u);
+          }
+        }
+      }
+      if (ver >= 0x20200u && team_out && team_cap > 1u &&
+          (type == ADHOC_CSSLOT_CODEDIRECTORY || team_out[0] == '\0')) {
+        uint32_t toff = adhoc_be32(b + 48);
+        if (toff >= 52u && toff < blen) {
+          size_t avail = blen - toff;
+          const void* nul = memchr(b + toff, '\0', avail);
+          if (nul) {
+            size_t tlen = (size_t)((const uint8_t*)nul - (b + toff));
+            if (tlen > 0u && tlen < team_cap) {
+              memcpy(team_out, b + toff, tlen + 1u);
+            }
+          }
+        }
+      }
+    } else if (magic == ADHOC_CSMAGIC_EMBEDDED_ENTITLEMENTS && blen > 8u &&
+               blen - 8u <= ADHOC_CS_MAX_ENTITLEMENTS_LEN) {
+      if (xml_ents_out && (!ents || (!ents_from_slot5 && type == ADHOC_CSSLOT_ENTITLEMENTS))) {
+        uint8_t* copy = (uint8_t*)malloc(blen - 8u);
+        if (!copy) {
+          free(ents);
+          free(der);
+          return false;
+        }
+        memcpy(copy, b + 8u, blen - 8u);
+        free(ents);
+        ents = copy;
+        ents_len = blen - 8u;
+        ents_from_slot5 = (type == ADHOC_CSSLOT_ENTITLEMENTS);
+      }
+    } else if (magic == ADHOC_CSMAGIC_EMBEDDED_DER_ENTITLEMENTS && blen > 8u &&
+               blen - 8u <= ADHOC_CS_MAX_ENTITLEMENTS_LEN) {
+      if (der_ents_out && (!der || (!der_from_slot7 && type == ADHOC_CSSLOT_DER_ENTITLEMENTS))) {
+        uint8_t* copy = (uint8_t*)malloc(blen - 8u);
+        if (!copy) {
+          free(ents);
+          free(der);
+          return false;
+        }
+        memcpy(copy, b + 8u, blen - 8u);
+        free(der);
+        der = copy;
+        der_len = blen - 8u;
+        der_from_slot7 = (type == ADHOC_CSSLOT_DER_ENTITLEMENTS);
+      }
+    }
+  }
+
+  if (team_out && team_cap > 1u && team_out[0] == '\0' && ents && ents_len > 0u) {
+    adhoc_extract_ent_team(ents, ents_len, team_out, team_cap);
+  }
+  if (xml_ents_out) {
+    *xml_ents_out = ents;
+    if (xml_ents_len_out) *xml_ents_len_out = ents_len;
+  } else {
+    free(ents);
+  }
+  if (der_ents_out) {
+    *der_ents_out = der;
+    if (der_ents_len_out) *der_ents_len_out = der_len;
+  } else {
+    free(der);
+  }
+  return true;
+}
+
+// Signs or resigns one thin 64-bit arm64 Mach-O slice. On ADHOC_SIGN_SIGNED, *out_buf is malloc'd.
+static inline enum AdhocSignResult adhoc_resign_slice_with_info(
+    const uint8_t* slice, size_t slice_len, const struct AdhocSignInfo* info,
+    bool allow_resign, uint8_t** out_buf, size_t* out_len) {
+  *out_buf = NULL;
+  *out_len = 0;
+  if (slice_len < 32u) return ADHOC_SIGN_SKIPPED;
+
+  uint32_t magic = adhoc_le32(slice);
+  if (magic != ADHOC_MH_MAGIC_64) return ADHOC_SIGN_SKIPPED;
+
+  uint32_t cputype = adhoc_le32(slice + 4);
+  uint32_t filetype = adhoc_le32(slice + 12);
+  uint32_t ncmds = adhoc_le32(slice + 16);
+  uint32_t sizeofcmds = adhoc_le32(slice + 20);
+  if (cputype != ADHOC_CPU_TYPE_ARM64) return ADHOC_SIGN_SKIPPED;
+  if (filetype != ADHOC_MH_EXECUTE && filetype != ADHOC_MH_DYLIB &&
+      filetype != ADHOC_MH_DYLINKER && filetype != ADHOC_MH_BUNDLE) {
+    return ADHOC_SIGN_SKIPPED;
+  }
+
+  uint64_t cmds_end = 32u + (uint64_t)sizeofcmds;
+  if (cmds_end > slice_len) return ADHOC_SIGN_ERROR;
+
+  bool has_text = false, has_linkedit = false, has_signed_cs = false;
+  uint64_t text_fileoff = 0, text_filesize = 0;
+  uint64_t le_vmaddr = 0, le_vmsize = 0, le_fileoff = 0, le_filesize = 0;
+  uint64_t le_cmd_off = 0;
+  uint64_t max_vm_end_other = 0;
+  uint64_t min_sect_off = UINT64_MAX;
+  uint64_t max_le_end = 0;
+  uint64_t empty_cs_off = 0;
+  uint64_t signed_cs_cmd_off = 0;
+  uint32_t old_sig_off = 0, old_sig_sz = 0;
+
+  uint64_t off = 32u;
+  for (uint32_t i = 0; i < ncmds; ++i) {
+    if (off + 8u > cmds_end) return ADHOC_SIGN_ERROR;
+    uint32_t cmd = adhoc_le32(slice + off);
+    uint32_t cmdsize = adhoc_le32(slice + off + 4);
+    if (cmdsize < 8u || (cmdsize & 3u) != 0 || off + cmdsize > cmds_end) return ADHOC_SIGN_ERROR;
+
+    if (cmd == ADHOC_LC_CODE_SIGNATURE) {
+      if (cmdsize < 16u) return ADHOC_SIGN_ERROR;
+      uint32_t doff = adhoc_le32(slice + off + 8);
+      uint32_t dsz = adhoc_le32(slice + off + 12);
+      if (dsz > 0) {
+        if (!allow_resign) return ADHOC_SIGN_SKIPPED;  // already signed
+        if (has_signed_cs) return ADHOC_SIGN_ERROR;
+        has_signed_cs = true;
+        signed_cs_cmd_off = off;
+        old_sig_off = doff;
+        old_sig_sz = dsz;
+      } else {
+        empty_cs_off = off;
+      }
+    } else if (cmd == ADHOC_LC_SEGMENT_64) {
+      if (cmdsize < 72u) return ADHOC_SIGN_ERROR;
+      const char* segname = (const char*)(slice + off + 8);
+      uint64_t vmaddr = adhoc_le64(slice + off + 24);
+      uint64_t vmsize = adhoc_le64(slice + off + 32);
+      uint64_t fileoff = adhoc_le64(slice + off + 40);
+      uint64_t filesize = adhoc_le64(slice + off + 48);
+      uint32_t nsects = adhoc_le32(slice + off + 64);
+      if (72u + (uint64_t)nsects * 80u > cmdsize) return ADHOC_SIGN_ERROR;
+
+      if (strncmp(segname, "__LINKEDIT", 16) == 0) {
+        has_linkedit = true;
+        le_cmd_off = off;
+        le_vmaddr = vmaddr;
+        le_vmsize = vmsize;
+        le_fileoff = fileoff;
+        le_filesize = filesize;
+      } else {
+        if (strncmp(segname, "__TEXT", 16) == 0) {
+          has_text = true;
+          text_fileoff = fileoff;
+          text_filesize = filesize;
+        }
+        if (vmaddr > UINT64_MAX - vmsize) return ADHOC_SIGN_ERROR;
+        if (vmaddr + vmsize > max_vm_end_other) max_vm_end_other = vmaddr + vmsize;
+      }
+      uint64_t soff = off + 72u;
+      for (uint32_t s = 0; s < nsects; ++s) {
+        uint32_t sect_off = adhoc_le32(slice + soff + 48);
+        if (sect_off > 0 && sect_off < min_sect_off) min_sect_off = sect_off;
+        soff += 80u;
+      }
+    } else if (cmd == ADHOC_LC_SYMTAB) {
+      if (cmdsize < 24u) return ADHOC_SIGN_ERROR;
+      adhoc_track_end(&max_le_end, adhoc_le32(slice + off + 8),
+                      (uint64_t)adhoc_le32(slice + off + 12) * 16u);
+      adhoc_track_end(&max_le_end, adhoc_le32(slice + off + 16), adhoc_le32(slice + off + 20));
+    } else if (cmd == ADHOC_LC_DYSYMTAB) {
+      if (cmdsize < 80u) return ADHOC_SIGN_ERROR;
+      adhoc_track_end(&max_le_end, adhoc_le32(slice + off + 32), (uint64_t)adhoc_le32(slice + off + 36) * 8u);
+      adhoc_track_end(&max_le_end, adhoc_le32(slice + off + 40), (uint64_t)adhoc_le32(slice + off + 44) * 56u);
+      adhoc_track_end(&max_le_end, adhoc_le32(slice + off + 48), (uint64_t)adhoc_le32(slice + off + 52) * 4u);
+      adhoc_track_end(&max_le_end, adhoc_le32(slice + off + 56), (uint64_t)adhoc_le32(slice + off + 60) * 4u);
+      adhoc_track_end(&max_le_end, adhoc_le32(slice + off + 64), (uint64_t)adhoc_le32(slice + off + 68) * 8u);
+      adhoc_track_end(&max_le_end, adhoc_le32(slice + off + 72), (uint64_t)adhoc_le32(slice + off + 76) * 8u);
+    } else if (cmd == ADHOC_LC_DYLD_INFO || cmd == ADHOC_LC_DYLD_INFO_ONLY) {
+      if (cmdsize < 48u) return ADHOC_SIGN_ERROR;
+      for (unsigned k = 0; k < 5; ++k) {
+        adhoc_track_end(&max_le_end, adhoc_le32(slice + off + 8 + k * 8u),
+                        adhoc_le32(slice + off + 12 + k * 8u));
+      }
+    } else if (cmd == ADHOC_LC_SEGMENT_SPLIT_INFO || cmd == ADHOC_LC_FUNCTION_STARTS ||
+               cmd == ADHOC_LC_DATA_IN_CODE || cmd == ADHOC_LC_DYLIB_CODE_SIGN_DRS ||
+               cmd == ADHOC_LC_LINKER_OPTIMIZATION_HINT || cmd == ADHOC_LC_ATOM_INFO ||
+               cmd == ADHOC_LC_DYLD_EXPORTS_TRIE || cmd == ADHOC_LC_DYLD_CHAINED_FIXUPS) {
+      if (cmdsize < 16u) return ADHOC_SIGN_ERROR;
+      adhoc_track_end(&max_le_end, adhoc_le32(slice + off + 8), adhoc_le32(slice + off + 12));
+    }
+    off += cmdsize;
+  }
+  if (off != cmds_end) return ADHOC_SIGN_ERROR;
+
+  if (!has_text || !has_linkedit) return ADHOC_SIGN_ERROR;
+  if (le_fileoff > slice_len || le_filesize > slice_len - le_fileoff ||
+      le_fileoff + le_filesize != slice_len) {
+    return ADHOC_SIGN_ERROR;
+  }
+  if (le_vmaddr < max_vm_end_other) return ADHOC_SIGN_ERROR;
+
+  const char* ident_override = (info && info->identifier && info->identifier[0]) ? info->identifier : NULL;
+  const char* team_override = (info && info->team_id && info->team_id[0]) ? info->team_id : NULL;
+  const uint8_t* xml_override = (info && info->ents_xml && info->ents_xml_len > 0u) ? info->ents_xml : NULL;
+  size_t xml_override_len = xml_override ? info->ents_xml_len : 0u;
+  const uint8_t* der_override = (info && info->ents_der && info->ents_der_len > 0u) ? info->ents_der : NULL;
+  size_t der_override_len = der_override ? info->ents_der_len : 0u;
+
+  char extracted_ident[1024];
+  char extracted_team[256];
+  extracted_ident[0] = '\0';
+  extracted_team[0] = '\0';
+  uint8_t* extracted_xml = NULL;
+  size_t extracted_xml_len = 0u;
+  uint8_t* extracted_der = NULL;
+  size_t extracted_der_len = 0u;
+  uint64_t stripped_len = slice_len;
+  uint64_t reuse_cs_off = empty_cs_off;
+
+  if (has_signed_cs) {
+    if ((uint64_t)old_sig_off < le_fileoff || (uint64_t)old_sig_off < max_le_end ||
+        (uint64_t)old_sig_off > slice_len || (uint64_t)old_sig_sz > slice_len - old_sig_off ||
+        slice_len - ((uint64_t)old_sig_off + old_sig_sz) > 16u) {
+      return ADHOC_SIGN_ERROR;
+    }
+    bool extract_der = (xml_override == NULL && der_override == NULL);
+    if (!adhoc_extract_sig_info(slice, slice_len, old_sig_off, old_sig_sz,
+                                extracted_ident, sizeof(extracted_ident),
+                                extracted_team, sizeof(extracted_team),
+                                xml_override ? NULL : &extracted_xml,
+                                xml_override ? NULL : &extracted_xml_len,
+                                extract_der ? &extracted_der : NULL,
+                                extract_der ? &extracted_der_len : NULL)) {
+      free(extracted_xml);
+      free(extracted_der);
+      return ADHOC_SIGN_ERROR;
+    }
+    stripped_len = old_sig_off;
+    reuse_cs_off = signed_cs_cmd_off;
+  } else if (reuse_cs_off == 0) {
+    if (cmds_end + 16u > slice_len || cmds_end + 16u > min_sect_off) return ADHOC_SIGN_ERROR;
+    for (uint64_t i = 0; i < 16u; ++i) {
+      if (slice[cmds_end + i] != 0) return ADHOC_SIGN_ERROR;
+    }
+  }
+
+  enum AdhocSignResult ret = ADHOC_SIGN_ERROR;
+  uint8_t* buf = NULL;
+
+  uint64_t dataoff = adhoc_align_up(stripped_len, 16u);
+  if (dataoff > UINT32_MAX || dataoff < max_le_end) goto out;
+
+  {
+    const char* ident = ident_override ? ident_override : (extracted_ident[0] ? extracted_ident : "app");
+    size_t ident_len = strlen(ident) + 1u;
+    if (ident_len > 1024u) goto out;
+
+    const char* team = team_override ? team_override : (extracted_team[0] ? extracted_team : NULL);
+    size_t team_len = (team && team[0]) ? (strlen(team) + 1u) : 0u;
+    if (team_len > 256u) goto out;
+
+    const uint8_t* xml = xml_override ? xml_override : extracted_xml;
+    size_t xml_len = xml_override ? xml_override_len : extracted_xml_len;
+    const uint8_t* der = der_override ? der_override : (xml_override ? NULL : extracted_der);
+    size_t der_len = der_override ? der_override_len : (xml_override ? 0u : extracted_der_len);
+    if (xml_len > ADHOC_CS_MAX_ENTITLEMENTS_LEN || der_len > ADHOC_CS_MAX_ENTITLEMENTS_LEN) goto out;
+
+    // With entitlements come an empty requirements set and one blob for each encoding given;
+    // the CodeDirectory's special slots reach down to the last of them.
+    bool has_ents = xml_len > 0 || der_len > 0;
+    uint32_t n_special = der_len ? ADHOC_CSSLOT_DER_ENTITLEMENTS : (has_ents ? ADHOC_CSSLOT_ENTITLEMENTS : 0u);
+    uint32_t n_blobs = 1u + (has_ents ? 1u : 0u) + (xml_len ? 1u : 0u) + (der_len ? 1u : 0u);
+    uint64_t req_size = has_ents ? ADHOC_REQUIREMENTS_SIZE : 0u;
+    uint64_t xml_size = xml_len ? ADHOC_BLOB_HEADER_SIZE + xml_len : 0u;
+    uint64_t der_size = der_len ? ADHOC_BLOB_HEADER_SIZE + der_len : 0u;
+
+    uint64_t n_code_slots_64 = (dataoff + ADHOC_PAGE_SIZE - 1u) / ADHOC_PAGE_SIZE;
+    if (n_code_slots_64 > (UINT32_MAX / ADHOC_CS_HASH_SIZE)) goto out;
+    uint32_t n_code_slots = (uint32_t)n_code_slots_64;
+
+    uint64_t sb_header_64 = 12u + 8u * (uint64_t)n_blobs;
+    uint64_t cd_hash_offset_64 = ADHOC_CD_HEADER_SIZE + ident_len + team_len + (uint64_t)n_special * ADHOC_CS_HASH_SIZE;
+    uint64_t cd_len_64 = cd_hash_offset_64 + (uint64_t)n_code_slots * ADHOC_CS_HASH_SIZE;
+    uint64_t sb_len_64 = sb_header_64 + cd_len_64 + req_size + xml_size + der_size;
+    uint64_t datasize_64 = adhoc_align_up(sb_len_64, 16u);
+    if (datasize_64 > UINT32_MAX || dataoff > UINT64_MAX - datasize_64) goto out;
+
+    uint32_t cd_hash_offset = (uint32_t)cd_hash_offset_64;
+    uint32_t cd_len = (uint32_t)cd_len_64;
+    uint32_t sb_len = (uint32_t)sb_len_64;
+    uint32_t datasize = (uint32_t)datasize_64;
+    uint64_t new_slice_len = dataoff + datasize;
+    if (new_slice_len > SIZE_MAX) goto out;
+
+    uint64_t new_le_filesize = new_slice_len - le_fileoff;
+    uint64_t new_le_vmsize = adhoc_align_up(new_le_filesize, ADHOC_PAGE_SIZE);
+    if (!allow_resign && new_le_vmsize < le_vmsize) new_le_vmsize = le_vmsize;
+
+    buf = (uint8_t*)calloc(1, (size_t)new_slice_len);
+    if (!buf) goto out;
+    memcpy(buf, slice, (size_t)stripped_len);
+
+    // Update Mach-O header, LC_CODE_SIGNATURE, and __LINKEDIT before hashing pages.
+    if (reuse_cs_off != 0) {
+      adhoc_put_le32(buf + reuse_cs_off + 8, (uint32_t)dataoff);
+      adhoc_put_le32(buf + reuse_cs_off + 12, datasize);
+    } else {
+      adhoc_put_le32(buf + 16, ncmds + 1u);
+      adhoc_put_le32(buf + 20, sizeofcmds + 16u);
+      adhoc_put_le32(buf + cmds_end + 0, ADHOC_LC_CODE_SIGNATURE);
+      adhoc_put_le32(buf + cmds_end + 4, 16u);
+      adhoc_put_le32(buf + cmds_end + 8, (uint32_t)dataoff);
+      adhoc_put_le32(buf + cmds_end + 12, datasize);
+    }
+    adhoc_put_le64(buf + le_cmd_off + 32, new_le_vmsize);
+    adhoc_put_le64(buf + le_cmd_off + 48, new_le_filesize);
+
+    // Write CS_SuperBlob (its index, then the CodeDirectory and the other blobs in slot order).
+    uint8_t* sb = buf + dataoff;
+    adhoc_put_be32(sb + 0, ADHOC_CSMAGIC_EMBEDDED_SIGNATURE);
+    adhoc_put_be32(sb + 4, sb_len);
+    adhoc_put_be32(sb + 8, n_blobs);
+    uint32_t blob_off = (uint32_t)sb_header_64, index = 12u;
+    adhoc_put_be32(sb + index, ADHOC_CSSLOT_CODEDIRECTORY);
+    adhoc_put_be32(sb + index + 4, blob_off);
+    uint8_t* cd = sb + blob_off;
+    blob_off += cd_len;
+    index += 8u;
+    uint8_t* special[ADHOC_CSSLOT_DER_ENTITLEMENTS + 1] = {0};
+    uint32_t special_len[ADHOC_CSSLOT_DER_ENTITLEMENTS + 1] = {0};
+    if (has_ents) {
+      uint8_t* req = sb + blob_off;
+      adhoc_put_be32(req + 0, ADHOC_CSMAGIC_REQUIREMENTS);
+      adhoc_put_be32(req + 4, ADHOC_REQUIREMENTS_SIZE);
+      adhoc_put_be32(req + 8, 0u);
+      special[ADHOC_CSSLOT_REQUIREMENTS] = req;
+      special_len[ADHOC_CSSLOT_REQUIREMENTS] = ADHOC_REQUIREMENTS_SIZE;
+      adhoc_put_be32(sb + index, ADHOC_CSSLOT_REQUIREMENTS);
+      adhoc_put_be32(sb + index + 4, blob_off);
+      blob_off += ADHOC_REQUIREMENTS_SIZE;
+      index += 8u;
+    }
+    if (xml_len) {
+      uint8_t* b = sb + blob_off;
+      adhoc_put_be32(b + 0, ADHOC_CSMAGIC_EMBEDDED_ENTITLEMENTS);
+      adhoc_put_be32(b + 4, (uint32_t)xml_size);
+      memcpy(b + ADHOC_BLOB_HEADER_SIZE, xml, xml_len);
+      special[ADHOC_CSSLOT_ENTITLEMENTS] = b;
+      special_len[ADHOC_CSSLOT_ENTITLEMENTS] = (uint32_t)xml_size;
+      adhoc_put_be32(sb + index, ADHOC_CSSLOT_ENTITLEMENTS);
+      adhoc_put_be32(sb + index + 4, blob_off);
+      blob_off += (uint32_t)xml_size;
+      index += 8u;
+    }
+    if (der_len) {
+      uint8_t* b = sb + blob_off;
+      adhoc_put_be32(b + 0, ADHOC_CSMAGIC_EMBEDDED_DER_ENTITLEMENTS);
+      adhoc_put_be32(b + 4, (uint32_t)der_size);
+      memcpy(b + ADHOC_BLOB_HEADER_SIZE, der, der_len);
+      special[ADHOC_CSSLOT_DER_ENTITLEMENTS] = b;
+      special_len[ADHOC_CSSLOT_DER_ENTITLEMENTS] = (uint32_t)der_size;
+      adhoc_put_be32(sb + index, ADHOC_CSSLOT_DER_ENTITLEMENTS);
+      adhoc_put_be32(sb + index + 4, blob_off);
+    }
+
+    adhoc_put_be32(cd + 0, ADHOC_CSMAGIC_CODEDIRECTORY);
+    adhoc_put_be32(cd + 4, cd_len);
+    adhoc_put_be32(cd + 8, ADHOC_CS_VERSION);
+    adhoc_put_be32(cd + 12, ADHOC_CS_ADHOC);
+    adhoc_put_be32(cd + 16, cd_hash_offset);
+    adhoc_put_be32(cd + 20, ADHOC_CD_HEADER_SIZE);
+    adhoc_put_be32(cd + 24, n_special);
+    adhoc_put_be32(cd + 28, n_code_slots);
+    adhoc_put_be32(cd + 32, (uint32_t)dataoff);
+    cd[36] = (uint8_t)ADHOC_CS_HASH_SIZE;
+    cd[37] = (uint8_t)ADHOC_CS_HASHTYPE_SHA256;
+    cd[38] = 0u;  // platform
+    cd[39] = (uint8_t)ADHOC_PAGE_LOG2;
+    adhoc_put_be32(cd + 40, 0u);  // spare2
+    adhoc_put_be32(cd + 44, 0u);  // scatterOffset
+    adhoc_put_be32(cd + 48, team ? (uint32_t)(ADHOC_CD_HEADER_SIZE + ident_len) : 0u);  // teamOffset
+    adhoc_put_be32(cd + 52, 0u);  // spare3
+    adhoc_put_be64(cd + 56, 0u);  // codeLimit64
+    adhoc_put_be64(cd + 64, text_fileoff);
+    adhoc_put_be64(cd + 72, text_filesize);
+    adhoc_put_be64(cd + 80, filetype == ADHOC_MH_EXECUTE ? ADHOC_CS_EXECSEG_MAIN_BINARY : 0u);
+
+    memcpy(cd + ADHOC_CD_HEADER_SIZE, ident, ident_len);
+    if (team) memcpy(cd + ADHOC_CD_HEADER_SIZE + ident_len, team, team_len);
+
+    // Special slot N holds the hash of the blob of type N, at hashOffset - N * hashSize; the
+    // slots of blobs not present stay zero.
+    for (uint32_t slot = 1; slot <= n_special; ++slot) {
+      if (special[slot]) adhoc_sha256(special[slot], special_len[slot], cd + cd_hash_offset - slot * ADHOC_CS_HASH_SIZE);
+    }
+
+    // Hash each 16 KiB page of [0, dataoff).
+    uint8_t* hash_dst = cd + cd_hash_offset;
+    for (uint32_t i = 0; i < n_code_slots; ++i) {
+      uint64_t start = (uint64_t)i * ADHOC_PAGE_SIZE;
+      size_t chunk = (size_t)((dataoff - start) < ADHOC_PAGE_SIZE ? (dataoff - start) : ADHOC_PAGE_SIZE);
+      adhoc_sha256(buf + start, chunk, hash_dst + (size_t)i * ADHOC_CS_HASH_SIZE);
+    }
+
+    *out_buf = buf;
+    *out_len = (size_t)new_slice_len;
+    buf = NULL;
+    ret = ADHOC_SIGN_SIGNED;
+  }
+
+out:
+  free(buf);
+  free(extracted_xml);
+  free(extracted_der);
+  return ret;
+}
+
+// Signs or resigns one thin 64-bit arm64 Mach-O slice. On ADHOC_SIGN_SIGNED, *out_buf is malloc'd.
+static inline enum AdhocSignResult adhoc_sign_slice_with_info(
+    const uint8_t* slice, size_t slice_len, const struct AdhocSignInfo* info,
+    bool allow_resign, uint8_t** out_buf, size_t* out_len) {
+  if (!allow_resign) return adhoc_sign_slice(slice, slice_len, info, out_buf, out_len);
+  return adhoc_resign_slice_with_info(slice, slice_len, info, true, out_buf, out_len);
+}
+
+// Signs or resigns one thin 64-bit arm64 Mach-O slice. On ADHOC_SIGN_SIGNED, *out_buf is malloc'd.
+static inline enum AdhocSignResult adhoc_sign_slice_ex(
+    const uint8_t* slice, size_t slice_len, const char* ident_override,
+    const char* team_override, const uint8_t* xml_ents_override, size_t xml_ents_override_len,
+    bool allow_resign, uint8_t** out_buf, size_t* out_len) {
+  struct AdhocSignInfo info = {ident_override, team_override, xml_ents_override, xml_ents_override_len, NULL, 0, false};
+  return adhoc_sign_slice_with_info(slice, slice_len, &info, allow_resign, out_buf, out_len);
+}
+
+// Signs or resigns an in-memory thin or fat Mach-O buffer. On ADHOC_SIGN_SIGNED, *out_buf is malloc'd.
+static inline enum AdhocSignResult adhoc_sign_buffer_info_ex(const uint8_t* data, size_t len,
+                                                             const struct AdhocSignInfo* info,
+                                                             bool allow_resign,
+                                                             uint8_t** out_buf, size_t* out_len) {
   *out_buf = NULL;
   *out_len = 0;
   if (len < 32u) return ADHOC_SIGN_SKIPPED;
 
   if (adhoc_le32(data) == ADHOC_MH_MAGIC_64) {
-    return adhoc_sign_slice(data, len, info, out_buf, out_len);
+    return adhoc_sign_slice_with_info(data, len, info, allow_resign, out_buf, out_len);
   }
   if (adhoc_be32(data) != ADHOC_FAT_MAGIC_BE) return ADHOC_SIGN_SKIPPED;
 
@@ -1717,8 +2252,9 @@ static inline enum AdhocSignResult adhoc_sign_buffer(const uint8_t* data, size_t
 
   for (uint32_t i = 0; i < nfat; ++i) {
     if (slices[i].cputype != ADHOC_CPU_TYPE_ARM64) continue;
-    enum AdhocSignResult sr = adhoc_sign_slice(data + slices[i].offset, slices[i].size, info,
-                                               &slices[i].signed_buf, &slices[i].signed_len);
+    enum AdhocSignResult sr = adhoc_sign_slice_with_info(
+        data + slices[i].offset, slices[i].size, info, allow_resign,
+        &slices[i].signed_buf, &slices[i].signed_len);
     if (sr == ADHOC_SIGN_ERROR) {
       res = ADHOC_SIGN_ERROR;
       goto cleanup;
@@ -1775,6 +2311,29 @@ cleanup:
   return res;
 }
 
+// Signs an in-memory thin or fat Mach-O buffer. On ADHOC_SIGN_SIGNED, *out_buf is malloc'd.
+static inline enum AdhocSignResult adhoc_sign_buffer(const uint8_t* data, size_t len,
+                                                     const struct AdhocSignInfo* info,
+                                                     uint8_t** out_buf, size_t* out_len) {
+  return adhoc_sign_buffer_info_ex(data, len, info, false, out_buf, out_len);
+}
+
+static inline enum AdhocSignResult adhoc_sign_buffer_ex(
+    const uint8_t* data, size_t len, const char* ident_override, const char* team_override,
+    const uint8_t* xml_ents_override, size_t xml_ents_override_len, bool allow_resign,
+    uint8_t** out_buf, size_t* out_len) {
+  struct AdhocSignInfo info = {ident_override, team_override, xml_ents_override, xml_ents_override_len, NULL, 0, false};
+  return adhoc_sign_buffer_info_ex(data, len, &info, allow_resign, out_buf, out_len);
+}
+
+static inline enum AdhocSignResult adhoc_resign_buffer(const uint8_t* data, size_t len,
+                                                       const char* ident_override,
+                                                       const char* team_override,
+                                                       uint8_t** out_buf, size_t* out_len) {
+  return adhoc_sign_buffer_ex(data, len, ident_override, team_override, NULL, 0u, true,
+                              out_buf, out_len);
+}
+
 static inline bool adhoc_write_all(int fd, const uint8_t* buf, size_t len) {
   size_t done = 0;
   while (done < len) {
@@ -1803,11 +2362,9 @@ static inline bool adhoc_read_all(int fd, uint8_t* buf, size_t len) {
   return true;
 }
 
-// Ad-hoc signs `path` in place (via atomic temp file + rename) if it is an unsigned arm64
-// thin or fat Mach-O regular file (or already-signed without keychain entitlements when
-// `info` supplies entitlements), with what `info` gives. Non-Mach-O files, symlinks, and
-// already-satisfied binaries return ADHOC_SIGN_SKIPPED without modifying the file.
-static inline enum AdhocSignResult adhoc_sign_file_info(const char* path, const struct AdhocSignInfo* info) {
+static inline enum AdhocSignResult adhoc_sign_file_info_ex(const char* path,
+                                                           const struct AdhocSignInfo* info,
+                                                           bool allow_resign) {
   struct stat st;
   if (lstat(path, &st) != 0) return ADHOC_SIGN_ERROR;
   if (!S_ISREG(st.st_mode) || st.st_size < 32) return ADHOC_SIGN_SKIPPED;
@@ -1843,7 +2400,7 @@ static inline enum AdhocSignResult adhoc_sign_file_info(const char* path, const 
 
   uint8_t* out = NULL;
   size_t out_len = 0;
-  enum AdhocSignResult res = adhoc_sign_buffer(raw, fsize, info, &out, &out_len);
+  enum AdhocSignResult res = adhoc_sign_buffer_info_ex(raw, fsize, info, allow_resign, &out, &out_len);
   free(raw);
   if (res != ADHOC_SIGN_SIGNED) return res;
 
@@ -1874,6 +2431,34 @@ static inline enum AdhocSignResult adhoc_sign_file_info(const char* path, const 
   if (!ok) unlink(tmp);
   free(tmp);
   return ok ? ADHOC_SIGN_SIGNED : ADHOC_SIGN_ERROR;
+}
+
+// Ad-hoc signs `path` in place (via atomic temp file + rename) if it is an unsigned arm64
+// thin or fat Mach-O regular file, with what `info` gives. Non-Mach-O files, symlinks, and
+// already-signed binaries return ADHOC_SIGN_SKIPPED without modifying the file.
+static inline enum AdhocSignResult adhoc_sign_file_info(const char* path, const struct AdhocSignInfo* info) {
+  return adhoc_sign_file_info_ex(path, info, false);
+}
+
+static inline enum AdhocSignResult adhoc_sign_file_ex(
+    const char* path, const char* ident_override, const char* team_override,
+    const uint8_t* xml_ents_override, size_t xml_ents_override_len, bool allow_resign) {
+  struct AdhocSignInfo info = {ident_override, team_override, xml_ents_override, xml_ents_override_len, NULL, 0, false};
+  return adhoc_sign_file_info_ex(path, &info, allow_resign);
+}
+
+// Strips any existing LC_CODE_SIGNATURE on an arm64 thin or fat Mach-O, extracts and preserves
+// XML/DER entitlements, identifier, and TeamIdentifier (unless overridden),
+// and writes a fresh ad-hoc CodeDirectory v0x20400 signature in place.
+static inline enum AdhocSignResult adhoc_resign_file(const char* path, const char* ident_override,
+                                                     const char* team_override) {
+  return adhoc_sign_file_ex(path, ident_override, team_override, NULL, 0u, true);
+}
+
+static inline enum AdhocSignResult adhoc_resign_with_entitlements(
+    const char* path, const char* ident_override, const char* team_override,
+    const uint8_t* xml_ents, size_t xml_ents_len) {
+  return adhoc_sign_file_ex(path, ident_override, team_override, xml_ents, xml_ents_len, true);
 }
 
 // ---- An app's entitlements ------------------------------------------------------------------

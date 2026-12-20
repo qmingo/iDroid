@@ -259,6 +259,7 @@ int main(int argc, char** argv) {
   threads::qos_nice_init();
   if (scratch) path::set_shm_parent(scratch);
   path::set_root(root);
+  proc::load_inject_conf();
   if (bluetooth::socket_path) {
     // Keep the idle VM fallback for other roots or a developer's own transport.
     const auto& model = identity::get();
@@ -405,5 +406,12 @@ int main(int argc, char** argv) {
   int gargc = 0;
   for (int k = i; k < argc && gargc < 63; ++k) gargv[gargc++] = argv[k];
   gargv[gargc] = nullptr;
+  const std::string inject_libs = proc::match_guest_inject_dylibs(program);
+  if (!inject_libs.empty()) {
+    const std::string dyld_var = "DYLD_INSERT_LIBRARIES=" + inject_libs;
+    const char* extra[1] = {dyld_var.c_str()};
+    char** merged = proc::build_merged_env(envs, extra, 1);
+    proc::exec_image(program, program, gargv, merged);
+  }
   proc::exec_image(program, program, gargv, envs);
 }

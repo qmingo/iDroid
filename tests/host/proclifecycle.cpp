@@ -40,6 +40,7 @@ bool copy_in(void* dst, uint64_t src, size_t n) {
   return true;
 }
 bool icmp_poll_err_is_readable(int) { return false; }
+uint32_t voucher_receive_persona(uint32_t p) { return p; }
 }
 bool test_autoreap;
 std::atomic<int> thread_error{0};
