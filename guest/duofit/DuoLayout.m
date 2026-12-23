@@ -75,7 +75,7 @@ static DuoLayoutConf gConf = {
   .dockListBottom = 12.0,
   .dockListRight = 0.0,
   .dockListH = 260.0,
-  .clipRight = 110.0,
+  .clipRight = 82.0,
 };
 
 static IMP gOrigLayoutForLocation = NULL;
@@ -269,26 +269,37 @@ static DuoIconImageInfo hookedGridInfoForClass(id self, SEL _cmd, id gsc) {
   return maybeScaleWidgetInfo(self, gsc, info, "plain");
 }
 
-static void syncScrollMask(UIScrollView *sv, CGFloat viewWidth) {
+static void syncScrollMask(UIScrollView *sv, CGFloat fallbackWidth) {
   CALayer *mask = objc_getAssociatedObject(sv, kScrollMaskKey);
   if (!mask) return;
   CGRect sb = sv.bounds;
+  UIWindow *win = sv.window;
+  CGFloat screenW = (win && win.bounds.size.width > 200.0) ? win.bounds.size.width : fallbackWidth;
   CGFloat clip = (CGFloat)gConf.clipRight;
   CGFloat maxX = sv.contentSize.width - sb.size.width;
   if (maxX > 100.0) {
     CGFloat distToEnd = maxX - sb.origin.x;
-    CGFloat fadeSpan = viewWidth * 0.45;
+    CGFloat fadeSpan = screenW * 0.45;
     if (distToEnd <= 20.0) {
       clip = 0.0;
     } else if (distToEnd < fadeSpan) {
       clip = clip * ((distToEnd - 20.0) / (fadeSpan - 20.0));
     }
   }
-  CGFloat visW = viewWidth - clip;
-  if (visW < 200.0) visW = viewWidth;
+  CGFloat visW = screenW - clip;
+  if (visW < 200.0) visW = screenW;
+  CGRect targetFrame;
+  if (win && win.bounds.size.width > 200.0) {
+    CGRect visInWin = CGRectMake(0.0, 0.0, visW, win.bounds.size.height);
+    targetFrame = [sv convertRect:visInWin fromView:win];
+    targetFrame.origin.y = sb.origin.y;
+    targetFrame.size.height = sb.size.height;
+  } else {
+    targetFrame = CGRectMake(sb.origin.x, sb.origin.y, visW, sb.size.height);
+  }
   [CATransaction begin];
   [CATransaction setDisableActions:YES];
-  mask.frame = CGRectMake(sb.origin.x, sb.origin.y, visW, sb.size.height);
+  mask.frame = targetFrame;
   [CATransaction commit];
 }
 
@@ -626,15 +637,16 @@ static void hookedRootLayoutSubviews(id self, SEL _cmd) {
   centerPageControl(self, b.size);
 
   CALayer *mask = objc_getAssociatedObject(sv, kScrollMaskKey);
+  CGFloat svW = sv.bounds.size.width > 200.0 ? sv.bounds.size.width : b.size.width;
   if (!mask) {
     mask = [CALayer layer];
     mask.backgroundColor = [UIColor blackColor].CGColor;
     objc_setAssociatedObject(sv, kScrollMaskKey, mask, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     sv.layer.mask = mask;
-    duoLog([NSString stringWithFormat:@"  -> SBRootFolderView installed scroll mask clipRight=%.1f (visW=%.1f)",
-        gConf.clipRight, b.size.width - gConf.clipRight]);
+    duoLog([NSString stringWithFormat:@"  -> SBRootFolderView installed scroll mask clipRight=%.1f (svW=%.1f visW=%.1f)",
+        gConf.clipRight, svW, svW - gConf.clipRight]);
   }
-  syncScrollMask(sv, b.size.width);
+  syncScrollMask(sv, svW);
 }
 
 static void adjustRootVisualConfig(id cfg, NSString *tag) {

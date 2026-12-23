@@ -78,6 +78,7 @@ public final class MainActivity extends Activity {
                 int state = displayRotationState(d);
                 if (state == -1 || state != lastDisplayRotationState) {
                     lastDisplayRotationState = state;
+                    followDuoFold();
                     panel.syncRotation();
                 }
             }
@@ -88,10 +89,10 @@ public final class MainActivity extends Activity {
         if (d == null) return -1;
         int rot = d.getRotation() & 3;
         android.view.Display.Mode mode = d.getMode();
-        int natLand = (mode != null && mode.getPhysicalWidth() > 0 && mode.getPhysicalHeight() > 0)
-                ? (mode.getPhysicalWidth() > mode.getPhysicalHeight() ? 1 : 0)
-                : 2;
-        return (rot << 2) | natLand;
+        int pw = mode != null ? mode.getPhysicalWidth() : 0;
+        int ph = mode != null ? mode.getPhysicalHeight() : 0;
+        int natLand = (pw > 0 && ph > 0) ? (pw > ph ? 1 : 0) : 2;
+        return (pw << 16) ^ (ph << 4) ^ (rot << 2) ^ natLand;
     }
 
     @android.annotation.TargetApi(36)

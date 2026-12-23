@@ -421,6 +421,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
         if (macTouchPrefs != null) macTouchPrefs.unregisterOnSharedPreferenceChangeListener(macTouchChanged);
         if (padZoomPrefs != null) padZoomPrefs.unregisterOnSharedPreferenceChangeListener(padZoomChanged);
+        removeCallbacks(duoOrientationResync);
         getContext().getContentResolver().unregisterContentObserver(saverObserver);
         super.onDetachedFromWindow();
     }
@@ -917,6 +918,14 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             if (watch) outline.addRoundRect(screen, (r - l) * WATCH_CORNER, (r - l) * WATCH_CORNER, android.graphics.Path.Direction.CW);
         }
         if (target != null) target.setDisplayQuarterTurns(q);
+        if (duo && panelWidth > 0 && panelHeight > 0) {
+            android.util.Log.i("iDroid", "duo layout view=" + width + "x" + height
+                    + " frame=" + panelWidth + "x" + panelHeight
+                    + " screenTurns=" + screenTurns + " q=" + q + " devTurns=" + deviceTurns
+                    + " rect=(" + l + "," + t + "," + r + "," + b + ")"
+                    + " unfolded=" + DuoDisplay.onUnfoldedScreen(getContext())
+                    + " fit=" + DuoDisplay.fitMode(getContext()));
+        }
         pixelScale = panelWidth > 0 ? (r - l) / (float) panelWidth : 0;
         placeLayer();
         Runnable told = onLayout;
@@ -1400,6 +1409,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     void layoutByFrameSize() {
         long size = DisplayLink.frameSize();
         if (size == 0 || size == laidOutSize || watch) return;
+        boolean duoPanelSwitched = duo && laidOutSize != 0;
         int w, h;
         synchronized (lock) {
             w = externalHolder != null && externalWidth > 0 ? externalWidth : getWidth();
@@ -1407,7 +1417,19 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
         if (w <= 0 || h <= 0) return;
         layoutScreen(w, h);
+        draw();
+        if (duoPanelSwitched) {
+            // After unfolding from cover to inner panel (or vice versa), iOS may complete the
+            // display swap after the initial orientation event; re-sync once the new panel settles.
+            removeCallbacks(duoOrientationResync);
+            postDelayed(duoOrientationResync, 250);
+        }
     }
+
+    private final Runnable duoOrientationResync = () -> {
+        syncRotation();
+        resyncOrientation();
+    };
 
     /** Clears the CPU fallback bitmap and its staging buffer once the GPU layer has completed on screen. */
     void onLayerShown() {
