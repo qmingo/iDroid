@@ -153,8 +153,10 @@ final class DuoDisplay {
                 prefs.edit().putFloat(FOLDED_LONG, Math.max(in[0], in[1]))
                         .putFloat(FOLDED_WIDTH, in[0]).putFloat(FOLDED_HEIGHT, in[1]).apply();
         }
-        int book = DuoTurns.bookTurns(prefs.getFloat(UNFOLDED_WIDTH, 0f), prefs.getFloat(UNFOLDED_HEIGHT, 0f),
-                prefs.getFloat(FOLDED_LONG, 0f));
+        float uw = unfolded && in != null ? in[0] : prefs.getFloat(UNFOLDED_WIDTH, 0f);
+        float uh = unfolded && in != null ? in[1] : prefs.getFloat(UNFOLDED_HEIGHT, 0f);
+        float fl = !unfolded && in != null ? Math.max(in[0], in[1]) : prefs.getFloat(FOLDED_LONG, 0f);
+        int book = DuoTurns.bookTurns(uw, uh, fl);
         if (fillScreen(c) && wantsInner(c) && unfolded && book == 0) {
             int t = screenTurns & 3;
             return (t & 1) != 0 ? 3 : t;
