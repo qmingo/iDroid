@@ -3,6 +3,12 @@ package dev.idroid.panel;
 
 public final class DuoTurnsTest {
     public static void main(String[] args) {
+        if (!DuoTurns.unfoldedScreen(1856, 376.5f, 420)) throw new AssertionError("Galaxy Z Fold6, unfolded");
+        if (DuoTurns.unfoldedScreen(968, 413.6f, 420)) throw new AssertionError("Galaxy Z Fold6, folded");
+        if (!DuoTurns.unfoldedScreen(1672, 381.9f, 440)) throw new AssertionError("Xiaomi 18 Fold, unfolded");
+        if (DuoTurns.unfoldedScreen(1168, 385.3f, 440)) throw new AssertionError("Xiaomi 18 Fold, folded");
+        if (!DuoTurns.unfoldedScreen(1672, 0f, 440)) throw new AssertionError("Xiaomi 18 Fold, stable density");
+        if (DuoTurns.unfoldedScreen(1168, 0f, 440)) throw new AssertionError("Xiaomi 18 Fold folded, stable density");
         // The unfolded screen's sides its own way up and the folded screen's longer side, in
         // inches (pixels over pixels an inch).
         int xiaomi18 = DuoTurns.bookTurns(1672 / 440f, 2364 / 440f, 1712 / 440f);  // Xiaomi 18 Fold

@@ -1159,7 +1159,7 @@ const macRegistryVersion = "mac-12\n"
 const padRegistryVersion = "pad-12\n"
 
 // And of an iPhone Duo's.
-const duoRegistryVersion = "duo-4\n"
+const duoRegistryVersion = "duo-6\n"
 
 // stampFor is the version a registry made from this tree is stamped with.
 func stampFor(dt *dtNode) string {
