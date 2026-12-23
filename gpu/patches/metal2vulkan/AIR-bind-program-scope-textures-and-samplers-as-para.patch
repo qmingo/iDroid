@@ -208,10 +208,10 @@ index d3b0f9dc9baa76170fba0645b5235b5ceda1eea6..c99e13879c12e7f9112a5a36e9ffa10c
      /// Basis: metal-takes (an Apple M3 Max under macOS 27.0.1)
      ProgramScopeResource,
 diff --git a/crates/metal2vulkan/src/error/mod.rs b/crates/metal2vulkan/src/error/mod.rs
-index a2d486874576b53aa891be35853bc1141a4c9d29..3ca3eac3b1e18a4ac2c6d5dbbb099852852c8364 100644
+index 7a8aebe2a1c4cb7cc09f7b698b68058f5793b341..6e8ba36da72c9e023f0d30ff87d06b74ec8c1c13 100644
 --- a/crates/metal2vulkan/src/error/mod.rs
 +++ b/crates/metal2vulkan/src/error/mod.rs
-@@ -1026,9 +1026,9 @@ pub enum Feature {
+@@ -1021,9 +1021,9 @@ pub enum Feature {
      /// Metal's) set to a value whose effect the translation has not built: the property it names
      /// ([`PrivateRenderField`]). Metal's answer for each was measured; building it is open work.
      PrivateRenderState(PrivateRenderField),

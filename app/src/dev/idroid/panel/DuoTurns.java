@@ -13,7 +13,27 @@ package dev.idroid.panel;
  * 1168 x 1712), a quarter turn from it (rotation 270, as that one turns to be held so).
  */
 final class DuoTurns {
+    /**
+     * The panels' widths in inches (460 pixels an inch) and in points, the measures a screen's
+     * shorter side is held against (unfoldedScreen).
+     */
+    private static final float OUTER_INCHES = 1398 / 460f, INNER_INCHES = 2007 / 460f;
+    private static final int OUTER_POINTS = 466, INNER_POINTS = 669;
+
     private DuoTurns() {}
+
+    /**
+     * Whether a screen is a foldable's unfolded one, to show the inner panel: its shorter side
+     * (`shorterPixels`) nearer to the inner panel's width than to the outer's. In inches, at its
+     * pixels an inch (`dpi`); where those are not known (0 or less), in points at the device's
+     * own density (`stableDensity`, DENSITY_DEVICE_STABLE). Neither moves with Android's display
+     * size, which lays the screen out at another density.
+     */
+    static boolean unfoldedScreen(int shorterPixels, float dpi, int stableDensity) {
+        if (dpi > 0f) return shorterPixels / dpi * 2 > OUTER_INCHES + INNER_INCHES;
+        if (stableDensity <= 0) return false;
+        return shorterPixels * 160f / stableDensity * 2 > OUTER_POINTS + INNER_POINTS;
+    }
 
     /**
      * The unfolded screen's quarter turns held open like a book, as PanelView counts them (from

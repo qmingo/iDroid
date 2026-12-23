@@ -89,6 +89,7 @@ static IMP gOrigSearchBarSetFrame = NULL;
 static IMP gOrigSearchBarSetBounds = NULL;
 static IMP gOrigSearchBarSetCenter = NULL;
 static IMP gOrigStatusBarLayoutSubviews = NULL;
+static IMP gOrigClassicModeFromSupportedTypes = NULL;
 static const void *kAdjustedKey = &kAdjustedKey;
 static const void *kWidgetLoggedKey = &kWidgetLoggedKey;
 static const void *kScrollMaskKey = &kScrollMaskKey;
@@ -312,6 +313,45 @@ static void centerPageControl(id folderView, CGSize rootSize) {
 static CGFloat targetSearchBarWidth(void) {
   CGFloat w = floor(334.0 * gConf.widgetScale);
   return (w >= 220.0 && w <= 320.0) ? w : 260.0;
+}
+
+// Equivalent to upstream #4460 (fullScreenApps in tools/fwprep/cache.go) for iPhone Duo:
+// when the adapted Fold6 screen size (669x778 inner / 390x958 outer) is not in SpringBoard's
+// built-in Apple screen table (_supportedTypeForClassicModeNone == 0), modern apps with a
+// launch storyboard and iOS 11+ safe-area support (type 0x40) should fill the Duo screen
+// natively (-1) instead of being forced into a classic straight-phone compatibility frame.
+static NSInteger hookedClassicModeFromSupportedTypes(id self, SEL _cmd) {
+  NSInteger orig = gOrigClassicModeFromSupportedTypes
+      ? ((NSInteger (*)(id, SEL))gOrigClassicModeFromSupportedTypes)(self, _cmd)
+      : -1;
+  if (orig <= 0) return orig;
+
+  SEL infoSel = sel_registerName("info");
+  SEL usesSBSel = sel_registerName("usesSplashBoard");
+  SEL typeNoneSel = sel_registerName("_supportedTypeForClassicModeNone");
+  SEL supportsSel = sel_registerName("_supportsApplicationType:");
+  if (![self respondsToSelector:infoSel] ||
+      ![self respondsToSelector:typeNoneSel] ||
+      ![self respondsToSelector:supportsSel]) {
+    return orig;
+  }
+  id info = ((id (*)(id, SEL))objc_msgSend)(self, infoSel);
+  if (!info || ![info respondsToSelector:usesSBSel]) return orig;
+  BOOL usesSB = ((BOOL (*)(id, SEL))objc_msgSend)(info, usesSBSel);
+  if (!usesSB) return orig;
+  NSUInteger screenType = ((NSUInteger (*)(id, SEL))objc_msgSend)(self, typeNoneSel);
+  if (screenType != 0) return orig;
+  BOOL supportsModern = ((BOOL (*)(id, SEL, NSUInteger))objc_msgSend)(self, supportsSel, 0x40);
+  if (!supportsModern) return orig;
+
+  NSString *bid = @"?";
+  SEL bidSel = sel_registerName("bundleIdentifier");
+  if ([self respondsToSelector:bidSel]) {
+    id b = ((id (*)(id, SEL))objc_msgSend)(self, bidSel);
+    if ([b isKindOfClass:[NSString class]]) bid = (NSString *)b;
+  }
+  duoLog([NSString stringWithFormat:@"  -> fullScreenApp %@ classicMode %ld -> -1", bid, (long)orig]);
+  return -1;
 }
 
 static void hookedStatusBarLayoutSubviews(id self, SEL _cmd) {
@@ -744,6 +784,8 @@ __attribute__((constructor)) static void installDuoLayout(void) {
   loadConf();
   dlopen("/System/Library/PrivateFrameworks/SpringBoardHome.framework/SpringBoardHome",
          RTLD_LAZY | RTLD_LOCAL);
+  dlopen("/System/Library/PrivateFrameworks/SpringBoard.framework/SpringBoard",
+         RTLD_LAZY | RTLD_LOCAL);
   hookMethodSafe(objc_lookUpClass("SBHDefaultIconListLayoutProvider"),
       "layoutForIconLocation:", (IMP)hookedLayoutForIconLocation, &gOrigLayoutForLocation, NULL);
   Class gridLayout = objc_lookUpClass("SBIconListGridLayout");
@@ -765,12 +807,15 @@ __attribute__((constructor)) static void installDuoLayout(void) {
   hookMethodSafe(searchFieldCls, "setCenter:", (IMP)hookedSearchBarSetCenter, &gOrigSearchBarSetCenter, NULL);
   hookMethodSafe(objc_lookUpClass("_UIStatusBar"),
       "layoutSubviews", (IMP)hookedStatusBarLayoutSubviews, &gOrigStatusBarLayoutSubviews, NULL);
+  hookMethodSafe(objc_lookUpClass("SBApplication"),
+      "_classicModeFromSupportedTypes", (IMP)hookedClassicModeFromSupportedTypes,
+      &gOrigClassicModeFromSupportedTypes, NULL);
   duoLog([NSString stringWithFormat:
-      @"installed DuoLayout (4+4 icon=%.2f widget=%.2f dock=%.2f dockW=%.1f clipR=%.1f hooks=%d/%d/%d/%d/%d/%d/%d/%d/%d)",
+      @"installed DuoLayout (4+4 icon=%.2f widget=%.2f dock=%.2f dockW=%.1f clipR=%.1f hooks=%d/%d/%d/%d/%d/%d/%d/%d/%d/%d)",
       gConf.iconScale, gConf.widgetScale, gConf.dockScale, gConf.dockWidth, gConf.clipRight,
       gOrigGridInfoForClassOrient != NULL, gOrigGridInfoForClass != NULL,
       gOrigRootLayoutSubviews != NULL, gOrigFolderScrollDidScroll != NULL,
       gOrigDockListLayoutSubviews != NULL, gOrigLibSearchLayout != NULL,
       gOrigSearchBarSetFrame != NULL, gOrigSearchBarSetBounds != NULL,
-      gOrigStatusBarLayoutSubviews != NULL]);
+      gOrigStatusBarLayoutSubviews != NULL, gOrigClassicModeFromSupportedTypes != NULL]);
 }

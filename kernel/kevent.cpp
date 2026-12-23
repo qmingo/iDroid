@@ -113,7 +113,7 @@ struct Knote {
 struct Kq {
   bool used;
   bool workq;
-  int fd;  // one live descriptor for signal_kq; dup shares the same eventfd
+  int fd;  // one live descriptor for poll/select; dup shares the same eventfd
   std::atomic<uint32_t> seq;
   std::atomic<uint32_t> waiters;
   uint32_t active_refs;  // active fd_closed()/kevent() calls holding this kq index
@@ -404,6 +404,12 @@ void active_list_add(int i) {
     k.active_prev = id;
     k.active_next = id;
     g_kqs[k.kq].active_head = id;
+    // poll/select see the nonblocking eventfd. Keep it readable exactly while
+    // the active list is nonempty, including across partial kevent batches.
+    int fd = g_kqs[k.kq].fd;
+    if (fd >= 0) {
+      while (eventfd_write(fd, 1) < 0 && errno == EINTR) {}
+    }
   } else {
     uint16_t tail = g_knotes[head - 1].active_prev;
     k.active_prev = tail;
@@ -421,6 +427,13 @@ void active_list_remove(int i) {
   uint16_t prev = k.active_prev, next = k.active_next;
   if (next == id) {
     g_kqs[k.kq].active_head = 0;
+    // The last removal and first insertion are serialized by g_lock, so
+    // clearing readiness cannot eat a concurrent activation.
+    int fd = g_kqs[k.kq].fd;
+    if (fd >= 0) {
+      eventfd_t value;
+      while (eventfd_read(fd, &value) < 0 && errno == EINTR) {}
+    }
   } else {
     g_knotes[prev - 1].active_next = next;
     g_knotes[next - 1].active_prev = prev;
@@ -466,8 +479,6 @@ void signal_kq(int kq) {
   if (q.workq) return;  // activate() asks for the right kind of workqueue thread
   q.seq.fetch_add(1, std::memory_order_release);
   if (q.waiters.load(std::memory_order_relaxed) > 0) queue_wake(&q.seq, true);
-  uint64_t one = 1;
-  if (q.fd >= 0) { ssize_t r = write(q.fd, &one, 8); (void)r; }
 }
 
 uint32_t g_hook_gen = 0;
@@ -1394,8 +1405,8 @@ int apply(int kq, const Kev& c) {
   if (recheck && !(c.flags & EV_DISABLE) && k.edge_fd >= 0 && k.watch_key && !k.active) {
     if (int err = arm_edge(i, k.edge_fd, EPOLL_CTL_MOD)) return err;
   }
+  if (!(k.kev.flags & EV_UDATA_SPECIFIC)) k.kev.udata = c.udata;
   if (c.flags & EV_ADD) {
-    k.kev.udata = c.udata;
     // XNU keeps the original delivery mode on a descriptor re-add (kqrearm).
     // Keep its epoll registration too, including an EV_CLEAR private duplicate.
     uint16_t keep = c.filter == EVFILT_USER ? EV_CLEAR : 0;
@@ -1435,6 +1446,7 @@ int apply(int kq, const Kev& c) {
     if (ctrl == 0x40000000u) k.kev.fflags &= ff;        // NOTE_FFAND
     else if (ctrl == 0x80000000u) k.kev.fflags |= ff;   // NOTE_FFOR
     else if (ctrl == 0xc0000000u) k.kev.fflags = ff;    // NOTE_FFCOPY
+    k.kev.data = c.data;
     if (c.fflags & NOTE_TRIGGER) activate(i);
   }
   if (c.flags & EV_DISABLE) {
@@ -1519,6 +1531,7 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
       k.active = false;
       break;
     case EVFILT_USER:
+      out->data = k.kev.data;
       if (k.kev.flags & EV_CLEAR) k.active = false;
       break;
     case EVFILT_READ:
@@ -1696,8 +1709,11 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
     if (k.used && !k.dying && k.enabled && k.active) {
       // Round-robin: requeue a still-active knote at the tail so level-triggered
       // or multi-message knotes do not starve other pending events.
-      active_list_remove(i);
-      active_list_add(i);
+      // A singleton is already last. Keep its readiness asserted.
+      if (k.active_next != i + 1) {
+        active_list_remove(i);
+        active_list_add(i);
+      }
     } else {
       active_list_remove(i);
     }

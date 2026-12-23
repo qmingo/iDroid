@@ -22,10 +22,10 @@ Signed-off-by: tiiime <kjxstar@gmail.com>
  1 file changed, 45 insertions(+), 3 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index be1f88fbc763b9beb1f7064d8b330e15188bb6b5..22e90d71596df535df40499d45bc9e8c37640025 100644
+index 9ac05c04e1ae32e4dac065f17ea1c998ddc2017e..ab4a63e63ae229dbf597827cdd615d402480ba7f 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
-@@ -1767,7 +1767,31 @@ impl Device {
+@@ -2078,7 +2078,31 @@ impl Device {
          }
          let (requirements, dedicated) = self.heap_image_requirements(descriptor)?;
          let private = MemoryClass::Private;
@@ -58,7 +58,7 @@ index be1f88fbc763b9beb1f7064d8b330e15188bb6b5..22e90d71596df535df40499d45bc9e8c
      }
  
      /// The memory requirements of the device's image of `descriptor`, and whether the device
-@@ -2090,6 +2114,14 @@ impl Device {
+@@ -2463,6 +2487,14 @@ impl Device {
                  pixel_format: descriptor.pixel_format,
              }));
          }
@@ -73,7 +73,7 @@ index be1f88fbc763b9beb1f7064d8b330e15188bb6b5..22e90d71596df535df40499d45bc9e8c
          Ok(Source::Heap(block, heap, offset))
      }
  
-@@ -5965,8 +5997,8 @@ enum Source<'a> {
+@@ -6783,8 +6815,8 @@ enum Source<'a> {
      /// A block, a heap's range of it, and the texture's offset in the heap.
      Heap(Arc<Block>, HeapRange, u64),
      /// A heap's block and range, for an image of its own in device memory: a Shared heap's on a
@@ -84,7 +84,7 @@ index be1f88fbc763b9beb1f7064d8b330e15188bb6b5..22e90d71596df535df40499d45bc9e8c
      HeapOwn(Arc<Block>, HeapRange),
      /// A buffer, the texture's offset in it, its rows' pitch, and what the making does where the
      /// device's linear image does not take it.
-@@ -6087,6 +6119,16 @@ fn heap_fit(
+@@ -6912,6 +6944,16 @@ fn heap_fit(
      })
  }
  

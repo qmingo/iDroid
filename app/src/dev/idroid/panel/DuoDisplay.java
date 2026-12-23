@@ -23,8 +23,6 @@ final class DuoDisplay {
     static final int AUTO = 0, ALWAYS_OUTER = 1, ALWAYS_INNER = 2;
     /** Settings' screen fit mode: native Duo aspect, native inner resolution + full fill, or stretch fill. */
     static final int FIT_NATIVE = 0, FIT_FULLSCREEN = 1, FIT_STRETCH = 2;
-    /** The panels' widths in points, the measure the screen's smallest width is held against. */
-    private static final int OUTER_POINTS = 466, INNER_POINTS = 669;
 
     private DuoDisplay() {}
 
@@ -118,16 +116,16 @@ final class DuoDisplay {
         return choice == ALWAYS_INNER || (choice == AUTO && onUnfoldedScreen(c));
     }
 
-    /** Whether the screen in use is the unfolded one: nearer in width to the inner panel than to the outer. */
+    /** Whether the screen in use is the unfolded one (DuoTurns.unfoldedScreen). */
     static boolean onUnfoldedScreen(Context c) {
         DisplayManager dm = c.getSystemService(DisplayManager.class);
         Display shown = dm != null ? dm.getDisplay(Display.DEFAULT_DISPLAY) : null;
         DisplayMetrics m = new DisplayMetrics();
         if (shown != null) shown.getRealMetrics(m);
         else m = c.getResources().getDisplayMetrics();
-        if (m.densityDpi <= 0) return false;
-        float smallest = Math.min(m.widthPixels, m.heightPixels) * 160f / m.densityDpi;
-        return smallest * 2 > OUTER_POINTS + INNER_POINTS;
+        int shorter = Math.min(m.widthPixels, m.heightPixels);
+        int density = DisplayMetrics.DENSITY_DEVICE_STABLE > 0 ? DisplayMetrics.DENSITY_DEVICE_STABLE : m.densityDpi;
+        return DuoTurns.unfoldedScreen(shorter, (m.xdpi + m.ydpi) / 2f, density);
     }
 
     /** The panel iOS shows now. */
