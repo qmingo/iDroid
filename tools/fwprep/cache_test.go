@@ -935,7 +935,7 @@ func TestMacCodePatchesAppliedAndNotRestored(t *testing.T) {
 	}
 }
 
-func TestPhoneAndPadDisplayPatches(t *testing.T) {
+func TestPhoneAndPadCachePatches(t *testing.T) {
 	old := activePatches
 	defer func() { activePatches = old }()
 	dir := t.TempDir()
@@ -954,7 +954,7 @@ func TestPhoneAndPadDisplayPatches(t *testing.T) {
 		if found := slices.ContainsFunc(activePatches, func(p codePatch) bool { return p.addr == 0x1A88B49DC }); found != (uuid != unknown) {
 			t.Errorf("cache %s selected snapshot gamut patch: %t", uuid, found)
 		}
-		for _, addr := range []uint64{0x18BFF7CAC, 0x18C07A738, 0x227045778, 0x2270457B8, 0x1C5B15168, layeredIconPC, fullScreenPC} {
+		for _, addr := range []uint64{0x18BFF7CAC, 0x18C07A738, 0x227045778, 0x2270457B8, 0x1C5B15168, layeredIconPC, fullScreenPC, 0x222CE8D14, 0x222CE8D5C, 0x222CE8D74, 0x1A5F10D10} {
 			found := slices.ContainsFunc(activePatches, func(p codePatch) bool { return p.addr == addr })
 			if found != (uuid == phoneCacheUUID) {
 				t.Errorf("cache %s selected patch %#x: %t", uuid, addr, found)
@@ -1484,5 +1484,32 @@ func TestCloneCacheDropsIslands(t *testing.T) {
 	// And again, with no islands there: nothing to remove is no error.
 	if err := cloneCache(src, dir); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestCloneCachePreservesSource(t *testing.T) {
+	src := t.TempDir()
+	alias := filepath.Join(t.TempDir(), "alias")
+	if err := os.Symlink(src, alias); err != nil {
+		t.Fatal(err)
+	}
+	const name = "dyld_shared_cache_arm64e"
+	for _, dir := range []string{src, alias} {
+		if err := os.WriteFile(filepath.Join(src, name), []byte("original"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := cloneCache(src, dir); err == nil {
+			t.Errorf("accepted source directory as destination: %s", dir)
+		}
+		if b, err := os.ReadFile(filepath.Join(src, name)); err != nil || string(b) != "original" {
+			t.Errorf("source after clone to %s: %q, %v", dir, b, err)
+		}
+	}
+	dst := t.TempDir()
+	if err := cloneCache(src, dst); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := os.ReadFile(filepath.Join(dst, name)); err != nil || string(b) != "original" {
+		t.Fatalf("copied cache: %q, %v", b, err)
 	}
 }

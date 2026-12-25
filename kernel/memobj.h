@@ -17,6 +17,11 @@ namespace idroid::memobj {
 
 // Creates the shared table (first process, before any fork).
 void init();
+// Starts the background orphan-entry collector thread in PID 1 (launchd).
+// Without it (tests or standalone runs), threshold collection stays synchronous.
+void start_collector();
+// Stops and joins the background collector thread if started by this process (for tests).
+void stop_collector();
 
 // A memory entry port's kobject data: the entry's index, and above it the protections the
 // port does not give, as XNU's named entry keeps a protection of its own: an entry made read

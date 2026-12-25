@@ -28,6 +28,7 @@ var otaPayload = regexp.MustCompile(`^AssetData/payloadv2/payload\.[0-9]{3}$`)
 const (
 	otaDeviceTreeDir = "AssetData/boot/Firmware/all_flash/"
 	otaLinks         = "AssetData/payloadv2/links.txt"
+	otaMaxLinksBytes = 64 << 20
 )
 
 // otaSegments reads the inner stream: the data of the outer archive's extract segments.
@@ -95,6 +96,7 @@ func extractOTA(im *image, treeName, treePath, dest string, opts otaOptions, pro
 			progress(w.files.Load(), w.bytes.Load())
 		}
 	}()
+	defer w.wg.Wait()
 
 	inner := newAAReader(&otaSegments{outer: newAAReader(io.NewSectionReader(im.source, 0, im.size))})
 	var links []byte
@@ -121,12 +123,19 @@ func extractOTA(im *image, treeName, treePath, dest string, opts otaOptions, pro
 			}
 			gotTree = true
 		case e.path == otaLinks:
-			r, _, err := inner.Blob("DAT")
+			r, size, err := inner.Blob("DAT")
 			if err != nil {
 				return err
 			}
-			if links, err = io.ReadAll(r); err != nil {
+			if size > otaMaxLinksBytes {
+				return fmt.Errorf("%s: links.txt exceeds %d bytes", im.path, otaMaxLinksBytes)
+			}
+			links, err = io.ReadAll(io.LimitReader(r, otaMaxLinksBytes+1))
+			if err != nil {
 				return err
+			}
+			if len(links) > otaMaxLinksBytes {
+				return fmt.Errorf("%s: links.txt exceeds %d bytes", im.path, otaMaxLinksBytes)
 			}
 		case otaPayload.MatchString(e.path):
 			r, _, err := inner.Blob("DAT")
@@ -155,7 +164,7 @@ func extractOTA(im *image, treeName, treePath, dest string, opts otaOptions, pro
 }
 
 func writeFileFrom(name string, r io.Reader) error {
-	f, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	f, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_TRUNC|syscall.O_NOFOLLOW, 0o600)
 	if err != nil {
 		return err
 	}
@@ -213,10 +222,29 @@ func safeRel(p string) (string, error) {
 		return "", nil
 	}
 	clean := path.Clean(p)
-	if path.IsAbs(p) || clean != p || clean == ".." || strings.HasPrefix(clean, "../") || strings.ContainsRune(p, 0) {
+	if path.IsAbs(p) || clean != p || clean == "." || clean == ".." || strings.HasPrefix(clean, "../") || strings.ContainsRune(p, 0) {
 		return "", fmt.Errorf("unsafe path %q", p)
 	}
 	return clean, nil
+}
+
+func rejectSymlinkParents(root, rel string) error {
+	cur := root
+	parts := strings.Split(rel, "/")
+	for i := 0; i < len(parts)-1; i++ {
+		cur = filepath.Join(cur, parts[i])
+		fi, err := os.Lstat(cur)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return nil
+			}
+			return err
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%s: symlink parent %q", rel, parts[i])
+		}
+	}
+	return nil
 }
 
 // entryMode is the entry's mode, set-ID bits and all, as unixMode is an APFS file's.
@@ -242,23 +270,33 @@ func (w *otaWriter) entry(a *aaReader, e *aaEntry) error {
 	if rel == "" || (w.skip != nil && w.skip(rel)) {
 		return nil
 	}
+	if err := rejectSymlinkParents(w.dest, rel); err != nil {
+		return err
+	}
 	p := filepath.Join(w.dest, rel)
 	switch e.typ {
 	case 'D':
 		mode := entryMode(e, 0o755) | 0o700
 		err := os.Mkdir(p, mode)
-		if err != nil && !os.IsExist(err) {
-			return err
+		if err != nil {
+			if os.IsExist(err) {
+				fi, lerr := os.Lstat(p)
+				if lerr != nil || !fi.IsDir() {
+					return fmt.Errorf("%s: existing entry is not a directory", rel)
+				}
+			} else {
+				return err
+			}
 		}
 		if err != nil || mode&extractMask != 0 {
 			w.dirs = append(w.dirs, dirMode{path: p, mode: mode})
 		}
 	case 'L':
-		os.Remove(p)
+		unlink(p)
 		return os.Symlink(e.link, p)
 	case 'F':
 		mode := entryMode(e, 0o644) | 0o600
-		out, err := os.OpenFile(p, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, mode)
+		out, err := os.OpenFile(p, os.O_WRONLY|os.O_CREATE|os.O_TRUNC|syscall.O_NOFOLLOW, mode)
 		if err != nil {
 			return err
 		}
@@ -305,6 +343,40 @@ func (w *otaWriter) wait() error {
 	return nil
 }
 
+// otaLink creates a hardlink from -> to without deleting from on self/aliased links
+// and without following a symlink source into copyFile.
+func otaLink(from, to string) error {
+	return otaLinkWith(from, to, os.Link, copyFile)
+}
+
+func otaLinkWith(from, to string, linkFn func(string, string) error, copyFn func(string, string) error) error {
+	srcInfo, err := os.Lstat(from)
+	if err != nil {
+		return err
+	}
+	if dstInfo, derr := os.Lstat(to); derr == nil {
+		if dstInfo.Mode()&os.ModeSymlink == 0 && srcInfo.Mode()&os.ModeSymlink == 0 && os.SameFile(srcInfo, dstInfo) {
+			return nil
+		}
+	} else if !os.IsNotExist(derr) {
+		return derr
+	}
+	err = linkFn(from, to)
+	if err == nil {
+		return nil
+	}
+	if removeErr := unlink(to); removeErr != nil && !os.IsNotExist(removeErr) {
+		return removeErr
+	}
+	if os.IsExist(err) && linkFn(from, to) == nil {
+		return nil
+	}
+	if !srcInfo.Mode().IsRegular() {
+		return fmt.Errorf("cannot copy non-regular link source %q: %w", from, err)
+	}
+	return copyFn(from, to)
+}
+
 func (w *otaWriter) links(list []byte) error {
 	var from string
 	for line := range bytes.SplitSeq(list, []byte{'\n'}) {
@@ -319,10 +391,16 @@ func (w *otaWriter) links(list []byte) error {
 		case '=':
 			from = rel
 		case '+':
-			if from == "" || (w.skip != nil && (w.skip(rel) || w.skip(from))) {
+			if from == "" || rel == from || (w.skip != nil && (w.skip(rel) || w.skip(from))) {
 				continue
 			}
-			if err := linkOrCopy(filepath.Join(w.dest, from), filepath.Join(w.dest, rel)); err != nil {
+			if err := rejectSymlinkParents(w.dest, from); err != nil {
+				return fmt.Errorf("links.txt: %w", err)
+			}
+			if err := rejectSymlinkParents(w.dest, rel); err != nil {
+				return fmt.Errorf("links.txt: %w", err)
+			}
+			if err := otaLink(filepath.Join(w.dest, from), filepath.Join(w.dest, rel)); err != nil {
 				return fmt.Errorf("links.txt: %s: %w", rel, err)
 			}
 		default:
@@ -363,6 +441,14 @@ func otaInstallOptions(dest string) otaOptions {
 	}
 }
 
+func otaTreePath(dest, treeName string) (string, error) {
+	if treeName == "" || treeName == "." || treeName == ".." ||
+		strings.ContainsAny(treeName, "/\\\x00") {
+		return "", fmt.Errorf("unsafe device tree name %q", treeName)
+	}
+	return filepath.Join(filepath.Dir(filepath.Clean(dest)), treeName), nil
+}
+
 // otaCmd looks into an OTA: its System volume to a directory, and the device tree of this
 // name, when given, beside it.
 func otaCmd(args []string) error {
@@ -371,7 +457,12 @@ func otaCmd(args []string) error {
 	}
 	tree, treePath := "", ""
 	if len(args) == 3 {
-		tree, treePath = args[2], filepath.Join(filepath.Dir(filepath.Clean(args[1])), args[2])
+		var err error
+		treePath, err = otaTreePath(args[1], args[2])
+		if err != nil {
+			return err
+		}
+		tree = args[2]
 	}
 	im, err := openImage(args[0])
 	if err != nil {

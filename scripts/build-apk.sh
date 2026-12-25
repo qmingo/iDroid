@@ -39,7 +39,7 @@ if [ -z "$VERSION_NAME" ]; then
   [ -n "$VERSION_NAME" ] || { VERSION_NAME=0.0-unknown; echo "build-apk.sh: no git tag: version $VERSION_NAME"; }
 fi
 if [ -z "$VERSION_CODE" ]; then
-  VERSION_CODE="$(git rev-list --count HEAD 2>/dev/null)"
+  VERSION_CODE="$(git rev-list --count HEAD 2>/dev/null)" || VERSION_CODE=
   [ -n "$VERSION_CODE" ] || { VERSION_CODE=1; echo "build-apk.sh: no git history: version code 1"; }
 fi
 # The zip of the APK's entries; without it nothing can be added to base.apk.
@@ -74,11 +74,14 @@ DEXDUMP=
 for cand in "$BT/dexdump" "$BT/dexdump.exe"; do
   if [ -f "$cand" ]; then DEXDUMP="$cand"; break; fi
 done
-if [ -n "$DEXDUMP" ] && "$DEXDUMP" "$O/dex/classes.dex" | grep -qE "Class descriptor.*Landroid/(net/wifi/IWifiManager|bluetooth/IBluetoothManager|app/IActivityManager)"; then
-  echo "build-apk.sh: compile-only hidden-api stub leaked into classes.dex" >&2
-  exit 1
-fi
-(cd "$O/dex" && zip -q -j ../base.apk classes.dex)
+# D8 can split a large app across classes.dex, classes2.dex, ... (native since API 21).
+for dex in "$O"/dex/classes*.dex; do
+  if [ -n "$DEXDUMP" ] && "$DEXDUMP" "$dex" | grep -qE "Class descriptor.*Landroid/(net/wifi/IWifiManager|bluetooth/IBluetoothManager|app/IActivityManager)"; then
+    echo "build-apk.sh: compile-only hidden-api stub leaked into ${dex##*/}" >&2
+    exit 1
+  fi
+done
+(cd "$O/dex" && zip -q -j ../base.apk classes*.dex)
 mkdir -p "$O/lib/arm64-v8a"
 cp build/android/ikernel "$O/lib/arm64-v8a/libikernel.so"
 # The display link's two native pieces: the app's library and the relay a host of another user
@@ -236,6 +239,24 @@ for daemon in build/guest-installer/idroid-installd build/guest-installer/idroid
   fi
 done
 (cd "$O" && zip -q -r base.apk assets/daemons)
+if [ -f build/guest-cellular/idroid-cellular ]; then
+  mkdir -p "$O/assets/cellular"
+  cp build/guest-cellular/idroid-cellular "$O/assets/cellular/"
+  (cd "$O" && zip -q -r base.apk assets/cellular)
+else
+  echo "build-apk.sh: no build/guest-cellular/idroid-cellular"
+fi
+clock=build/guest-stopwatch
+if [ -s "$clock/native-clock-phone/idroid-stopwatch.dylib" ] &&
+   [ -s "$clock/native-clock-watch/idroid-stopwatch.dylib" ]; then
+  for side in phone watch; do
+    mkdir -p "$O/assets/native-clock-$side"
+    cp "$clock/native-clock-$side/idroid-stopwatch.dylib" "$O/assets/native-clock-$side/"
+  done
+  (cd "$O" && zip -q base.apk assets/native-clock-phone/idroid-stopwatch.dylib assets/native-clock-watch/idroid-stopwatch.dylib)
+else
+  echo "build-apk.sh: no complete stopwatch pair; run scripts/build-installer.sh for companion sync"
+fi
 mkdir -p "$O/assets/daemons-mac"
 if [ -f build/guest-dns/idroid-dns-mac ]; then
   cp build/guest-dns/idroid-dns-mac "$O/assets/daemons-mac/idroid-dns"

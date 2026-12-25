@@ -31,9 +31,32 @@ class Languages(unittest.TestCase):
         src = '<img class="zh" src="/a.png"><script>if (a<b) x("<span class=zh>")</script><br>'
         self.assertEqual(site.only(src, "en"), '<script>if (a<b) x("<span class=zh>")</script><br>')
 
+    def test_only_ignores_raw_text_inside_removed_elements(self):
+        en = '<p class="en">Guide</p>'
+        for raw in ("script", "style"):
+            for literal in ("<div>", "</div>"):
+                with self.subTest(raw=raw, literal=literal):
+                    zh = f'<div class="zh"><div><{raw}>/* {literal} */</{raw}></div>中文</div>'
+                    self.assertEqual(site.only(zh + en, "en"), en)
+                    self.assertEqual(site.only(zh + en, "zh"), zh)
+
+    def test_only_ignores_longer_raw_end_names(self):
+        src = ('<div class="en"><style>p::after { content: "</style-guide> </div>"; }</STYLE ></div>'
+               '<p class="zh">指南</p>')
+        self.assertEqual(site.only(src, "zh"), '<p class="zh">指南</p>')
+
     def test_only_reads_class_lists(self):
         src = '<ul class="relist zh"><li>x</li></ul><ul class="relist en"><li>y</li></ul>'
         self.assertEqual(site.only(src, "en"), '<ul class="relist en"><li>y</li></ul>')
+
+    def test_only_reads_single_quoted_class_attributes(self):
+        src = "<span class='zh'>中文</span><span class='en'>Hi</span>"
+        self.assertEqual(site.only(src, "en"), "<span class='en'>Hi</span>")
+        self.assertEqual(site.only(src, "zh"), "<span class='zh'>中文</span>")
+
+    def test_only_does_not_match_class_inside_other_attribute_names(self):
+        src = '<div data-class="zh">keep</div><div data-zh-class="zh" class="en">also keep</div>'
+        self.assertEqual(site.only(src, "en"), src)
 
     def test_chinese_attributes(self):
         src = '<a href="https://a/" data-zh-href="https://a/zh/">x</a>'
@@ -75,6 +98,45 @@ class Output(unittest.TestCase):
     def test_refuses_the_sources(self):
         with self.assertRaises(SystemExit):
             site.output(str(site.SRC / "devices"))
+
+    def test_refuses_releases_inside_output(self):
+        with tempfile.TemporaryDirectory() as d:
+            out = Path(d) / "site"
+            site.clear(out)
+            cache = out / "releases.json"
+            cache.write_text("[]")
+            link = Path(d) / "cache.json"
+            link.symlink_to(cache)
+            with patch.object(sys, "argv", ["build-site.py", "--out", str(out), "--releases", str(link)]):
+                with self.assertRaisesRegex(SystemExit, "--releases .*outside --out"):
+                    site.main()
+            self.assertTrue(cache.exists())
+
+    def test_refuses_save_releases_inside_output(self):
+        with tempfile.TemporaryDirectory() as d:
+            cache = Path(d) / "releases.json"
+            with patch.object(site, "fetch_releases", return_value=[]), patch.object(
+                sys, "argv", ["build-site.py", "--out", d, "--save-releases", str(cache)]
+            ):
+                with self.assertRaisesRegex(SystemExit, "--save-releases .*outside --out"):
+                    site.main()
+            self.assertFalse(cache.exists())
+
+
+class Check(unittest.TestCase):
+    def test_check_ignores_data_class_and_reads_single_quotes(self):
+        with tempfile.TemporaryDirectory() as d:
+            out = Path(d)
+            page = out / "index.html"
+            page.write_text(
+                '<!doctype html><html lang="en" data-lang="en"><head><title>T</title></head>'
+                '<body><div data-class="zh">keep</div></body></html>', encoding="utf-8")
+            site.check(out)
+            page.write_text(
+                '<!doctype html><html lang="en" data-lang="en"><head><title>T</title></head>'
+                '<body><span class=\'zh\'>中文</span></body></html>', encoding="utf-8")
+            with self.assertRaises(SystemExit):
+                site.check(out)
 
 
 class Notes(unittest.TestCase):

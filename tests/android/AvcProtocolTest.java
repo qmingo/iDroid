@@ -514,6 +514,28 @@ public final class AvcProtocolTest {
         AvcProtocol blocked = open(full);
         for (int i = 1; i <= 64; i++) submit(blocked, i, SLICE);
         reject("pending limit", IOException.class, () -> submit(blocked, 65, SLICE));
+        if (AvcProtocol.clampBitrate(20_000_000, 1_000_000, 40_000_000) != 20_000_000
+                || AvcProtocol.clampBitrate(108_000_000, 1_000_000, 40_000_000) != 40_000_000
+                || AvcProtocol.clampBitrate(500, 1_000_000, 40_000_000) != 1_000_000
+                || AvcProtocol.clampBitrate(1_000_000, 1_000_000, 40_000_000) != 1_000_000
+                || AvcProtocol.clampBitrate(40_000_000, 1_000_000, 40_000_000) != 40_000_000
+                || AvcProtocol.clampBitrate(20_000_000, 1_000_000, 0) != 20_000_000
+                || AvcProtocol.clampBitrate(20_000_000, 50_000_000, 40_000_000) != 20_000_000) {
+            throw new AssertionError("clampBitrate");
+        }
+        if (AvcProtocol.carPlayBitrate(800, 480) != 2_500_000
+                || AvcProtocol.carPlayBitrate(1280, 720) != 3_686_400
+                || AvcProtocol.carPlayBitrate(1440, 540) != 3_110_400
+                || AvcProtocol.carPlayBitrate(1920, 720) != 5_500_000
+                || AvcProtocol.carPlayBitrate(2560, 1440) != 5_500_000) {
+            throw new AssertionError("carPlayBitrate");
+        }
+        if (AvcProtocol.nextCarPlayPtsUs(0L, 0L) != 1_000L
+                || AvcProtocol.nextCarPlayPtsUs(1_000L, -5_000L) != 2_000L
+                || AvcProtocol.nextCarPlayPtsUs(2_000L, 33_333L) != 35_333L
+                || AvcProtocol.nextCarPlayPtsUs(35_333L, 2_000_000L) != 285_333L) {
+            throw new AssertionError("nextCarPlayPtsUs");
+        }
         System.out.println("AvcProtocol OK");
     }
 }

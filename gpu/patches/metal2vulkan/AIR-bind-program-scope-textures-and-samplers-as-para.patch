@@ -191,7 +191,7 @@ index 168e62ae71319b46940bb94f0a632b8e85e28ef5..478c0f59e17d58bc8053a21090bb92f2
 +    assert_eq!(refusal(handles(true)), Feature::ProgramScopeResource);
 +}
 diff --git a/crates/metal2vulkan-air/src/error.rs b/crates/metal2vulkan-air/src/error.rs
-index d3b0f9dc9baa76170fba0645b5235b5ceda1eea6..c99e13879c12e7f9112a5a36e9ffa10c7ab3b431 100644
+index db3942b0165e6da70eb6c69c99432fb8c16b996b..e6991348b7fb6fa6ac79b03085099319ebfc2b76 100644
 --- a/crates/metal2vulkan-air/src/error.rs
 +++ b/crates/metal2vulkan-air/src/error.rs
 @@ -831,9 +831,9 @@ pub enum Feature {
@@ -208,7 +208,7 @@ index d3b0f9dc9baa76170fba0645b5235b5ceda1eea6..c99e13879c12e7f9112a5a36e9ffa10c
      /// Basis: metal-takes (an Apple M3 Max under macOS 27.0.1)
      ProgramScopeResource,
 diff --git a/crates/metal2vulkan/src/error/mod.rs b/crates/metal2vulkan/src/error/mod.rs
-index 7a8aebe2a1c4cb7cc09f7b698b68058f5793b341..6e8ba36da72c9e023f0d30ff87d06b74ec8c1c13 100644
+index be4bf6f947889bc20ebf4186b73eaf8efc24bc32..bbd38f17ba2fc1ef47777e8d005c60887bba95e1 100644
 --- a/crates/metal2vulkan/src/error/mod.rs
 +++ b/crates/metal2vulkan/src/error/mod.rs
 @@ -1021,9 +1021,9 @@ pub enum Feature {

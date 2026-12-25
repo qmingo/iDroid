@@ -30,4 +30,6 @@
     <string name="duo_fit_fullscreen">適配本機滿螢幕 · 內螢幕原生比例與自然旋轉</string>
     <string name="duo_fit_stretch">拉伸鋪滿</string>
     <string name="duo_fit_detail">「適配本機滿螢幕」按本機內螢幕長寬比自適應 iOS 內螢幕解析度（下次啟動生效），並按自然直向/橫向旋轉，內外螢幕無黑邊滿螢幕顯示。「拉伸鋪滿」保留 Duo 原生解析度，立即將內外螢幕鋪滿顯示。</string>
+    <string name="settings_lock_screen">鎖定畫面</string>
+    <string name="settings_lock_screen_detail">離開 iDroid 或安卓螢幕熄滅時鎖定 iOS，返回時喚醒到 iOS 自己的鎖定畫面。上滑解鎖。訪客沒有密碼，這不提供保護；請依靠安卓的鎖定畫面。開關後請重新啟動 iOS。</string>
 </resources>

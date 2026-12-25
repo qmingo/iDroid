@@ -22,6 +22,7 @@
 #include "darwin.h"
 #include "log.h"
 #include "signals.h"
+#include "trap.h"
 #include "vm.h"
 #include "ipc.h"
 #include "lock.h"
@@ -95,6 +96,7 @@ void qos_nice_init() {
   g_base_nice = base;
   g_min_nice = min_nice;
   g_nice_usable = g_qos_nice && min_nice <= base;
+  if (g_nice_usable) g_nice_reset_new_thread = [] { qos_nice_reset_self(); };
   if (g_qos_nice && min_nice > base)
     logf("ikernel: QoS niceness off: RLIMIT_NICE %ld would not let a thread back to nice %d",
          static_cast<long>(rl.rlim_cur), base);
@@ -158,6 +160,14 @@ void sync_worker_port(ThreadHost* th, Worker* w);
 // A workqueue creator can return before the new thread enters the live table.
 std::atomic<int> g_starting_workers{0};
 
+// XNU writes the thread's port into its TSD slot along with the TSD base. bsdthread_create has
+// found the slot writable, so this fails only where the program took the memory away since: the
+// thread then faults on it in its own code.
+void store_thread_port(uint64_t tsd, uint32_t port) {
+  if (!trap::copy_out(tsd + g_reg.mach_thread_self_offset, &port, sizeof port))
+    logf("ikernel: thread port %#x: no memory at its TSD %#llx", port, (unsigned long long)tsd);
+}
+
 void* host_thread_main(void* arg) {
   Start s = *static_cast<Start*>(arg);
   delete static_cast<Start*>(arg);
@@ -190,11 +200,12 @@ void* host_thread_main(void* arg) {
     s.state.x[18] = 0;
     th->tsd = 0;
     if (s.ready) sem_post(s.ready);
+    wait_task_hold();
+    end_if_terminating();
     idroid_enter_guest_state(&s.state.x[0]);
   }
   th->tsd = s.regs.x18;
-  // XNU writes the thread's port into its TSD slot along with the TSD base.
-  *reinterpret_cast<uint32_t*>(s.regs.x18 + g_reg.mach_thread_self_offset) = th->thread_port;
+  store_thread_port(s.regs.x18, th->thread_port);
   // pthread_create_suspended_np: the creator sets the thread up and thread_resume's it. The
   // count is up before the creator learns of the thread, so its thread_resume finds it. A thread
   // the live table has no room for cannot be found, so it could never be resumed: it starts at
@@ -206,6 +217,8 @@ void* host_thread_main(void* arg) {
     end_if_terminating();
     futex(&th->suspend_count, FUTEX_WAIT_PRIVATE, c);
   }
+  wait_task_hold();
+  end_if_terminating();
   idroid_enter_guest_regs(&s.regs.x[0]);
 }
 
@@ -468,7 +481,7 @@ void start_worker(const Request& rq, WakeBatch* batch) {
     create_err = EAGAIN;
   } else {
     ++g_starting_workers;
-    create_err = create_host_thread(&t, &attr, host_thread_main, s);
+    create_err = create_guest_thread(&t, &attr, host_thread_main, s);
     if (create_err) --g_starting_workers;
   }
   if (create_err != 0) {
@@ -610,7 +623,7 @@ void restart(trap::Ctx& c, const GuestRegs& r) {
   m.sp = r.sp;
   m.pc = r.pc;
   c.th->tsd = r.x18;
-  *reinterpret_cast<uint32_t*>(r.x18 + g_reg.mach_thread_self_offset) = c.th->thread_port;
+  store_thread_port(r.x18, c.th->thread_port);
 }
 
 // WQOPS_THREAD_RETURN / THREAD_KEVENT_RETURN: apply returned changes, deliver more
@@ -768,7 +781,7 @@ int start(Start* s) {
   pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
   pthread_attr_setstacksize(&attr, 64 * 1024);
   pthread_t t;
-  int err = create_host_thread(&t, &attr, host_thread_main, s);
+  int err = create_guest_thread(&t, &attr, host_thread_main, s);
   pthread_attr_destroy(&attr);
   if (err) {
     delete s;
@@ -806,6 +819,14 @@ trap::Sys bsdthread_create(trap::Ctx& c, const uint64_t* a) {
   const uint32_t init_state = qos_nice::decode_bsdthread_create_state(flags);
   flags &= ~0x20000000u;
   flags |= 0x10000000;                                                 // TSD_BASE_SET
+  const uint64_t tsd_base = a[3] + g_reg.tsd_offset;
+  const uint64_t port_slot = tsd_base + g_reg.mach_thread_self_offset;
+  uint64_t sig = 0;
+  uint32_t saved_port = 0;
+  if (!a[3] || !trap::copy_in(&sig, a[3], sizeof sig) ||
+      !trap::copy_in(&saved_port, port_slot, sizeof saved_port) ||
+      !trap::copy_out(port_slot, &saved_port, sizeof saved_port))
+    return trap::Sys::fail(darwin::EFAULT_);
   uint32_t port = ipc::kobject_port(mig::Kobj::kThread, 0);
   GuestRegs r{};
   r.pc = g_reg.thread_start;
@@ -816,9 +837,9 @@ trap::Sys bsdthread_create(trap::Ctx& c, const uint64_t* a) {
   r.x[4] = a[2];  // stack
   r.x[5] = flags;
   r.sp = a[2];
-  r.x18 = a[3] + g_reg.tsd_offset;
+  r.x18 = tsd_base;
   ILOG(kTrap, "  bsdthread_create: port %#x pthread %#llx sig %#llx flags %#x", port,
-       (unsigned long long)a[3], (unsigned long long)*reinterpret_cast<uint64_t*>(a[3]), flags);
+       (unsigned long long)a[3], (unsigned long long)sig, flags);
   if (int err = spawn(r, port, suspended, init_state)) {
     ipc::kobject_destroy(port);
     ipc::port_deallocate(port);

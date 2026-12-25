@@ -608,8 +608,35 @@ inline bool profile_vault(const char* host_path, int fd) {
 bool profile_vault_denied(const char* host_path, int fd);
 bool host_path_denied(const char* host_path, bool need_write);
 bool guest_path_denied(const char* guest_path, bool need_write);
+bool fd_denied(int fd, bool need_write);
+// On macOS, paths on the writable Data volume protected by System Integrity Protection
+// (/Library/Apple where XProtect.bundle lives, and /private/var/protected/xprotect where
+// XProtect updates live). Both sandbox_check() queries and actual write syscalls deny
+// mutations here (even for euid == 0) so rootless_check_trusted() and filesystem enforcement
+// share one policy. Authorized Apple rootless updates are not bypassed until signature-checked
+// rootless entitlements exist.
+inline bool is_macos_sip_protected_path(const char* guest_path) {
+  if (!guest_path || guest_path[0] != '/') return false;
+  char norm[kMaxSubjectLen];
+  const char* p = normalize_guest_path(guest_path, norm, sizeof norm) ? norm : guest_path;
+  if (strncmp(p, "/System/Volumes/Data", 20) == 0 && (p[20] == '\0' || p[20] == '/'))
+    p = p[20] ? p + 20 : "/";
+  auto pfx = [&](const char* s, size_t len) {
+    return strncmp(p, s, len) == 0 && (p[len] == '\0' || p[len] == '/');
+  };
+  return pfx("/Library/Apple", 14) || pfx("/private/var/protected/xprotect", 31) ||
+         pfx("/var/protected/xprotect", 23);
+}
+
+inline bool should_deny_macos_sip_write(bool macos_ssv, const char* guest_path, bool need_write) {
+  return macos_ssv && need_write && is_macos_sip_protected_path(guest_path);
+}
+
 CheckResult check_path_for_pid(int32_t target_pid, const char* guest_path, bool need_write);
 bool caller_may_manage_containers();
+// Sandbox call 0x43, which _container_init makes as sandbox_get_container_expected(): the
+// argument holds two pointers to 64-bit answers. Returns 0 or a Darwin errno.
+int container_expected(uint64_t uargs);
 
 // Returns 0 on success or a Darwin errno (EPERM, EINVAL, ENOMEM).
 int issue_extension(const char* ext_class, uint32_t type, const char* subject, uint64_t flags,

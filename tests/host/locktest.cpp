@@ -7,6 +7,7 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -47,6 +48,18 @@ void logf(const char* fmt, ...) {
   fputc('\n', stderr);
   abort();
 }
+namespace trap {
+bool copy_in(void* dst, uint64_t src, size_t n) {
+  if (!vm::range_in_guest(src, n)) return false;
+  iovec local{dst, n}, remote{reinterpret_cast<void*>(src), n};
+  return process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == static_cast<ssize_t>(n);
+}
+bool copy_out(uint64_t dst, const void* src, size_t n) {
+  if (!vm::range_in_guest(dst, n)) return false;
+  iovec local{const_cast<void*>(src), n}, remote{reinterpret_cast<void*>(dst), n};
+  return process_vm_writev(getpid(), &local, 1, &remote, 1, 0) == static_cast<ssize_t>(n);
+}
+}  // namespace trap
 }  // namespace idroid
 
 using namespace idroid;
@@ -442,6 +455,25 @@ int main() {
       }
       check_query("F_GETLK: no lock when nothing holds one", nullptr, fd, kGetlk,
                   DFlock{0, 0, 0, kRead, SEEK_SET}, {kUnlock, 0, 0, 0}, failures);
+      void* bad_page = mmap(reinterpret_cast<void*>(vm::kGuestLo + vm::kPage), vm::kPage, PROT_NONE,
+                            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+      void* ro_page = mmap(reinterpret_cast<void*>(vm::kGuestLo + 2 * vm::kPage), vm::kPage,
+                           PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+      bool efault_ok = bad_page != MAP_FAILED && ro_page != MAP_FAILED &&
+                       vm::range_in_guest(reinterpret_cast<uint64_t>(bad_page), sizeof(DFlock)) &&
+                       vm::range_in_guest(reinterpret_cast<uint64_t>(ro_page), sizeof(DFlock));
+      if (efault_ok) {
+        DFlock valid_q{0, 0, 0, kRead, SEEK_SET};
+        memcpy(ro_page, &valid_q, sizeof valid_q);
+        efault_ok = mprotect(ro_page, vm::kPage, PROT_READ) == 0 &&
+                    trap::do_fcntl_lock(fd, kSetlk, reinterpret_cast<uint64_t>(bad_page)).err == darwin::EFAULT_ &&
+                    trap::do_fcntl_lock(fd, kGetlk, reinterpret_cast<uint64_t>(bad_page)).err == darwin::EFAULT_ &&
+                    trap::do_fcntl_lock(fd, kGetlk, reinterpret_cast<uint64_t>(ro_page)).err == darwin::EFAULT_;
+      }
+      if (bad_page != MAP_FAILED) munmap(bad_page, vm::kPage);
+      if (ro_page != MAP_FAILED) munmap(ro_page, vm::kPage);
+      printf("F_GETLK/F_SETLK EFAULT on bad/ro guest pages: %s\n", efault_ok ? "ok" : "FAILED");
+      if (!efault_ok) failures++;
       close(ofd);
     }
     if (fd >= 0) {
@@ -647,6 +679,80 @@ int main() {
       printf("shed_tier(16 GB, WebKit at 8%% and 5%%): FAILED\n");
       failures++;
     }
+    // A daemon at work stays below the severe level, and goes last once memory is critical;
+    // nothing else is spared for being busy.
+    const char* akd = "/System/Library/PrivateFrameworks/AuthKit.framework/akd";
+    struct {
+      const char* path;
+      long pct;
+      const proc::ShedLevels& levels;
+      int want;
+    } busy_cases[] = {
+        {akd, 8, small, -1}, {akd, 4, small, -1}, {akd, 3, small, 2},
+        {akd, 5, big, -1},   {akd, 3, big, -1},   {akd, 2, big, 2},
+        {akd, 5, tiny, -1},  {akd, 4, tiny, 2},   {daemon, 4, small, -1},
+        {webkit, 8, small, 1}, {widget, 8, small, 0}, {share, 11, small, 0}, {app, 1, small, -1},
+        {"/usr/libexec/securityd", 1, small, -1},
+    };
+    for (const auto& c : busy_cases) {
+      int got = proc::shed_tier(c.path, c.pct, c.levels, true);
+      if (got != c.want) {
+        printf("shed_tier(busy, %ld%%, %s): FAILED (got %d, expected %d)\n", c.pct, c.path, got, c.want);
+        failures++;
+      }
+    }
+  }
+
+  // DirtyState: what libxpc says of a daemon's transactions, with XNU's answers.
+  {
+    using S = proc::DirtyState;
+    constexpr int64_t kSec = 1000000000LL;
+    constexpr int kInval = darwin::EINVAL_, kAlready = darwin::EALREADY_;
+    auto check = [&](const char* what, int64_t got, int64_t want) {
+      if (got == want) return;
+      printf("DirtyState(%s): FAILED (got %lld, expected %lld)\n", what, static_cast<long long>(got),
+             static_cast<long long>(want));
+      failures++;
+    };
+    S s{};
+    check("untracked is never busy", s.busy(0), 0);
+    check("untracked set", s.set(true, true, 0), kInval);
+    check("untracked clear", s.clear(S::kDefer), kInval);
+    check("untracked get", s.get(), 0);
+    check("idle exit without track", s.track(S::kIdleExit, 0), kInval);
+    check("launching without track", s.track(S::kLaunching, 0), kInval);
+    check("defer without idle exit", s.track(S::kTracked | S::kDefer, 0), kInval);
+    check("both defers", s.track(S::kTracked | S::kIdleExit | S::kDefer | S::kDeferAlways, 0), kInval);
+    check("a refused track keeps nothing", s.flags, 0);
+    // What libxpc asks for in a daemon (EnablePressuredExit), then a request.
+    check("track", s.track(S::kTracked | S::kIdleExit | S::kDefer, 100 * kSec), 0);
+    check("get, tracked", s.get(), S::kTracked | S::kIdleExit);
+    check("just launched", s.busy(109 * kSec), 1);
+    check("idle since its launch", s.busy(110 * kSec), 0);
+    check("clean already", s.set(true, false, 110 * kSec), kAlready);
+    check("dirty", s.set(true, true, 200 * kSec), 0);
+    check("dirty already", s.set(true, true, 201 * kSec), kAlready);
+    check("get, dirty", s.get(), S::kTracked | S::kIdleExit | S::kIsDirty);
+    check("busy however long", s.busy(100000 * kSec), 1);
+    check("clean", s.set(true, false, 300 * kSec), 0);
+    check("busy between requests", s.busy(309 * kSec), 1);
+    check("idle", s.busy(310 * kSec), 0);
+    // A later track adds to the first and does not start the wait again.
+    check("track again", s.track(S::kTracked | S::kIdleExit | S::kLaunching, 400 * kSec), 0);
+    check("still idle", s.busy(400 * kSec), 0);
+    check("get, launching", s.get(), S::kTracked | S::kIdleExit | S::kIsLaunching);
+    check("clear nothing", s.clear(0), kInval);
+    check("clear track", s.clear(S::kTracked), kInval);
+    check("clear launching", s.clear(S::kLaunching), 0);
+    check("get, launched", s.get(), S::kTracked | S::kIdleExit);
+    // Another process's mark is apart from its own: busy with either, told of only its own.
+    check("dirty for another", s.set(false, true, 500 * kSec), 0);
+    check("get, dirty for another", s.get(), S::kTracked | S::kIdleExit);
+    check("own mark too", s.set(true, true, 501 * kSec), 0);
+    check("own mark gone", s.set(true, false, 502 * kSec), 0);
+    check("busy for another", s.busy(600 * kSec), 1);
+    check("clean for another", s.set(false, false, 600 * kSec), 0);
+    check("idle again", s.busy(610 * kSec), 0);
   }
 
   // ShedHistory: per-path exponential backoff (20 s -> 640 s), reset after another full

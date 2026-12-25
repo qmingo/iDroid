@@ -17,6 +17,14 @@ final class AvcProtocol {
         return 0x80 | (avc ? AVC : 0) | (hevcMain && hevcMain10P010 ? HEVC : 0);
     }
 
+    /** Clamps a requested encoder bitrate into a codec's advertised [min, max] range. */
+    static int clampBitrate(int requested, int min, int max) {
+        if (max <= 0 || min > max) return requested;
+        if (requested < min) return min;
+        if (requested > max) return max;
+        return requested;
+    }
+
     static final int MAX_SAMPLE = 4 * 1024 * 1024;
     private static final int MAX_PENDING = 64;
     private static final byte[] VIDEO_Y = videoLevels(235);
@@ -424,6 +432,20 @@ final class AvcProtocol {
         // B 帧可能改变输出顺序，按原时间戳找回 tag，禁止重复回传。
         if (!pending.remove(pts)) throw new IOException("Unmatched output timestamp");
         return (int) (pts / 1000);
+    }
+
+    static int carPlayBitrate(int w, int h) {
+        long target = (long) w * h * 4L;
+        if (target < 2_500_000L) return 2_500_000;
+        if (target > 5_500_000L) return 5_500_000;
+        return (int) target;
+    }
+
+    static long nextCarPlayPtsUs(long lastPtsUs, long elapsedUs) {
+        long delta = elapsedUs;
+        if (delta < 1_000L) delta = 1_000L;
+        else if (delta > 250_000L) delta = 250_000L;
+        return lastPtsUs + delta;
     }
 
     void checkReply(boolean outputEos, boolean decodeOrder) throws IOException {

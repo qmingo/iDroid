@@ -183,6 +183,22 @@ var codePatches = []codePatch{
 		words: []uint32{0x1A88C120}},
 	{addr: 0x184407E84, cpuSubcache: ".01", sum: "c77d194655edf3b9173ac47e74a520696b69bb54a0dc9f54d435d1a3eefa5983",
 		words: []uint32{0x14000014}},
+	// PosterBoard on iPhone 24B156 (#4387). In
+	// _accessQueue_configureFileSystemForNewContents:atPath:error: the temporary
+	// path's contentsURL can be nil. Passing that to
+	// pf_posterPathInstanceURLForVersionsURL:version: aborts the whole process.
+	// Take the existing directory creation failure path (error -3328, no
+	// underlying error) instead. Its cleanup releases the instance URL and
+	// directory error, so initialize both slots alongside the path and identity.
+	// Selectors and class reference from the phone cache's Objective-C metadata.
+	{addr: 0x222CE8D14, phone: true, sum: "ba7ef13376bccb3cffc875ad6f3ca93a1961eb9d58191c47644edea30b60e4fd",
+		words: []uint32{0xA90403FF}}, // stp xzr, x0, [sp, #64]
+	// Read identity.version while identity is still in x0. Save it across the
+	// contentsURL getter in x20, deferring the class load to make room for cbz.
+	{addr: 0x222CE8D5C, phone: true, sum: "6cb1199c087fd67b398df7d1a01dc09e044374d3fac276f288a05f135982fc0e",
+		words: []uint32{0xA90303FF, branch(0x222CE8D60, 0x228017650) | 0x80000000, 0xAA0003F4}},
+	{addr: 0x222CE8D74, phone: true, sum: "4016c19e20f56c5571faea667b17d63589fd470b059861d2f56b9a815c1b288f",
+		words: posterInstanceURL()},
 	// PosterBoard _imageForView: builds CARenderer options with a Metal command
 	// queue. Without a device that queue is nil and NSDictionary raises (#1343).
 	{addr: posterPC, cpuSubcache: ".36", sum: "b0231dcf2ed0a506533eed70b809c2644cbfa6f3719e1a3270c6dd7bf5f69915",
@@ -321,6 +337,13 @@ var codePatches = []codePatch{
 		words: []uint32{branch(0x22C7A5298, 0x22C7A5314)}},
 	// SpringBoard: apps fill a screen of a size no iPhone has (fullScreenApps).
 	{addr: fullScreenPC, phone: true, sum: "7dd1a1ecdefa542f95b57739ec0c4ff80484e6ac6420cb9f3661f1f22c81fe0f", words: fullScreenApps()},
+	// Vision (24B156): VNGenerateInstanceMaskDetector advertises only the Neural
+	// Engine for the foreground mask (#3703). Android has no ANE. Have this
+	// detector ask VNComputeDeviceUtilities for allCPUComputeDevices instead.
+	// Vision then sets up the model for the CPU, including its resize kernels.
+	// Forcing just the Espresso engine later fails during upsampling.
+	{addr: 0x1A5F10D10, phone: true, sum: "d03414dba7970e7ba2c1f5520768ee55f916496a57c2b2baeaf3aa2f2b51cbe6",
+		words: []uint32{branch(0x1A5F10D10, 0x1A5EA3D14) | 0x80000000}},
 }
 
 const fullScreenPC = 0x226A19290
@@ -404,6 +427,18 @@ func posterSnapshot() []uint32 {
 	call(0x22813F3D0) // objc_release_x24
 	emit(branch(pc(), 0x222D566B4))
 	return w
+}
+
+func posterInstanceURL() []uint32 {
+	const classRef = 0x268127068
+	page, _ := adrpAdd(0x222CE8D84, 8, classRef)
+	return []uint32{
+		cbz64(0x222CE8D74, 0, 0x222CE903C),
+		0xAA0003F3,                                       // x19 holds the retained URL for the release after the call
+		0xAA0003E2,                                       // x2 = contentsURL
+		0xAA1403E3,                                       // x3 = version
+		page, 0xF9400100 | ((classRef & 4095) / 8 << 10), // x0 = class
+	}
 }
 
 const layeredIconPC = 0x1C2059ED8
@@ -1566,17 +1601,18 @@ func prepareCacheFile(path string, o Options, patch bool) error {
 
 // mapFile gives fn the file, mapped shared and writable: what fn changes is the file's.
 // Sealed read-only cache files (e.g. macOS after sealMacSystemFiles) are made temporarily
-// owner-writable and restored to their original mode once unmapped.
+// owner-writable and restored to their original mode once unmapped. A symbolic link is refused:
+// an OTA's can take a file's place before the file is mapped (otaWriter.entry).
 func mapFile(path string, fn func(b []byte) error) error {
 	var restoreMode os.FileMode
 	restore := false
-	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	f, err := os.OpenFile(path, os.O_RDWR|syscall.O_NOFOLLOW, 0)
 	if err != nil && os.IsPermission(err) {
 		if st, serr := os.Stat(path); serr == nil && st.Mode().Perm()&0o200 == 0 {
 			if os.Chmod(path, st.Mode().Perm()|0o200) == nil {
 				restoreMode = st.Mode().Perm()
 				restore = true
-				f, err = os.OpenFile(path, os.O_RDWR, 0)
+				f, err = os.OpenFile(path, os.O_RDWR|syscall.O_NOFOLLOW, 0)
 			}
 		}
 	}
@@ -1631,7 +1667,7 @@ func patchCache(dir string) error {
 // each version of the list (a patch already made is left). The Data volume is not touched.
 const (
 	watchCachePatchVersion = "2\n"        // 1: the empty face gallery; 2: appsRestoreFile
-	phoneCachePatchVersion = "phone-12\n" // 1: display gamut; 2: display query retry budget (also iPad); 3: ChronoServices PNG icons; 4: snapshots' gamut; 5: also iPad; 6: SpringBoard snapshot; 7: App Library search; 8: Clock and Calendar bases; 9: skip cameracaptured ISP shader prewarm; 10: AirPlay real-time PTP clock on host time; 11: HEVC streams past the rate control that needs Apple's encoder; 12: apps fill a screen of a size no iPhone has
+	phoneCachePatchVersion = "phone-14\n" // 1: display gamut; 2: display query retry budget (also iPad); 3: ChronoServices PNG icons; 4: snapshots' gamut; 5: also iPad; 6: SpringBoard snapshot; 7: App Library search; 8: Clock and Calendar bases; 9: skip cameracaptured ISP shader prewarm; 10: AirPlay real-time PTP clock on host time; 11: HEVC streams past the rate control that needs Apple's encoder; 12: apps fill a screen of a size no iPhone has; 13: missing poster staging URL; 14: Vision subject masks on CPU
 	duoCachePatchVersion   = "duo-9\n"    // 1: initial arm64e_x1; 2: 8-bit BGRA framebuffer; 3: pin SBHScreenType to Duo; 4: outer -80pt width; 5: empty outer side-rail; 6/9: width-match inner D77 (0x20) for guest/duofit adapter
 )
 
@@ -2035,7 +2071,12 @@ func fileExists(p string) bool {
 }
 
 func cloneCache(src, dir string) error {
-	all, err := filepath.Glob(filepath.Join(src, "dyld_shared_cache_arm64e*"))
+	if dir == "" {
+		return errors.New("missing cache destination directory")
+	}
+	// Match the paths filepath.Join will use for each cache file.
+	src, dir = filepath.Clean(src), filepath.Clean(dir)
+	all, err := fs.Glob(os.DirFS(src), "dyld_shared_cache_arm64e*")
 	if err != nil {
 		return err
 	}
@@ -2045,16 +2086,31 @@ func cloneCache(src, dir string) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
+	// Check the directories before unlinking any destination. Different paths
+	// can name the same cache, including through a symlink.
+	from, err := os.Stat(src)
+	if err != nil {
+		return err
+	}
+	dest, err := os.Stat(dir)
+	if err != nil {
+		return err
+	}
+	if os.SameFile(from, dest) {
+		return errors.New("cache -from requires a separate destination directory")
+	}
 	// The islands were made for the files replaced here: the new ones' branches go to none yet.
 	if err := os.Remove(filepath.Join(dir, islandFile)); err != nil && !os.IsNotExist(err) {
 		return err
 	}
-	for _, p := range all {
-		if !cacheFileName.MatchString(filepath.Base(p)) {
+	for _, name := range all {
+		if !cacheFileName.MatchString(name) {
 			continue
 		}
-		to := filepath.Join(dir, filepath.Base(p))
-		os.Remove(to)
+		p, to := filepath.Join(src, name), filepath.Join(dir, name)
+		if err := os.Remove(to); err != nil && !os.IsNotExist(err) {
+			return err
+		}
 		if runtime.GOOS == "darwin" && exec.Command("cp", "-c", p, to).Run() == nil {
 			continue
 		}

@@ -173,6 +173,21 @@ func openLocal(source *os.File, fw firmwareSet, img func(string) string, treePat
 	}, nil
 }
 
+// mkdirInRoot makes dir, a path under root, and refuses one that the links of the volume
+// already unpacked there lead out of it.
+func mkdirInRoot(root, dir string) error {
+	rel, err := filepath.Rel(root, dir)
+	if err != nil {
+		return err
+	}
+	r, err := os.OpenRoot(root)
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	return r.MkdirAll(rel, 0o755)
+}
+
 // install makes a root ikernel boots out of the downloaded members, in `root`, which must
 // not exist yet or be what an interrupted install left (it is started over).
 func install(args []string) error {
@@ -185,7 +200,7 @@ func install(args []string) error {
 	keep := fl.Bool("keep", false, "keep the images afterwards")
 	device := fl.String("device", phoneDevice, "the device the firmware is for")
 	fl.Parse(args)
-	if *firmware == "" || *root == "" || *ikernel == "" {
+	if *firmware == "" || *root == "" || *ikernel == "" || fl.NArg() != 0 {
 		usage()
 	}
 	fw, ok := firmwares[*device]
@@ -281,7 +296,9 @@ func install(args []string) error {
 			cryptexRoot = filepath.Join(*root, "System/Volumes/Preboot/Cryptexes/OS")
 			cryptexCache = macCacheDir
 		}
-		err = extract(im, "", cryptexRoot, installOptions(cryptexRoot, false, cryptexCache), progressBytes)
+		if err = mkdirInRoot(*root, cryptexRoot); err == nil {
+			err = extract(im, "", cryptexRoot, installOptions(cryptexRoot, false, cryptexCache), progressBytes)
+		}
 		im.Close()
 		if err != nil {
 			return fmt.Errorf("OS cryptex: %w", err)
@@ -289,7 +306,7 @@ func install(args []string) error {
 		cacheDir = filepath.Join(cryptexRoot, cryptexCache)
 		if *device == macDevice {
 			linkDir := filepath.Join(*root, "System/Cryptexes")
-			if err := os.MkdirAll(linkDir, 0o755); err != nil {
+			if err := mkdirInRoot(*root, linkDir); err != nil {
 				return err
 			}
 			link := filepath.Join(linkDir, "OS")
@@ -314,14 +331,16 @@ func install(args []string) error {
 			// No progress of its own: it is in the cryptex step, whose count the OS cryptex
 			// has just brought to its end, and a second count from zero would take the
 			// app's bar back. The image is small beside it.
-			err = extract(im, "", appCryptexRoot, extractOptions{}, nil)
+			if err = mkdirInRoot(*root, appCryptexRoot); err == nil {
+				err = extract(im, "", appCryptexRoot, extractOptions{}, nil)
+			}
 			im.Close()
 			if err != nil {
 				return fmt.Errorf("App cryptex: %w", err)
 			}
 			if *device == macDevice {
 				linkDir := filepath.Join(*root, "System/Cryptexes")
-				if err := os.MkdirAll(linkDir, 0o755); err != nil {
+				if err := mkdirInRoot(*root, linkDir); err != nil {
 					return err
 				}
 				link := filepath.Join(linkDir, "App")

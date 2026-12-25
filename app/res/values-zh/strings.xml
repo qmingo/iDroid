@@ -432,4 +432,7 @@
     <string name="settings_priv_status_shizuku_root">已就绪（Shizuku Root）</string>
     <string name="settings_priv_status_shizuku_adb">已就绪（Shizuku ADB）</string>
     <string name="settings_priv_status_waiting">%1$s · 点击连接或切换模式</string>
+    <string name="settings_mac_orientation">显示方向</string>
+    <string name="settings_mac_orientation_landscape">横屏</string>
+    <string name="settings_mac_orientation_portrait">竖屏</string>
 </resources>

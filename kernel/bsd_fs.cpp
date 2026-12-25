@@ -42,6 +42,7 @@
 #include "sem.h"
 #include "shm.h"
 #include "signals.h"
+#include "sysctl_reply.h"
 #include "threads.h"
 #include "vm.h"
 #include "gen/trap_names.inc"
@@ -55,7 +56,6 @@ namespace d = idroid::darwin;
 
 template <typename T>
 T* gp(uint64_t addr) { return reinterpret_cast<T*>(addr); }
-const char* gstr(uint64_t addr) { return reinterpret_cast<const char*>(addr); }
 Sys host(long r) { return r < 0 ? Sys::fail(d::err(errno)) : Sys::ok(static_cast<uint64_t>(r)); }
 
 // ---- mounts ---------------------------------------------------------------------------
@@ -67,6 +67,10 @@ struct Mount {
   uint32_t flags;
   int32_t fsid;
 };
+constexpr int32_t kApfsType = 0x1a, kDevfsType = 0x13;
+int32_t mount_type(const Mount& m) {
+  return !strcmp(m.type, "apfs") ? kApfsType : kDevfsType;
+}
 // MNT_RDONLY 0x1, NOSUID 0x8, NODEV 0x10, LOCAL 0x1000, ROOTFS 0x4000, DOVOLFS 0x8000,
 // DONTBROWSE 0x100000, JOURNALED 0x800000, SNAPSHOT 0x40000000
 const Mount kMounts[] = {
@@ -324,7 +328,7 @@ void fill_statfs(const Mount& m, const char* host_path, uint8_t* out) {
   memcpy(out + 24, &bavail, 8);
   memcpy(out + 32, &files, 8);
   memcpy(out + 40, &ffree, 8);
-  int32_t fsid[2] = {m.fsid, strcmp(m.type, "apfs") == 0 ? 0x1a : 0x13};
+  int32_t fsid[2] = {m.fsid, mount_type(m)};
   memcpy(out + 48, fsid, 8);
   uint32_t type = static_cast<uint32_t>(fsid[1]), flags = m.flags;
   memcpy(out + 60, &type, 4);
@@ -337,6 +341,29 @@ void fill_statfs(const Mount& m, const char* host_path, uint8_t* out) {
 using path::fd_guest_path;
 
 // (dirfd, path) -> host path, guest path.
+// Copy a NUL-terminated guest string within `cap` bytes (including NUL).
+// Returns 0 on success, EFAULT where bytes cannot be read (including addr == 0),
+// ENAMETOOLONG where no NUL appears within `cap` bytes.
+int copy_in_str(uint64_t p, char* out, size_t cap) {
+  if (!p || !cap) return d::EFAULT_;
+  size_t len = 0;
+  while (len < cap) {
+    // Up to the end of a page at a time (4 KiB: no host page is smaller), so that a string
+    // which ends before an unmapped page is read whole.
+    if (p > UINT64_MAX - len) return d::EFAULT_;
+    size_t n = std::min<size_t>(cap - len, 4096 - ((p + len) & 4095));
+    if (!copy_in(out + len, p + len, n)) return d::EFAULT_;
+    if (memchr(out + len, 0, n)) return 0;
+    len += n;
+  }
+  return d::ENAMETOOLONG_;
+}
+
+// A path of the guest's as XNU's copyinstr takes it: EFAULT where it cannot be read,
+// ENAMETOOLONG where it does not end within MAXPATHLEN (1024). `out` holds that many bytes.
+constexpr size_t kDarwinPathMax = 1024;
+int copy_in_path(uint64_t p, char* out) { return copy_in_str(p, out, kDarwinPathMax); }
+
 int at_path(int64_t dirfd, const char* g, bool follow, char* host_out, char* guest_out = nullptr,
             bool no_link_anywhere = false) {
   if (g[0] == '/' || static_cast<int32_t>(dirfd) == d::AT_FDCWD_)
@@ -348,8 +375,8 @@ int at_path(int64_t dirfd, const char* g, bool follow, char* host_out, char* gue
 
 int at(int64_t dirfd, uint64_t p, bool follow, char* host_out, char* guest_out = nullptr,
        bool no_link_anywhere = false) {
-  const char* g = gstr(p);
-  if (!g) return d::EFAULT_;
+  char g[kDarwinPathMax];
+  if (int e = copy_in_path(p, g)) return e;
   return at_path(dirfd, g, follow, host_out, guest_out, no_link_anywhere);
 }
 
@@ -372,22 +399,6 @@ int copy_in_filesec(uint64_t addr) {
   return 0;
 }
 
-// A path of the guest's as XNU's copyinstr takes it: EFAULT where it cannot be read,
-// ENAMETOOLONG where it does not end within MAXPATHLEN (1024). `out` holds that many bytes.
-constexpr size_t kDarwinPathMax = 1024;
-int copy_in_path(uint64_t p, char* out) {
-  size_t len = 0;
-  while (len < kDarwinPathMax) {
-    // Up to the end of a page at a time (4 KiB: no host page is smaller), so that a string
-    // which ends before an unmapped page is read whole.
-    size_t n = std::min<size_t>(kDarwinPathMax - len, 4096 - ((p + len) & 4095));
-    if (!copy_in(out + len, p + len, n)) return d::EFAULT_;
-    if (memchr(out + len, 0, n)) return 0;
-    len += n;
-  }
-  return d::ENAMETOOLONG_;
-}
-
 // ---- getattrlist ------------------------------------------------------------------------
 
 struct AttrOut {
@@ -397,9 +408,15 @@ struct AttrOut {
   uint32_t var;    // write position of variable data (after all fixed ones)
   bool overflow;
   void put(const void* p, uint32_t n) {
-    if (fixed + n <= cap) memcpy(buf + fixed, p, n);
-    else overflow = true;
-    fixed += (n + 3) & ~3u;
+    uint32_t aligned = (n + 3) & ~3u;
+    if (n <= cap && fixed <= cap - n) {
+      memcpy(buf + fixed, p, n);
+      if (aligned > n && aligned - n <= cap - (fixed + n))
+        memset(buf + fixed + n, 0, aligned - n);
+    } else {
+      overflow = true;
+    }
+    fixed += aligned;
   }
   void put32(uint32_t v) { put(&v, 4); }
   void put64(uint64_t v) { put(&v, 8); }
@@ -408,9 +425,15 @@ struct AttrOut {
     uint32_t len = n;
     uint32_t pair[2] = {static_cast<uint32_t>(off), len};
     put(pair, 8);
-    if (var + n <= cap) memcpy(buf + var, p, n);
-    else overflow = true;
-    var += (n + 3) & ~3u;
+    uint32_t aligned = (n + 3) & ~3u;
+    if (n <= cap && var <= cap - n) {
+      memcpy(buf + var, p, n);
+      if (aligned > n && aligned - n <= cap - (var + n))
+        memset(buf + var + n, 0, aligned - n);
+    } else {
+      overflow = true;
+    }
+    var += aligned;
   }
 };
 
@@ -601,7 +624,7 @@ struct InoCacheSlot {
 };
 struct InoCacheStripe {
   shm::Lock lock;
-  uint8_t pad[60];
+  uint8_t pad[64 - sizeof(shm::Lock)];
 };
 struct PrebootIndex;
 struct InoCache {
@@ -618,7 +641,7 @@ InoCache* g_ino_cache = nullptr;
 constexpr size_t kAttrStripes = 64, kNameStripes = 512;
 struct AttrStripe {
   shm::Lock lock;
-  uint8_t pad[60];
+  uint8_t pad[64 - sizeof(shm::Lock)];
 };
 AttrStripe* g_attr_stripes = nullptr;
 class AttrHold {
@@ -824,7 +847,27 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
   if (ext & kCmnExtRealDev) fixed += 4;
   if (ext & kCmnExtRealFsid) fixed += 8;
 
-  AttrOut o{gp<uint8_t>(buf), static_cast<uint32_t>(size), 4, fixed, false};
+  // When called directly (bulk == nullptr), `buf` is a guest address: stage the packed
+  // output in host memory and copy_out at the end so unmapped or read-only guest buffers
+  // return EFAULT instead of faulting ikernel. B_getattrlistbulk passes a host buffer.
+  // The largest possible packed attribute set is well below 32 KiB.
+  constexpr size_t kMaxAttrStage = 32768;
+  alignas(8) uint8_t stage_small[1024];
+  std::vector<uint8_t> stage_heap;
+  uint8_t* out_buf = reinterpret_cast<uint8_t*>(buf);
+  uint32_t out_cap = static_cast<uint32_t>(std::min<uint64_t>(size, UINT32_MAX));
+  if (!bulk) {
+    size_t want = std::min<uint64_t>(size, kMaxAttrStage);
+    if (want <= sizeof stage_small) {
+      memset(stage_small, 0, want);
+      out_buf = stage_small;
+    } else {
+      stage_heap.assign(want, 0);
+      out_buf = stage_heap.data();
+    }
+    out_cap = static_cast<uint32_t>(want);
+  }
+  AttrOut o{out_buf, out_cap, 4, fixed, false};
   // ATTR_CMN_ERROR comes right after the returned set, out of bit order, and only when
   // the caller cannot tell from the returned set what is there (no returned set asked
   // for, or FSOPT_PACK_INVAL_ATTRS): otherwise it is neither packed nor reported, though
@@ -856,7 +899,10 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
     st.st_ino = 2;
   else
     record_inode_path(devid, st.st_ino, guest_path, listed);
-  uint64_t parent_ino = vol_root ? 1 : 2;
+  // On macOS the two roots of the joined System/Data tree report themselves
+  // as their parent. Keep object 1 for the roots of other volumes.
+  const bool joined_volume = d::g_macos_ssv && (mnt.fsid == kMacMounts[0].fsid || mnt.fsid == kMacData.fsid);
+  uint64_t parent_ino = vol_root && !joined_volume ? 1 : 2;
   if (!vol_root && (rc & (0x80u | 0x4000000u))) {
     const char* slash = strrchr(guest_path, '/');
     if (slash && slash > guest_path) {
@@ -1091,12 +1137,18 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
   }
   if (ext & kCmnExtRealDev) o.put32(mnt.fsid);
   if (ext & kCmnExtRealFsid) {
-    int32_t fs[2] = {mnt.fsid, !strcmp(mnt.type, "apfs") ? 0x1a : 0x13};
+    int32_t fs[2] = {mnt.fsid, mount_type(mnt)};
     o.put(fs, sizeof fs);
   }
   uint32_t total = o.var;
-  if (o.overflow && !(options & 0x4 /*FSOPT_REPORT_FULLSIZE*/)) total = static_cast<uint32_t>(size);
-  if (size >= 4) memcpy(gp<uint8_t>(buf), &total, 4);
+  if (o.overflow && !(options & 0x4 /*FSOPT_REPORT_FULLSIZE*/))
+    total = static_cast<uint32_t>(std::min<uint64_t>(size, UINT32_MAX));
+  if (size >= 4) memcpy(out_buf, &total, 4);
+  if (!bulk && size >= 4) {
+    uint32_t copy_len = std::min(o.var, out_cap);
+    if (copy_len < 4) copy_len = 4;
+    if (!copy_out(buf, out_buf, copy_len)) return Sys::fail(d::EFAULT_);
+  }
   return Sys::ok();
 }
 
@@ -1150,6 +1202,7 @@ constexpr uint32_t kCasBsdFlags = 0xc00c4114;
 struct CasBsdFlags { uint32_t expected, desired, actual; };
 
 Sys change_flags(int held, uint64_t arg, bool cas) {
+  if (sandbox::fd_denied(held, true)) return Sys::fail(d::EPERM_);
   if (d::is_read_only_fd(held)) return Sys::fail(d::EROFS_);
   struct stat st;
   if (fstat(held, &st) != 0) return Sys::fail(d::err(errno));
@@ -1176,6 +1229,42 @@ Sys change_flags(int held, uint64_t arg, bool cas) {
 }
 
 }  // namespace
+
+// CTL_VFS / VFS_GENERIC: describe the guest's implemented filesystems using
+// Darwin arm64's public sys/mount.h vfsconf layout.
+Sys vfs_mib(const int* name, unsigned n, uint64_t oldp, uint64_t oldlenp, uint64_t newp) {
+  if (n < 3 || name[1] != 0) return Sys::fail(d::ENOENT_);
+  if (newp) return Sys::fail(d::EPERM_);
+  auto reply = [&](const void* data, size_t size) {
+    const sysctl_detail::Piece piece{data, size};
+    int error = sysctl_detail::write_pieces(oldp, oldlenp, &piece, 1, copy_in, copy_out);
+    return error ? Sys::fail(error) : Sys::ok();
+  };
+  if (n == 3 && name[2] == 1) {  // VFS_MAXTYPENUM: exclusive upper bound
+    constexpr int32_t limit = kApfsType + 1;
+    return reply(&limit, sizeof limit);
+  }
+  if (n != 4 || name[2] != 2) return Sys::fail(d::ENOENT_);  // VFS_CONF
+  const int32_t type = name[3];
+  if (type != kApfsType && type != kDevfsType) return Sys::fail(d::ENOTSUP_);
+
+  struct VfsConf {
+    uint32_t reserved1;
+    char name[16];
+    int32_t type, mounts, flags;
+    uint32_t reserved2, reserved3;
+  } conf{};
+  static_assert(sizeof(VfsConf) == 40);
+  const bool apfs = type == kApfsType;
+  strcpy(conf.name, apfs ? "apfs" : "devfs");
+  conf.type = type;
+  // vfc_flags, not the flags of any individual mount (getvfsbyname on macOS 27.3).
+  conf.flags = apfs ? 0x1000 : 0x04000000;  // MNT_LOCAL / MNT_MULTILABEL
+  int count;
+  const Mount* mounts = active_mounts(&count);
+  conf.mounts = std::count_if(mounts, mounts + count, [&](const Mount& m) { return mount_type(m) == type; });
+  return reply(&conf, sizeof conf);
+}
 
 // clonefile: dst becomes a copy of src, a file, a symbolic link or a whole directory tree,
 // with the guest's modes, extended attributes and (unless the caller is to own the copy)
@@ -1513,6 +1602,7 @@ Sys quarantine_attr(int held, bool write, const QuarantineFileArgs& a) {
   constexpr char name[] = "user.com.apple.quarantine";
   char buf[384] = "q/";
   if (write) {
+    if (sandbox::host_path_denied(hp, true)) return Sys::fail(d::EPERM_);
     if (d::is_read_only_host_path(hp)) return Sys::fail(d::EROFS_);
     if (a.size <= 3 || a.size > sizeof buf) return Sys::fail(d::EINVAL_);
     if (!copy_in(buf, a.data, a.size)) return Sys::fail(d::EFAULT_);
@@ -2566,9 +2656,10 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
   int e;
   switch (n) {
     case B_statfs64: case B_fstatfs64: {
-      if (!vm::range_in_guest(a[1], 2168)) { *out = Sys::fail(d::EFAULT_); return true; }
       if (n == B_statfs64) {
-        if ((e = path::resolve(gstr(a[0]), true, hp, gpath))) { *out = Sys::fail(e); return true; }
+        char raw[kDarwinPathMax];
+        if ((e = copy_in_path(a[0], raw))) { *out = Sys::fail(e); return true; }
+        if ((e = path::resolve(raw, true, hp, gpath))) { *out = Sys::fail(e); return true; }
         if (sandbox::host_path_denied(hp, false)) { *out = Sys::fail(d::EPERM_); return true; }
       } else {
         if ((e = fd_guest_path(static_cast<int>(a[0]), gpath))) { *out = Sys::fail(e); return true; }
@@ -2577,8 +2668,9 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       Mount m = mount_of(gpath);
       if (strcmp(m.on, "/") == 0 && d::is_macos_sealed_guest_path(gpath))
         m.flags |= 0x1u | 0x40000000u;  // MNT_RDONLY | MNT_SNAPSHOT
-      fill_statfs(m, hp, gp<uint8_t>(a[1]));
-      *out = Sys::ok();
+      uint8_t buf[2168];
+      fill_statfs(m, hp, buf);
+      *out = copy_out(a[1], buf, sizeof buf) ? Sys::ok() : Sys::fail(d::EFAULT_);
       return true;
     }
     case B_getfsstat64: {
@@ -2588,14 +2680,16 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       if (static_cast<int64_t>(a[1]) < 0) { *out = Sys::fail(d::EINVAL_); return true; }
       uint64_t cap = a[1] / 2168;
       int max = cap > static_cast<uint64_t>(n_mounts) ? n_mounts : static_cast<int>(cap);
-      if (max > 0 && !vm::range_in_guest(a[0], static_cast<uint64_t>(max) * 2168ull)) {
-        *out = Sys::fail(d::EFAULT_);
-        return true;
-      }
       int k = 0;
       for (; k < n_mounts && k < max; ++k) {
         path::resolve(ms[k].on, true, hp);
-        fill_statfs(ms[k], hp, gp<uint8_t>(a[0] + k * 2168ull));
+        uint8_t buf[2168];
+        fill_statfs(ms[k], hp, buf);
+        if (static_cast<uint64_t>(k) > (UINT64_MAX - a[0]) / 2168 ||
+            !copy_out(a[0] + static_cast<uint64_t>(k) * 2168ull, buf, sizeof buf)) {
+          *out = Sys::fail(d::EFAULT_);
+          return true;
+        }
       }
       *out = Sys::ok(static_cast<uint64_t>(k));
       return true;
@@ -2645,7 +2739,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       return true;
     }
     case B_rmdir:
-      if ((e = path::resolve(gstr(a[0]), false, hp))) { *out = Sys::fail(e); return true; }
+      if ((e = copy_in_path(a[0], gpath)) || (e = path::resolve(gpath, false, hp))) { *out = Sys::fail(e); return true; }
       if (sandbox::host_path_denied(hp, true)) { *out = Sys::fail(d::EPERM_); return true; }
       if (d::is_read_only_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
       if ((e = d::app_bundle_denies(hp, proc::cred().euid, proc::cred().egid, true))) { *out = Sys::fail(e); return true; }
@@ -2699,11 +2793,12 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     case B_symlink: case B_symlinkat: {
       uint64_t target = a[0], lp = n == B_symlink ? a[1] : a[2];
       int64_t fd = n == B_symlink ? d::AT_FDCWD_ : static_cast<int64_t>(a[1]);
+      if ((e = copy_in_path(target, gpath))) { *out = Sys::fail(e); return true; }
       if ((e = at(fd, lp, false, hp))) { *out = Sys::fail(e); return true; }
       if (sandbox::host_path_denied(hp, true)) { *out = Sys::fail(d::EPERM_); return true; }
       VolumePlaces places(hp);
       if (d::is_read_only_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
-      *out = host(symlink(gstr(target), hp));
+      *out = host(symlink(gpath, hp));
       return true;
     }
     case B_link: case B_linkat: {
@@ -2753,12 +2848,13 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       bool isat = n == B_fchmodat;
       const uint32_t fl = isat ? static_cast<uint32_t>(a[3]) : 0;
       if (fl & ~d::AT_ATTR_FLAGS_) { *out = Sys::fail(d::EINVAL_); return true; }
+      if ((e = copy_in_path(a[isat ? 1 : 0], gpath))) { *out = Sys::fail(e); return true; }
       // A last link itself (AT_SYMLINK_NOFOLLOW, _ANY) is left as it is: its mode is not kept.
       // A name ending in a slash is the folder a last link names (path::names_directory).
-      const bool as_dir = path::names_directory(gstr(a[isat ? 1 : 0]));
+      const bool as_dir = path::names_directory(gpath);
       const bool follow = as_dir || !(fl & (d::AT_SYMLINK_NOFOLLOW_ | d::AT_SYMLINK_NOFOLLOW_ANY_));
       const bool no_links = fl & d::AT_SYMLINK_NOFOLLOW_ANY_;
-      if ((e = at(isat ? static_cast<int64_t>(a[0]) : d::AT_FDCWD_, a[isat ? 1 : 0], follow, hp, nullptr, no_links))) {
+      if ((e = at_path(isat ? static_cast<int64_t>(a[0]) : d::AT_FDCWD_, gpath, follow, hp, nullptr, no_links))) {
         *out = Sys::fail(e);
         return true;
       }
@@ -2770,12 +2866,14 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       return true;
     }
     case B_fchmod: {
+      if (sandbox::fd_denied(static_cast<int>(a[0]), true)) { *out = Sys::fail(d::EPERM_); return true; }
       int r = d::set_guest_mode(nullptr, static_cast<int>(a[0]), static_cast<uint32_t>(a[1]));
       *out = r ? Sys::fail(r) : Sys::ok();
       return true;
     }
     case B_fchmod_extended: {
       // (fd, uid, gid, mode, xsecurity): chmod_extended() on a descriptor.
+      if (sandbox::fd_denied(static_cast<int>(a[0]), true)) { *out = Sys::fail(d::EPERM_); return true; }
       int r = fchmod_extended(static_cast<int>(a[0]), static_cast<uint32_t>(a[1]),
                               static_cast<uint32_t>(a[2]), static_cast<int32_t>(a[3]));
       *out = r ? Sys::fail(r) : Sys::ok();
@@ -2787,17 +2885,23 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       if (n == B_fchownat && (static_cast<uint32_t>(a[4]) & ~d::AT_ATTR_FLAGS_)) { *out = Sys::fail(d::EINVAL_); return true; }
       const bool no_links = n == B_fchownat && (a[4] & d::AT_SYMLINK_NOFOLLOW_ANY_);
       int fd = n == B_fchown ? static_cast<int>(a[0]) : -1;
-      // A name ending in a slash is the folder a last link names (path::names_directory).
-      const bool as_dir = fd < 0 && path::names_directory(gstr(a[n == B_fchownat ? 1 : 0]));
-      bool follow = as_dir || (n != B_lchown &&
-                               !(n == B_fchownat && (a[4] & (d::AT_SYMLINK_NOFOLLOW_ | d::AT_SYMLINK_NOFOLLOW_ANY_))));
+      bool as_dir = false;
+      bool follow = n != B_lchown &&
+                    !(n == B_fchownat && (a[4] & (d::AT_SYMLINK_NOFOLLOW_ | d::AT_SYMLINK_NOFOLLOW_ANY_)));
       if (fd < 0) {
-        e = n == B_fchownat ? at(static_cast<int64_t>(a[0]), a[1], follow, hp, nullptr, no_links)
-                            : path::resolve(gstr(a[0]), follow, hp);
+        if ((e = copy_in_path(a[n == B_fchownat ? 1 : 0], gpath))) { *out = Sys::fail(e); return true; }
+        // A name ending in a slash is the folder a last link names (path::names_directory).
+        as_dir = path::names_directory(gpath);
+        if (as_dir) follow = true;
+        e = n == B_fchownat ? at_path(static_cast<int64_t>(a[0]), gpath, follow, hp, nullptr, no_links)
+                            : path::resolve(gpath, follow, hp);
         if (e) { *out = Sys::fail(e); return true; }
         struct stat dst;
         if (as_dir && stat(hp, &dst) == 0 && !S_ISDIR(dst.st_mode)) { *out = Sys::fail(d::ENOTDIR_); return true; }
         if (sandbox::host_path_denied(hp, true)) { *out = Sys::fail(d::EPERM_); return true; }
+      } else if (sandbox::fd_denied(fd, true)) {
+        *out = Sys::fail(d::EPERM_);
+        return true;
       }
       int r = fd >= 0 ? fstat(fd, &st) : follow ? stat(hp, &st) : lstat(hp, &st);
       if (r != 0) { *out = Sys::fail(d::err(errno)); return true; }
@@ -2822,9 +2926,10 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         uint32_t len = (req >> 16) & 0x1FFF;
         ILOG(kMissing, "%s request %#x ('%c' %u, %u bytes): zeroes", bsd_name(n), req,
              static_cast<char>((req >> 8) & 0xFF), req & 0xFF, len);
-        if ((req & 0x40000000u) && a[2] && len) {
-          if (!vm::range_in_guest(a[2], len)) { *out = Sys::fail(d::EFAULT_); return true; }
-          memset(gp<uint8_t>(a[2]), 0, len);
+        static constexpr uint8_t kZeros[8192]{};
+        if ((req & 0x40000000u) && a[2] && len && !copy_out(a[2], kZeros, len)) {
+          *out = Sys::fail(d::EFAULT_);
+          return true;
         }
         *out = Sys::ok();
         return true;
@@ -2850,30 +2955,37 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     }
     case B_utimes: case B_futimes: {
       struct timeval tv[2], *tp = nullptr;
-      if (a[1]) {
+      auto read_times = [&] {
+        if (!a[1]) return true;
         // Darwin struct timeval has 64-bit tv_sec and 32-bit tv_usec followed by 4 bytes of padding.
         struct { int64_t sec; int32_t usec; int32_t pad; } dtv[2];
-        if (!copy_in(dtv, a[1], sizeof dtv)) { *out = Sys::fail(d::EFAULT_); return true; }
+        if (!copy_in(dtv, a[1], sizeof dtv)) { *out = Sys::fail(d::EFAULT_); return false; }
         tv[0] = {dtv[0].sec, dtv[0].usec};
         tv[1] = {dtv[1].sec, dtv[1].usec};
         tp = tv;
-      }
+        return true;
+      };
       // A modification time before the creation time takes the creation time back with it
       // (darwin.h lower_guest_crtime). The file is held from the first look to the last
       // change, as setattrlist holds it, opened with O_PATH (hold_file) and changed through
       // its /proc/self/fd/N name.
       int held;
       if (n == B_futimes) {
+        if (!read_times()) return true;
         int fd = static_cast<int>(a[0]);
+        if (sandbox::fd_denied(fd, true)) { *out = Sys::fail(d::EPERM_); return true; }
         if (d::is_read_only_fd(fd)) { *out = Sys::fail(d::EROFS_); return true; }
         held = hold_file(fd);
         if (held < 0) { *out = Sys::fail(d::EBADF_); return true; }
       } else {
-        if ((e = path::resolve(gstr(a[0]), true, hp))) { *out = Sys::fail(e); return true; }
+        // XNU utimes() runs namei(path) before getutimes(times): a path that does not exist
+        // fails with ENOENT without ever reading the user times pointer.
+        if ((e = copy_in_path(a[0], gpath)) || (e = path::resolve(gpath, true, hp))) { *out = Sys::fail(e); return true; }
         if (sandbox::host_path_denied(hp, true)) { *out = Sys::fail(d::EPERM_); return true; }
         if (d::is_read_only_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
         held = open(hp, O_PATH | O_CLOEXEC);
         if (held < 0) { *out = Sys::fail(d::err(errno)); return true; }
+        if (!read_times()) { close(held); return true; }
       }
       char name[32];
       path::format_proc_self_fd(name, sizeof name, held);
@@ -2890,12 +3002,13 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       return true;
     }
     case B_truncate:
-      if ((e = path::resolve(gstr(a[0]), true, hp))) { *out = Sys::fail(e); return true; }
+      if ((e = copy_in_path(a[0], gpath)) || (e = path::resolve(gpath, true, hp))) { *out = Sys::fail(e); return true; }
       if (sandbox::host_path_denied(hp, true)) { *out = Sys::fail(d::EPERM_); return true; }
       if (d::is_read_only_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
       *out = checked_truncate(hp, static_cast<off_t>(a[1]));
       return true;
     case B_ftruncate:
+      if (sandbox::fd_denied(static_cast<int>(a[0]), true)) { *out = Sys::fail(d::EPERM_); return true; }
       if (d::is_read_only_fd(static_cast<int>(a[0]))) { *out = Sys::fail(d::EROFS_); return true; }
       if (is_log_file(static_cast<int>(a[0]))) {
         logf("ikernel: pid %d (%s) truncates the kernel log (fd %d): refused", proc::self_pid(), g_exe_path,
@@ -2918,9 +3031,9 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     }
     case B_sync: *out = Sys::ok(); return true;
     case B_chdir:
-      if ((e = path::resolve(gstr(a[0]), true, hp))) { *out = Sys::fail(e); return true; }
+      if ((e = copy_in_path(a[0], gpath)) || (e = path::resolve(gpath, true, hp))) { *out = Sys::fail(e); return true; }
       if (sandbox::host_path_denied(hp, false)) { *out = Sys::fail(d::EPERM_); return true; }
-      e = path::chdir(gstr(a[0]));
+      e = path::chdir(gpath);
       if (!e) proc::set_cwd(path::process_cwd());
       *out = e ? Sys::fail(e) : Sys::ok();
       return true;
@@ -2931,9 +3044,9 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       return true;
     // The calling thread's own working directory; fd -1 gives it the process's again.
     case B___pthread_chdir:
-      if ((e = path::resolve(gstr(a[0]), true, hp))) { *out = Sys::fail(e); return true; }
+      if ((e = copy_in_path(a[0], gpath)) || (e = path::resolve(gpath, true, hp))) { *out = Sys::fail(e); return true; }
       if (sandbox::host_path_denied(hp, false)) { *out = Sys::fail(d::EPERM_); return true; }
-      *out = (e = path::chdir(gstr(a[0]), true)) ? Sys::fail(e) : Sys::ok();
+      *out = (e = path::chdir(gpath, true)) ? Sys::fail(e) : Sys::ok();
       return true;
     case B___pthread_fchdir:
       if (static_cast<int>(a[0]) == -1) { path::thread_cwd_clear(); *out = Sys::ok(); return true; }
@@ -2964,20 +3077,22 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       // (struct pollfd*, nfds, timeout ms): the layout and the low event bits are Linux's.
       uint32_t nfds = static_cast<uint32_t>(a[1]);
       if (nfds > 4096) { *out = Sys::fail(d::EINVAL_); return true; }
-      if (nfds && !vm::range_in_guest(a[0], static_cast<uint64_t>(nfds) * sizeof(struct pollfd))) {
-        *out = Sys::fail(d::EFAULT_);
-        return true;
-      }
-      struct pollfd* gfds = gp<struct pollfd>(a[0]);
       struct pollfd stack_fds[64];
+      short stack_events[64];
       std::vector<struct pollfd> heap_fds;
+      std::vector<short> heap_events;
       struct pollfd* fds = stack_fds;
+      short* orig_events = stack_events;
       if (nfds > 64) {
         heap_fds.resize(nfds);
+        heap_events.resize(nfds);
         fds = heap_fds.data();
+        orig_events = heap_events.data();
       }
+      const size_t bytes = static_cast<size_t>(nfds) * sizeof(struct pollfd);
+      if (nfds > 0 && !copy_in(fds, a[0], bytes)) { *out = Sys::fail(d::EFAULT_); return true; }
       for (uint32_t i = 0; i < nfds; ++i) {
-        fds[i] = gfds[i];
+        orig_events[i] = fds[i].events;
         fds[i].events = static_cast<short>((fds[i].events & 0x3f) | ((fds[i].events & 0xc0) ? POLLIN : 0));
       }
       const int timeout = static_cast<int>(a[2]);
@@ -2989,12 +3104,14 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       if (r < 0) { *out = Sys::fail(d::err(errno)); return true; }
       for (uint32_t i = 0; i < nfds; ++i) {
         short ev = fds[i].revents & 0x3f;
-        if ((ev & POLLERR) && (gfds[i].events & (POLLIN | 0x40)) && icmp_poll_err_is_readable(fds[i].fd)) {
+        if ((ev & POLLERR) && (orig_events[i] & (POLLIN | 0x40)) && icmp_poll_err_is_readable(fds[i].fd)) {
           ev = static_cast<short>((ev & ~POLLERR) | POLLIN);
         }
-        if ((ev & POLLIN) && (gfds[i].events & 0x40)) ev |= 0x40;  // POLLRDNORM
-        gfds[i].revents = ev;
+        if ((ev & POLLIN) && (orig_events[i] & 0x40)) ev |= 0x40;  // POLLRDNORM
+        fds[i].events = orig_events[i];
+        fds[i].revents = ev;
       }
+      if (nfds > 0 && !copy_out(a[0], fds, bytes)) { *out = Sys::fail(d::EFAULT_); return true; }
       *out = Sys::ok(static_cast<uint64_t>(r));
       return true;
     }
@@ -3004,17 +3121,17 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       int nd = static_cast<int>(a[0]);
       if (nd < 0 || nd > 4096) { *out = Sys::fail(d::EINVAL_); return true; }
       bool ps = n == B_pselect || n == B_pselect_nocancel;
-      const uint64_t set_bytes = (static_cast<uint64_t>(nd) + 7) / 8;
-      if (set_bytes) {
-        for (int k = 1; k <= 3; ++k) {
-          if (a[k] && !vm::range_in_guest(a[k], set_bytes)) {
-            *out = Sys::fail(d::EFAULT_);
-            return true;
+      const size_t set_bytes = nd > 0 ? (static_cast<size_t>(nd) + 31) / 32 * 4 : 0;
+      uint8_t set_buf[3][512];
+      uint8_t* sets[3] = {nullptr, nullptr, nullptr};
+      if (set_bytes > 0) {
+        for (int k = 0; k < 3; ++k) {
+          if (a[1 + k]) {
+            if (!copy_in(set_buf[k], a[1 + k], set_bytes)) { *out = Sys::fail(d::EFAULT_); return true; }
+            sets[k] = set_buf[k];
           }
         }
       }
-      uint8_t* sets[3] = {a[1] ? gp<uint8_t>(a[1]) : nullptr, a[2] ? gp<uint8_t>(a[2]) : nullptr,
-                          a[3] ? gp<uint8_t>(a[3]) : nullptr};
       int timeout = -1;
       if (a[4]) {
         int64_t sec;
@@ -3065,12 +3182,14 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         r = poll(fds, nfds, timeout);
       }
       if (r < 0) { *out = Sys::fail(d::err(errno)); return true; }
+      for (uint32_t i = 0; i < nfds; ++i) {
+        if (fds[i].revents & POLLNVAL) { *out = Sys::fail(d::EBADF_); return true; }
+      }
       for (int k = 0; k < 3; ++k)
-        if (sets[k]) memset(sets[k], 0, (static_cast<size_t>(nd) + 31) / 32 * 4);
+        if (sets[k]) memset(sets[k], 0, set_bytes);
       int ready = 0;
       for (uint32_t i = 0; i < nfds; ++i) {
         auto& f = fds[i];
-        if (f.revents & POLLNVAL) { *out = Sys::fail(d::EBADF_); return true; }
         for (int k = 0; k < 3; ++k) {
           // An error or hangup makes the descriptor readable and writable, as select reports it.
           short hit = k == 2 ? POLLPRI : static_cast<short>(kEv[k] | POLLERR | POLLHUP);
@@ -3078,6 +3197,12 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
             sets[k][f.fd / 8] |= static_cast<uint8_t>(1u << (f.fd % 8));
             ++ready;
           }
+        }
+      }
+      for (int k = 0; k < 3; ++k) {
+        if (sets[k] && !copy_out(a[1 + k], sets[k], set_bytes)) {
+          *out = Sys::fail(d::EFAULT_);
+          return true;
         }
       }
       *out = Sys::ok(static_cast<uint64_t>(ready));
@@ -3109,7 +3234,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       return true;
     case B_mkfifo: case B_mkfifo_extended: {
       if (n == B_mkfifo_extended && (e = copy_in_filesec(a[4]))) { *out = Sys::fail(e); return true; }
-      if ((e = path::resolve(gstr(a[0]), false, hp))) { *out = Sys::fail(e); return true; }
+      if ((e = copy_in_path(a[0], gpath)) || (e = path::resolve(gpath, false, hp))) { *out = Sys::fail(e); return true; }
       if (sandbox::host_path_denied(hp, true)) { *out = Sys::fail(d::EPERM_); return true; }
       VolumePlaces places(hp);
       if (d::is_read_only_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
@@ -3164,15 +3289,15 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       }
       bool isat = n == B_getattrlistat;
       uint64_t opts = isat ? a[5] : a[4];
-      const char* gpth = gstr(a[isat ? 1 : 0]);
-      if (!gpth) { *out = Sys::fail(d::EFAULT_); return true; }
-      size_t len = strlen(gpth);
+      char raw[kDarwinPathMax];
+      if ((e = copy_in_path(a[isat ? 1 : 0], raw))) { *out = Sys::fail(e); return true; }
+      size_t len = strlen(raw);
       // A path that ends in a slash names a directory: a link there must be followed (and
       // fails with ELOOP under "/.nofollow/" or FSOPT_NOFOLLOW_ANY).
-      const bool dir_only = len > 0 && gpth[len - 1] == '/';
+      const bool dir_only = len > 0 && raw[len - 1] == '/';
       const bool follow = dir_only || !(opts & (kFsoptNoFollow | kFsoptNoFollowAny));
       const bool no_links = (opts & kFsoptNoFollowAny) != 0;
-      if ((e = at_path(isat ? static_cast<int64_t>(a[0]) : d::AT_FDCWD_, gpth, follow, hp,
+      if ((e = at_path(isat ? static_cast<int64_t>(a[0]) : d::AT_FDCWD_, raw, follow, hp,
                        gpath, no_links))) { *out = Sys::fail(e); return true; }
       if (sandbox::host_path_denied(hp, false)) { *out = Sys::fail(d::EPERM_); return true; }
       *out = do_getattrlist(hp, gpath, a[isat ? 2 : 1], a[isat ? 3 : 2], a[isat ? 4 : 3], opts, -1, dir_only);
@@ -3180,18 +3305,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     }
     case B_setattrlist: case B_setattrlistat: case B_fsetattrlist: {
       if (n == B_fsetattrlist) {
-        int fd = static_cast<int>(a[0]);
-        // The file as it is now, whatever becomes of the number meanwhile.
-        int held = hold_file(fd);
-        if (held < 0) { *out = Sys::fail(d::EBADF_); return true; }
-        // Of a file: XNU refuses what is no vnode (a socket, a pipe, a kqueue) before it reads
-        // the list. Those have no path on the host either: /proc names them "kind:[...]".
-        char link[32], target[8];
-        path::format_proc_self_fd(link, sizeof link, held);
-        if (readlink(link, target, sizeof target) > 0 && target[0] != '/') *out = Sys::fail(d::EINVAL_);
-        else if (d::is_read_only_fd(held)) *out = Sys::fail(d::EROFS_);
-        else *out = do_setattrlist(held, a[1], a[2], a[3], a[4]);
-        close(held);
+        *out = fsetattrlist_fd(static_cast<int>(a[0]), a[1], a[2], a[3], a[4]);
         return true;
       }
       bool isat = n == B_setattrlistat;
@@ -3233,8 +3347,8 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     case B_shm_open: case B_shm_unlink: {
       // POSIX names share a boot directory, not a namespace, with private UDP
       // listeners and other kernel objects. Open and unlink use the same prefix.
-      const char* nm = gstr(a[0]);
-      if (!nm) { *out = Sys::fail(d::EFAULT_); return true; }
+      char nm[NAME_MAX + 1];
+      if ((e = copy_in_str(a[0], nm, sizeof nm))) { *out = Sys::fail(e); return true; }
       if (!*nm) { *out = Sys::fail(d::EINVAL_); return true; }
       char safe[NAME_MAX + 1] = "shm-";
       size_t k = strlen(safe);
@@ -3251,12 +3365,18 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       *out = host(open(hp, d::open_flags_to_linux(static_cast<int>(a[1])) | O_CLOEXEC, static_cast<mode_t>(a[2])));
       return true;
     }
-    case B_sem_open:
-      *out = named_sem_open(gstr(a[0]), static_cast<int>(a[1]), static_cast<uint32_t>(a[3]));
+    case B_sem_open: {
+      char nm[256];
+      if ((e = copy_in_str(a[0], nm, sizeof nm))) { *out = Sys::fail(e); return true; }
+      *out = named_sem_open(nm, static_cast<int>(a[1]), static_cast<uint32_t>(a[3]));
       return true;
-    case B_sem_unlink:
-      *out = named_sem_unlink(gstr(a[0]));
+    }
+    case B_sem_unlink: {
+      char nm[256];
+      if ((e = copy_in_str(a[0], nm, sizeof nm))) { *out = Sys::fail(e); return true; }
+      *out = named_sem_unlink(nm);
       return true;
+    }
     case B_sem_close: *out = host(close_guest_slot(static_cast<int>(a[0]))); return true;
     case B_sem_wait: case B_sem_wait_nocancel: case B_sem_trywait: case B_sem_post: {
       void* m = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, static_cast<int>(a[0]), 0);
@@ -3360,7 +3480,11 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
           memset(rec + len, 0, adv - len);
           uint32_t l32 = static_cast<uint32_t>(adv);
           memcpy(rec, &l32, 4);
-          memcpy(gp<uint8_t>(a[2] + used), rec, adv);
+          if (adv > UINT64_MAX - used || a[2] > UINT64_MAX - used || !copy_out(a[2] + used, rec, adv)) {
+            lseek(dfd, pos, SEEK_SET);
+            *out = count ? Sys::ok(count) : Sys::fail(d::EFAULT_);
+            return true;
+          }
           used += adv;
           ++count;
           pos = de->d_off;
@@ -3374,37 +3498,53 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     case B_getxattr: case B_fgetxattr: {
       // (path|fd, name, value, size, position, options)
       if (a[2] && a[3] && !vm::range_in_guest(a[2], a[3])) { *out = Sys::fail(d::EFAULT_); return true; }
-      char nm[256];
-      if ((e = xattr_name(gstr(a[1]), nm, sizeof nm))) { *out = Sys::fail(e); return true; }
-      ssize_t r;
-      if (n == B_fgetxattr) r = fgetxattr(static_cast<int>(a[0]), nm, gp<void>(a[2]), a[3]);
-      else {
-        if ((e = path::resolve(gstr(a[0]), !(a[5] & 1), hp))) { *out = Sys::fail(e); return true; }
-        if (sandbox::host_path_denied(hp, false)) { *out = Sys::fail(d::EPERM_); return true; }
-        r = (a[5] & 1) ? lgetxattr(hp, nm, gp<void>(a[2]), a[3]) : getxattr(hp, nm, gp<void>(a[2]), a[3]);
+      char raw_name[256], nm[256];
+      if ((e = copy_in_str(a[1], raw_name, sizeof raw_name)) || (e = xattr_name(raw_name, nm, sizeof nm))) {
+        *out = Sys::fail(e);
+        return true;
       }
+      if (n == B_getxattr) {
+        if ((e = copy_in_path(a[0], gpath)) || (e = path::resolve(gpath, !(a[5] & 1), hp))) {
+          *out = Sys::fail(e);
+          return true;
+        }
+        if (sandbox::host_path_denied(hp, false)) { *out = Sys::fail(d::EPERM_); return true; }
+      }
+      auto fetch = [&]() -> ssize_t {
+        if (n == B_fgetxattr) return fgetxattr(static_cast<int>(a[0]), nm, gp<void>(a[2]), a[3]);
+        return (a[5] & 1) ? lgetxattr(hp, nm, gp<void>(a[2]), a[3]) : getxattr(hp, nm, gp<void>(a[2]), a[3]);
+      };
+      ssize_t r = fetch();
+      if (r < 0 && errno == EFAULT && a[2] && a[3] && memobj::prepare_write(a[2], a[3])) r = fetch();
       if (r < 0 && (errno == ENODATA || errno == ENOTSUP || errno == EOPNOTSUPP)) { *out = Sys::fail(d::ENOATTR_); return true; }
       *out = host(r);
       return true;
     }
     case B_setxattr: case B_fsetxattr: {
       if (a[2] && a[3] && !vm::range_in_guest(a[2], a[3])) { *out = Sys::fail(d::EFAULT_); return true; }
-      char nm[256];
-      if ((e = xattr_name(gstr(a[1]), nm, sizeof nm))) { *out = Sys::fail(e); return true; }
+      char raw_name[256], nm[256];
+      if ((e = copy_in_str(a[1], raw_name, sizeof raw_name)) || (e = xattr_name(raw_name, nm, sizeof nm))) {
+        *out = Sys::fail(e);
+        return true;
+      }
       // decmpfs's attribute, as on a file system without it (XNU: ENOTSUP): nothing here
       // decompresses a read. AppleFSCompression writes it first, before it truncates the file
       // and sets UF_COMPRESSED, so a refusal here leaves the file whole (pkgbuild's BOM).
-      if (!strcmp(gstr(a[1]), "com.apple.decmpfs")) { *out = Sys::fail(d::ENOTSUP_); return true; }
+      if (!strcmp(raw_name, "com.apple.decmpfs")) { *out = Sys::fail(d::ENOTSUP_); return true; }
       // Darwin sys/xattr.h: CREATE and REPLACE are 2 and 4. Let the
       // host check existence in the same operation that writes the value.
       if ((a[5] & 6) == 6) { *out = Sys::fail(d::EINVAL_); return true; }
       int flags = (a[5] & 2) ? XATTR_CREATE : (a[5] & 4) ? XATTR_REPLACE : 0;
       int r;
       if (n == B_fsetxattr) {
+        if (sandbox::fd_denied(static_cast<int>(a[0]), true)) { *out = Sys::fail(d::EPERM_); return true; }
         if (d::is_read_only_fd(static_cast<int>(a[0]))) { *out = Sys::fail(d::EROFS_); return true; }
         r = fsetxattr(static_cast<int>(a[0]), nm, gp<void>(a[2]), a[3], flags);
       } else {
-        if ((e = path::resolve(gstr(a[0]), !(a[5] & 1), hp))) { *out = Sys::fail(e); return true; }
+        if ((e = copy_in_path(a[0], gpath)) || (e = path::resolve(gpath, !(a[5] & 1), hp))) {
+          *out = Sys::fail(e);
+          return true;
+        }
         if (sandbox::host_path_denied(hp, true)) { *out = Sys::fail(d::EPERM_); return true; }
         if (d::is_read_only_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
         r = (a[5] & 1) ? lsetxattr(hp, nm, gp<void>(a[2]), a[3], flags)
@@ -3416,15 +3556,22 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       return true;
     }
     case B_removexattr: case B_fremovexattr: {
-      char nm[256];
-      if ((e = xattr_name(gstr(a[1]), nm, sizeof nm))) { *out = Sys::fail(e); return true; }
+      char raw_name[256], nm[256];
+      if ((e = copy_in_str(a[1], raw_name, sizeof raw_name)) || (e = xattr_name(raw_name, nm, sizeof nm))) {
+        *out = Sys::fail(e);
+        return true;
+      }
       int r;
       if (n == B_fremovexattr) {
+        if (sandbox::fd_denied(static_cast<int>(a[0]), true)) { *out = Sys::fail(d::EPERM_); return true; }
         if (d::is_read_only_fd(static_cast<int>(a[0]))) { *out = Sys::fail(d::EROFS_); return true; }
         r = fremovexattr(static_cast<int>(a[0]), nm);
       } else {
         // (path, name, options): XATTR_NOFOLLOW 0x1 asks for the link itself.
-        if ((e = path::resolve(gstr(a[0]), !(a[2] & 1), hp))) { *out = Sys::fail(e); return true; }
+        if ((e = copy_in_path(a[0], gpath)) || (e = path::resolve(gpath, !(a[2] & 1), hp))) {
+          *out = Sys::fail(e);
+          return true;
+        }
         if (sandbox::host_path_denied(hp, true)) { *out = Sys::fail(d::EPERM_); return true; }
         if (d::is_read_only_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
         r = (a[2] & 1) ? lremovexattr(hp, nm) : removexattr(hp, nm);
@@ -3583,23 +3730,31 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       if (a[0] == 3 && a[1] == 0) threads::qos_nice_background(a[2] & 0x1000);
       *out = Sys::ok();
       return true;
-    case B_mount: case B_unmount: case B_fmount: case B_funmount:
-      // unmount(2) of an attached disk image's volume (Finder's eject, umount, diskutil):
-      // it goes, and its files with it (kernel/diskimage.cpp).
-      if (n == B_unmount && unmount_attached(gstr(a[0]), a[1], out)) return true;
+    case B_mount: case B_unmount: case B_fmount: case B_funmount: {
+      char mtype[64] = {};
+      if (n == B_mount) {
+        if ((e = copy_in_str(a[0], mtype, sizeof mtype))) { *out = Sys::fail(e); return true; }
+        if ((e = copy_in_path(a[1], gpath))) { *out = Sys::fail(e); return true; }
+      } else if (n == B_unmount) {
+        if ((e = copy_in_path(a[0], gpath))) { *out = Sys::fail(e); return true; }
+        // unmount(2) of an attached disk image's volume (Finder's eject, umount, diskutil):
+        // it goes, and its files with it (kernel/diskimage.cpp).
+        if (unmount_attached(gpath, a[1], out)) return true;
+      }
       // diskarbitrationd's automount of the internal disk's other APFS volumes (VM, Recovery,
       // Update, xART...) under /Volumes: nothing would be there but an empty folder in Finder.
-      if (n == B_mount && d::g_macos_ssv && !strncmp(gstr(a[1]), "/Volumes/", 9)) {
-        ILOG(kMissing, "mount %s %s: refused", gstr(a[0]), gstr(a[1]));
+      if (n == B_mount && d::g_macos_ssv && !strncmp(gpath, "/Volumes/", 9)) {
+        ILOG(kMissing, "mount %s %s: refused", mtype, gpath);
         *out = Sys::fail(d::EPERM_);
         return true;
       }
       if (n == B_mount || n == B_unmount)
-        ILOG(kMissing, "%s %s: pretended", bsd_name(n), n == B_mount ? gstr(a[1]) : gstr(a[0]));
+        ILOG(kMissing, "%s %s: pretended", bsd_name(n), gpath);
       else
         ILOG(kMissing, "%s fd %lld: pretended", bsd_name(n), (long long)a[n == B_fmount ? 1 : 0]);
       *out = Sys::ok();
       return true;
+    }
     default:
       return false;
   }
@@ -3711,6 +3866,23 @@ Sys getattrlist_path(const char* guest_path, uint64_t alist, uint64_t buf, size_
   const bool follow = dir_only || !(options & (kFsoptNoFollow | kFsoptNoFollowAny));
   if (int e = path::resolve(guest_path, follow, hp, gpath, nullptr, no_links)) return Sys::fail(e);
   return do_getattrlist(hp, gpath, alist, buf, size, options, -1, dir_only);
+}
+
+Sys fsetattrlist_fd(int fd, uint64_t alist, uint64_t buf, size_t size, uint64_t options) {
+  // The file as it is now, whatever becomes of the number meanwhile.
+  int held = hold_file(fd);
+  if (held < 0) return Sys::fail(d::EBADF_);
+  // Of a file: XNU refuses what is no vnode (a socket, a pipe, a kqueue) before it reads
+  // the list. Those have no path on the host either: /proc names them "kind:[...]".
+  char link[32], target[8];
+  path::format_proc_self_fd(link, sizeof link, held);
+  Sys res;
+  if (readlink(link, target, sizeof target) > 0 && target[0] != '/') res = Sys::fail(d::EINVAL_);
+  else if (sandbox::fd_denied(held, true)) res = Sys::fail(d::EPERM_);
+  else if (d::is_read_only_fd(held)) res = Sys::fail(d::EROFS_);
+  else res = do_setattrlist(held, alist, buf, size, options);
+  close(held);
+  return res;
 }
 
 }  // namespace idroid::trap

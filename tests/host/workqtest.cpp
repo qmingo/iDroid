@@ -31,6 +31,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <new>
 
 #include "../../kernel/commpage.h"
 #include "../../kernel/darwin.h"
@@ -66,6 +67,25 @@ struct Event {
   uint32_t fflags, xflags;
   uint64_t data, ext[4];
 };
+
+// Memory for what a call reads or writes: the kernel answers EFAULT for the test's own stack and
+// data, which are outside the guest's addresses. Each forked test has a page of its own.
+template <typename T>
+T* in_guest(const T& v) {
+  static uint64_t next = 0, end = 0;
+  static pid_t owner = 0;
+  const uint64_t size = (sizeof v + 15) & ~15ull;
+  if (owner != getpid() || end - next < size) {
+    uint64_t at = 0x300000000ull;
+    if (idroid::vm::map_anon(&at, idroid::vm::kPage, 0, 1 /* ANYWHERE */, 3) != 0) abort();
+    owner = getpid();
+    next = at;
+    end = at + idroid::vm::kPage;
+  }
+  T* p = reinterpret_cast<T*>(next);
+  next += size;
+  return new (p) T(v);
+}
 
 // Raw Linux syscalls safe to issue from guest upcalls (where TPIDR_EL0 is ThreadHost*).
 void linux_write(int fd, const void* buf, size_t n) {
@@ -150,8 +170,8 @@ uint64_t guest_darwin_trap(int64_t nr, uint64_t a0 = 0, uint64_t a1 = 0, uint64_
 bool delivered(uint64_t ident) {
   // kevent_qos_s (kernel/kevent.cpp): EVFILT_USER, EV_ADD | EV_ONESHOT,
   // _PTHREAD_PRIORITY_EVENT_MANAGER_FLAG, NOTE_TRIGGER.
-  Event ev{ident, -10, 0x11, 0x02000000, 0, 0x01000000, 0, 0, {}};
-  idroid::kevent::workq_apply(reinterpret_cast<uint64_t>(&ev), 1);
+  const auto* ev = in_guest(Event{ident, -10, 0x11, 0x02000000, 0, 0x01000000, 0, 0, {}});
+  idroid::kevent::workq_apply(reinterpret_cast<uint64_t>(ev), 1);
   pollfd p{events[0], POLLIN, 0};
   uint64_t got = 0;
   if (poll(&p, 1, 2000) == 1 && read(events[0], &got, sizeof got) == sizeof got && got == ident)
@@ -286,9 +306,9 @@ bool test_workloop_servicer_rebind() {
   trap::Ctx ctx{&uc, current_thread()};
 
   constexpr uint64_t kWlId = 0x7777;
-  Event ev10{10, -10 /* EVFILT_USER */, 0x11 /* EV_ADD|EV_ONESHOT */, 0x400, 0,
-             0x01000000 /* NOTE_TRIGGER */, 0, 0, {}};
-  uint64_t ka1[8] = {kWlId, reinterpret_cast<uint64_t>(&ev10), 1, 0, 0, 0, 0, 0};
+  const auto* ev10 = in_guest(Event{10, -10 /* EVFILT_USER */, 0x11 /* EV_ADD|EV_ONESHOT */, 0x400, 0,
+                                    0x01000000 /* NOTE_TRIGGER */, 0, 0, {}});
+  uint64_t ka1[8] = {kWlId, reinterpret_cast<uint64_t>(ev10), 1, 0, 0, 0, 0, 0};
   if (kevent::kevent(ctx, 375, ka1).err != 0) return false;
 
   pollfd p{events[0], POLLIN, 0};
@@ -301,8 +321,8 @@ bool test_workloop_servicer_rebind() {
 
   // Queue event 20 on the same workloop while the servicer (with a re-minted thread port) is
   // still active, then let it return via WQOPS_THREAD_WORKLOOP_RETURN to drain event 20.
-  Event ev20{20, -10, 0x11, 0x400, 0, 0x01000000, 0, 0, {}};
-  uint64_t ka2[8] = {kWlId, reinterpret_cast<uint64_t>(&ev20), 1, 0, 0, 0, 0, 0};
+  const auto* ev20 = in_guest(Event{20, -10, 0x11, 0x400, 0, 0x01000000, 0, 0, {}});
+  uint64_t ka2[8] = {kWlId, reinterpret_cast<uint64_t>(ev20), 1, 0, 0, 0, 0, 0};
   if (kevent::kevent(ctx, 375, ka2).err != 0) return false;
   char go = 1;
   if (write(ctl_pipe[1], &go, 1) != 1) return false;
@@ -352,9 +372,9 @@ bool test_repeated_drop_bounded_ports() {
 
   constexpr uint64_t kWlId = 0x8888;
   auto trigger = [&](uint64_t ident) {
-    Event ev{ident, -10 /* EVFILT_USER */, 0x11 /* EV_ADD|EV_ONESHOT */, 0x400, 0,
-             0x01000000 /* NOTE_TRIGGER */, 0, 0, {}};
-    uint64_t ka[8] = {kWlId, reinterpret_cast<uint64_t>(&ev), 1, 0, 0, 0, 0, 0};
+    const auto* ev = in_guest(Event{ident, -10 /* EVFILT_USER */, 0x11 /* EV_ADD|EV_ONESHOT */, 0x400,
+                                    0, 0x01000000 /* NOTE_TRIGGER */, 0, 0, {}});
+    uint64_t ka[8] = {kWlId, reinterpret_cast<uint64_t>(ev), 1, 0, 0, 0, 0, 0};
     return kevent::kevent(ctx, 375, ka).err == 0;
   };
   if (!trigger(1)) return false;
@@ -431,6 +451,10 @@ bool test_kqueue_close_reclaims_slots_and_knotes() {
     std::memcpy(dst + 16, &data, 8);
     std::memcpy(dst + 24, &udata, 8);
   };
+  struct Buf { uint8_t b[3 * 32]; };
+  struct Time { int64_t t[2]; };
+  uint8_t* const ch = in_guest(Buf{})->b;
+  uint8_t* const evs = in_guest(Buf{})->b;
   for (int i = 0; i < 6000; ++i) {
     auto kr = kevent::kqueue_create();
     if (kr.err != 0) {
@@ -440,7 +464,7 @@ bool test_kqueue_close_reclaims_slots_and_knotes() {
       return false;
     }
     int kq = static_cast<int>(kr.v0);
-    uint8_t ch[3 * 32], evs[3 * 32]{};
+    std::memset(evs, 0, 3 * 32);
     // EV_ADD | EV_RECEIPT (0x1 | 0x40) verifies every knote registration actually succeeded.
     fill_kev(ch + 0, static_cast<uint64_t>(pfd[0]), -1 /* EVFILT_READ */, 0x41, 0, 0, 1);
     fill_kev(ch + 32, 42, -7 /* EVFILT_TIMER */, 0x41, 0, 60000, 2);
@@ -484,16 +508,17 @@ bool test_kqueue_close_reclaims_slots_and_knotes() {
     int kq;
     int err;
     uint64_t took_ms;
-  } ws[2]{{static_cast<int>(kr.v0), 0, 0}, {static_cast<int>(kr.v0), 0, 0}};
+    int64_t* ts;
+    uint8_t* ev;
+  } ws[2]{{static_cast<int>(kr.v0), 0, 0, in_guest(Time{{5, 0}})->t, in_guest(Buf{})->b},
+          {static_cast<int>(kr.v0), 0, 0, in_guest(Time{{5, 0}})->t, in_guest(Buf{})->b}};
   pthread_t wt[2];
   auto waiter_fn = [](void* arg) -> void* {
     auto* w = static_cast<WaitState*>(arg);
     ucontext_t wuc{};
     idroid::trap::Ctx wctx{&wuc, nullptr};
-    int64_t ts[2] = {5, 0};
-    uint8_t ev[32]{};
     uint64_t args[6] = {static_cast<uint64_t>(w->kq), 0, 0,
-                        reinterpret_cast<uint64_t>(ev), 1, reinterpret_cast<uint64_t>(ts)};
+                        reinterpret_cast<uint64_t>(w->ev), 1, reinterpret_cast<uint64_t>(w->ts)};
     struct timespec t0 {}, t1{};
     clock_gettime(CLOCK_MONOTONIC, &t0);
     auto r = idroid::kevent::kevent(wctx, 363, args);
@@ -519,7 +544,7 @@ bool test_kqueue_close_reclaims_slots_and_knotes() {
   auto kr2 = kevent::kqueue_create();
   if (kr2.err == 0) {
     int kq2 = static_cast<int>(kr2.v0);
-    uint8_t ch[32], ev[32]{};
+    uint8_t* const ev = in_guest(Buf{})->b;
     fill_kev(ch, 777, -10 /* EVFILT_USER */, 0x21 /* EV_ADD | EV_CLEAR */, 0x01000000 /* NOTE_TRIGGER */, 0, 0x777);
     uint64_t ka2[6] = {static_cast<uint64_t>(kq2), reinterpret_cast<uint64_t>(ch), 1, 0, 0, 0};
     if (kevent::kevent(ctx, 363, ka2).err != 0) {
@@ -529,7 +554,7 @@ bool test_kqueue_close_reclaims_slots_and_knotes() {
       return false;
     }
     for (int i = 0; i < 2; ++i) pthread_join(wt[i], nullptr);
-    int64_t zero_ts[2] = {0, 0};
+    const int64_t* zero_ts = in_guest(Time{{0, 0}})->t;
     uint64_t poll2[6] = {static_cast<uint64_t>(kq2), 0, 0, reinterpret_cast<uint64_t>(ev), 1,
                          reinterpret_cast<uint64_t>(zero_ts)};
     auto pr2 = kevent::kevent(ctx, 363, poll2);
@@ -567,7 +592,8 @@ bool test_kqueue_close_reclaims_slots_and_knotes() {
   }
   int kqA = static_cast<int>(ka_res.v0);
   int kqB = static_cast<int>(kb_res.v0);
-  uint8_t ch_m[32], ev_m[32]{};
+  uint8_t* const ch_m = in_guest(Buf{})->b;
+  uint8_t* const ev_m = in_guest(Buf{})->b;
   fill_kev(ch_m, mport, -8 /* EVFILT_MACHPORT */, 1 /* EV_ADD */, 0, 0, 0x888);
   uint64_t regA[6] = {static_cast<uint64_t>(kqA), reinterpret_cast<uint64_t>(ch_m), 1, 0, 0, 0};
   uint64_t regB[6] = {static_cast<uint64_t>(kqB), reinterpret_cast<uint64_t>(ch_m), 1, 0, 0, 0};
@@ -577,7 +603,7 @@ bool test_kqueue_close_reclaims_slots_and_knotes() {
   if (m_ok) {
     uint8_t msg[24]{};
     uint64_t sr = ipc::kernel_send(mport, 20 /* MACH_MSG_TYPE_MAKE_SEND */, msg, sizeof msg);
-    int64_t wait_ts[2] = {2, 0};
+    const int64_t* wait_ts = in_guest(Time{{2, 0}})->t;
     uint64_t pollB[6] = {static_cast<uint64_t>(kqB), 0, 0, reinterpret_cast<uint64_t>(ev_m), 1,
                          reinterpret_cast<uint64_t>(wait_ts)};
     auto rb = kevent::kevent(ctx, 363, pollB);
@@ -614,7 +640,9 @@ bool test_kqueue_close_reclaims_slots_and_knotes() {
     uint64_t count;
     uint64_t ident;
     uint64_t took_ms;
-  } rws{static_cast<int>(kc_res.v0), 0, 0, 0, 0};
+    int64_t* ts;
+    uint8_t* ev;
+  } rws{static_cast<int>(kc_res.v0), 0, 0, 0, 0, in_guest(Time{{5, 0}})->t, in_guest(Buf{})->b};
   pthread_t rwt;
   if (pthread_create(
           &rwt, nullptr,
@@ -622,17 +650,16 @@ bool test_kqueue_close_reclaims_slots_and_knotes() {
             auto* w = static_cast<ReadyWaitState*>(arg);
             ucontext_t wuc{};
             idroid::trap::Ctx wctx{&wuc, nullptr};
-            int64_t ts[2] = {5, 0};
-            uint8_t ev[32]{};
             uint64_t args[6] = {static_cast<uint64_t>(w->kq), 0, 0,
-                                reinterpret_cast<uint64_t>(ev), 1, reinterpret_cast<uint64_t>(ts)};
+                                reinterpret_cast<uint64_t>(w->ev), 1,
+                                reinterpret_cast<uint64_t>(w->ts)};
             struct timespec t0 {}, t1{};
             clock_gettime(CLOCK_MONOTONIC, &t0);
             auto r = idroid::kevent::kevent(wctx, 363, args);
             clock_gettime(CLOCK_MONOTONIC, &t1);
             w->err = r.err;
             w->count = r.v0;
-            std::memcpy(&w->ident, ev, 8);
+            std::memcpy(&w->ident, w->ev, 8);
             w->took_ms = static_cast<uint64_t>(
                 (t1.tv_sec - t0.tv_sec) * 1000ll + (t1.tv_nsec - t0.tv_nsec) / 1000000ll);
             return nullptr;
@@ -644,7 +671,7 @@ bool test_kqueue_close_reclaims_slots_and_knotes() {
     return false;
   }
   usleep(20000);
-  uint8_t ch_r[32];
+  uint8_t* const ch_r = in_guest(Buf{})->b;
   fill_kev(ch_r, rport, -8 /* EVFILT_MACHPORT */, 1 /* EV_ADD */, 0, 0, 0x999);
   uint64_t regC[6] = {static_cast<uint64_t>(rws.kq), reinterpret_cast<uint64_t>(ch_r), 1, 0, 0, 0};
   bool reg_ok = kevent::kevent(ctx, 363, regC).err == 0;
@@ -1402,6 +1429,38 @@ struct QosUpcallReport {
   for (;;) asm volatile("wfe");
 }
 
+// A helper thread of the kernel (a timer or event watcher) started by a background guest thread
+// runs at the process's niceness, and its creator keeps its own.
+bool test_helper_thread_niceness() {
+  using namespace idroid;
+  struct rlimit want_rl{40, 40};
+  (void)setrlimit(RLIMIT_NICE, &want_rl);
+  errno = 0;
+  const int base = getpriority(PRIO_PROCESS, 0);
+  if (base == -1 && errno) return true;
+  threads::qos_nice_init();
+  threads::qos_nice_apply(qos_nice::kQosBackground);
+  if (getpriority(PRIO_PROCESS, 0) != base + qos_nice::kNiceBackground) {
+    puts("workqueue: niceness not usable here, helper thread niceness not checked");
+    return true;
+  }
+  int helper = -100;
+  pthread_t t;
+  if (create_host_thread(&t, nullptr, [](void* out) -> void* {
+        *static_cast<int*>(out) = getpriority(PRIO_PROCESS, 0);
+        return nullptr;
+      }, &helper) != 0 || pthread_join(t, nullptr) != 0)
+    return false;
+  const int creator = getpriority(PRIO_PROCESS, 0);
+  if (helper != base || creator != base + qos_nice::kNiceBackground) {
+    fprintf(stderr, "helper thread nice %d (want %d), creator %d (want %d)\n", helper, base, creator,
+            base + qos_nice::kNiceBackground);
+    return false;
+  }
+  puts("workqueue: a helper thread starts at the process's niceness, its creator keeps its own");
+  return true;
+}
+
 bool test_workq_override_qos_separation() {
   using namespace idroid;
   namespace qn = idroid::qos_nice;
@@ -1475,10 +1534,10 @@ bool test_workq_override_qos_separation() {
     return false;
 
   // 2. Workloop request: utility base + UI override keeps utility in guest x4, UI for host nice.
-  Event wl_ev{1, -17 /* EVFILT_WORKLOOP */, 0x11 /* EV_ADD|EV_ONESHOT */,
-              static_cast<int32_t>(kUtilWithUiOverride), 0, 0x1 /* NOTE_WL_THREAD_REQUEST */, 0,
-              0, {}};
-  uint64_t ka[8] = {0x9999, reinterpret_cast<uint64_t>(&wl_ev), 1, 0, 0, 0, 0, 0};
+  const auto* wl_ev = in_guest(Event{1, -17 /* EVFILT_WORKLOOP */, 0x11 /* EV_ADD|EV_ONESHOT */,
+                                     static_cast<int32_t>(kUtilWithUiOverride), 0,
+                                     0x1 /* NOTE_WL_THREAD_REQUEST */, 0, 0, {}});
+  uint64_t ka[8] = {0x9999, reinterpret_cast<uint64_t>(wl_ev), 1, 0, 0, 0, 0, 0};
   if (kevent::kevent(ctx, 375, ka).err != 0 || !read_report(&rep) ||
       !check_report("workloop utility+UI override", rep, true, qn::kQosUtility,
                     qn::kQosUserInteractive, qn::kNiceUserInteractive))
@@ -1563,8 +1622,13 @@ bool test_bsdthread_create_setsched_and_policy_nice() {
   // Boost creator to UI (-4) to verify child threads never inherit creator niceness.
   threads::qos_nice_apply(qn::kQosUserInteractive);
 
-  alignas(16) static uint8_t child_stacks[3][16384];
-  alignas(16) static uint8_t child_pthreads[3][256];
+  struct Stack { uint8_t b[16384]; };
+  struct Pthread { uint8_t b[256]; };
+  uint8_t *child_stacks[3], *child_pthreads[3];
+  for (int i = 0; i < 3; ++i) {
+    child_stacks[i] = in_guest(Stack{})->b;
+    child_pthreads[i] = in_guest(Pthread{})->b;
+  }
   auto read_report = [](PthreadNiceReport* out) {
     pollfd p{events[0], POLLIN, 0};
     return poll(&p, 1, 2000) == 1 && read(events[0], out, sizeof(*out)) == sizeof(*out);
@@ -1586,7 +1650,7 @@ bool test_bsdthread_create_setsched_and_policy_nice() {
   auto spawn_pthread = [&](int idx, uint32_t flags, bool interactive, PthreadNiceReport* out) {
     uint64_t args[5] = {
         0, interactive ? 1ull : 0ull,
-        reinterpret_cast<uint64_t>(child_stacks[idx] + sizeof(child_stacks[idx])),
+        reinterpret_cast<uint64_t>(child_stacks[idx] + sizeof(Stack)),
         reinterpret_cast<uint64_t>(child_pthreads[idx]), flags,
     };
     return threads::bsdthread_create(ctx, args).err == 0 && read_report(out);
@@ -1652,6 +1716,7 @@ int main() {
   if (!run_in_fork(test_nonblocking_socket_preserves_cap)) return 1;
   if (!run_in_fork(test_failed_worker_create_cleanup)) return 1;
   if (!run_in_fork(test_constrained_wake_burst_stress)) return 1;
+  if (!run_in_fork(test_helper_thread_niceness)) return 1;
   if (!run_in_fork(test_workq_override_qos_separation)) return 1;
   if (!run_in_fork(test_bsdthread_create_setsched_and_policy_nice)) return 1;
   threads::g_reg = {0, reinterpret_cast<uint64_t>(manager), 16384, 0, 16, 8};
