@@ -59,6 +59,7 @@ class GpuHostPidfdTest(unittest.TestCase):
 #include <string>
 #include <sys/resource.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <vector>
@@ -93,7 +94,13 @@ namespace wifi { bool is_internal_fd(int) { return false; } }
 namespace path {
 constexpr size_t kMax = 4096;
 int resolutions = 0;
-int resolve(const char*, bool, char*, char*, const char*, bool) { ++resolutions; return idroid::darwin::ELOOP_; }
+const char* resolved = nullptr;  // what a path is on the host, or null for one that is refused
+int resolve(const char*, bool, char* host, char*, const char*, bool) {
+  ++resolutions;
+  if (!resolved) return idroid::darwin::ELOOP_;
+  strcpy(host, resolved);
+  return 0;
+}
 bool has_nofollow_prefix(const char*) { return false; }
 int chdir(const char* p) { return ::chdir(p); }
 const char* process_cwd() { return "."; }
@@ -117,7 +124,12 @@ void necp_duplicated(int, int) {}
 void note_exec_pipe(int) {}
 uint64_t exec_fd_gen(int) { return 0; }
 void forget_exec_fd(int, uint64_t) {}
-int spawn_open(const char*, int, unsigned) { std::abort(); }
+int refusal = EACCES;
+int spawn_open(const char* name, int flags, unsigned) {  // a host that opens /dev/null alone
+  if (!strcmp(name, "/dev/null")) return ::open(name, flags);
+  errno = refusal;
+  return -1;
+}
 Lock g_open_lock, g_pipe_exec_lock, fd_slots[256];
 std::vector<int> g_pending_opens, g_pending_pipe_dups;
 int g_collector_fd = -1, g_clock_fd = -1;
@@ -272,6 +284,45 @@ int main() {
     try { action(0, 7, O_RDONLY); }
     catch (int e) { refused = e; }
     if (!check(refused == idroid::darwin::ELOOP_, "spawn OPEN refused by the resolver fails the spawn")) return 1;
+  }
+  // So does one the host refuses, but for the console: launchd's boot tasks name it, and only root
+  // may open the host's. The child has the parent's descriptor then, or /dev/null for want of one.
+  {
+    int ends[2], refused = 0;
+    assert(pipe(ends) == 0);
+    struct stat before{}, after{}, null{};
+    assert(fstat(ends[0], &before) == 0 && stat("/dev/null", &null) == 0);
+    path::resolved = "/private/var/log/refused";
+    try { action(0, ends[0], O_RDONLY); }
+    catch (int e) { refused = e; }
+    if (!check(refused == EACCES, "spawn OPEN refused by the host fails the spawn")) return 1;
+    path::resolved = "/dev/console";
+    try {
+      action(0, ends[0], O_RDONLY);
+      if (!check(fstat(ends[0], &after) == 0 && after.st_ino == before.st_ino && after.st_dev == before.st_dev,
+                 "spawn OPEN of a console the host refuses keeps the parent's descriptor")) return 1;
+      ::close(ends[0]);
+      action(0, ends[0], O_RDONLY);
+    } catch (int) {
+      check(false, "spawn OPEN of a console the host refuses does not fail the spawn");
+      return 1;
+    }
+    if (!check(fstat(ends[0], &after) == 0 && after.st_rdev == null.st_rdev,
+               "spawn OPEN of a console the host refuses opens /dev/null where the parent has nothing")) return 1;
+    // Exec would close the parent's, and leave the child with nothing.
+    assert(fcntl(ends[1], F_SETFD, FD_CLOEXEC) == 0);
+    action(0, ends[1], O_RDWR);
+    if (!check(fstat(ends[1], &after) == 0 && after.st_rdev == null.st_rdev && fcntl(ends[1], F_GETFD) == 0,
+               "spawn OPEN of a console the host refuses opens /dev/null over a close-on-exec descriptor")) return 1;
+    // An error that is not about the host's console is the caller's.
+    trap::refusal = ENOTDIR;
+    refused = 0;
+    try { action(0, ends[1], O_RDONLY | O_DIRECTORY); }
+    catch (int e) { refused = e; }
+    if (!check(refused == ENOTDIR, "spawn OPEN of the console fails the spawn for another error")) return 1;
+    trap::refusal = EACCES;
+    ::close(ends[0]); ::close(ends[1]);
+    path::resolved = nullptr;
   }
   pid_t child = fork(); assert(child >= 0);
   if (!child) {
