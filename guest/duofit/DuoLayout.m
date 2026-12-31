@@ -428,7 +428,8 @@ static void hookedStatusBarLayoutSubviews(id self, SEL _cmd) {
 static void hookedSearchBarSetCenter(id self, SEL _cmd, CGPoint c) {
   UIView *tf = (UIView *)self;
   UIWindow *win = tf.window;
-  if (win && win.bounds.size.width > win.bounds.size.height && win.bounds.size.width >= 700.0 &&
+  if (!tf.isFirstResponder &&
+      win && win.bounds.size.width > win.bounds.size.height && win.bounds.size.width >= 700.0 &&
       innerIsShorterThanNative(NULL, NULL) && tf.superview) {
     CGFloat targetW = targetSearchBarWidth();
     CGFloat shift = (334.0 - targetW) * 0.5;
@@ -445,7 +446,8 @@ static void hookedSearchBarSetCenter(id self, SEL _cmd, CGPoint c) {
 static void hookedSearchBarSetBounds(id self, SEL _cmd, CGRect b) {
   UIView *tf = (UIView *)self;
   UIWindow *win = tf.window;
-  if (win && win.bounds.size.width > win.bounds.size.height && win.bounds.size.width >= 700.0 &&
+  if (!tf.isFirstResponder &&
+      win && win.bounds.size.width > win.bounds.size.height && win.bounds.size.width >= 700.0 &&
       innerIsShorterThanNative(NULL, NULL)) {
     CGFloat targetW = targetSearchBarWidth();
     if (b.size.width > targetW + 10.0 && b.size.height < 80.0) {
@@ -466,7 +468,8 @@ static void hookedSearchBarSetBounds(id self, SEL _cmd, CGRect b) {
 static void hookedSearchBarSetFrame(id self, SEL _cmd, CGRect f) {
   UIView *tf = (UIView *)self;
   UIWindow *win = tf.window;
-  if (win && win.bounds.size.width > win.bounds.size.height && win.bounds.size.width >= 700.0 &&
+  if (!tf.isFirstResponder &&
+      win && win.bounds.size.width > win.bounds.size.height && win.bounds.size.width >= 700.0 &&
       innerIsShorterThanNative(NULL, NULL)) {
     CGFloat targetW = targetSearchBarWidth();
     if (f.size.width > targetW + 10.0 && f.size.height < 80.0) {
@@ -599,12 +602,9 @@ static void hookedDockListLayoutSubviews(id self, SEL _cmd) {
   }
   UIView *dlv = (UIView *)self;
   UIWindow *win = dlv.window;
-  if (!win || !innerIsShorterThanNative(NULL, NULL)) return;
-  CGFloat w = win.bounds.size.width;
-  CGFloat h = win.bounds.size.height;
-  if ((w > h && w >= 700.0) || (h > w && w >= 600.0)) {
-    arrangeDockIconsInView(dlv);
-  }
+  if (!win || win.bounds.size.width <= win.bounds.size.height || win.bounds.size.width < 700.0) return;
+  if (!innerIsShorterThanNative(NULL, NULL)) return;
+  arrangeDockIconsInView(dlv);
 }
 
 static void compactDockListFrame(id rootFolderView, CGSize rootSize) {
@@ -712,56 +712,12 @@ static void hookedRootLayoutSubviews(id self, SEL _cmd) {
 
   UIView *v = (UIView *)self;
   CGRect b = v.bounds;
-  BOOL isInnerShort = innerIsShorterThanNative(NULL, NULL);
   BOOL shouldClip = (b.size.width > b.size.height && b.size.width >= 700.0 &&
-                     gConf.clipRight > 0.0 && isInnerShort);
+                     gConf.clipRight > 0.0 && innerIsShorterThanNative(NULL, NULL));
   if (!shouldClip) {
     if (objc_getAssociatedObject(sv, kScrollMaskKey)) {
       sv.layer.mask = nil;
       objc_setAssociatedObject(sv, kScrollMaskKey, nil, OBJC_ASSOCIATION_ASSIGN);
-    }
-    // Inner-screen portrait (669x778): compact the bottom dock pill to match native Duo (~313x76pt).
-    if (isInnerShort && b.size.height > b.size.width && b.size.width >= 600.0 &&
-        gConf.pdockBgLeft > 50.0) {
-      SEL dvSel = sel_registerName("dockView");
-      SEL dlSel = sel_registerName("dockListView");
-      UIView *dv = [self respondsToSelector:dvSel] ? ((id (*)(id, SEL))objc_msgSend)(self, dvSel) : nil;
-      UIView *dlv = [self respondsToSelector:dlSel] ? ((id (*)(id, SEL))objc_msgSend)(self, dlSel) : nil;
-      SEL bgSel = sel_registerName("backgroundView");
-      UIView *bg = ([dv isKindOfClass:[UIView class]] && [dv respondsToSelector:bgSel])
-          ? ((id (*)(id, SEL))objc_msgSend)(dv, bgSel) : nil;
-      CGFloat targetW = b.size.width - 2.0 * (CGFloat)gConf.pdockBgLeft;
-      CGFloat targetH = 76.0;
-      if (targetW >= 240.0 && [bg isKindOfClass:[UIView class]] && bg.superview) {
-        CGRect bf = bg.frame;
-        CGFloat cx = CGRectGetMidX(bf);
-        CGFloat bot = CGRectGetMaxY(bf);
-        CGRect nbf = CGRectMake(floor(cx - targetW * 0.5), floor(bot - targetH), targetW, targetH);
-        if (fabs(bf.origin.x - nbf.origin.x) > 0.5 || fabs(bf.size.width - nbf.size.width) > 0.5 ||
-            fabs(bf.size.height - nbf.size.height) > 0.5) {
-          bg.frame = nbf;
-        }
-        if (gConf.dockRadius > 1.0) {
-          CGFloat targetR = MIN((CGFloat)gConf.dockRadius, targetH * 0.5);
-          SEL setCR = sel_registerName("_setContinuousCornerRadius:");
-          if ([bg respondsToSelector:setCR]) {
-            ((void (*)(id, SEL, CGFloat))objc_msgSend)(bg, setCR, targetR);
-          } else {
-            bg.layer.cornerRadius = targetR;
-            bg.layer.cornerCurve = kCACornerCurveContinuous;
-          }
-        }
-        if ([dlv isKindOfClass:[UIView class]] && dlv.superview) {
-          CGRect dlTarget = [dlv.superview convertRect:bg.bounds fromView:bg];
-          if (fabs(dlv.frame.origin.x - dlTarget.origin.x) > 0.5 ||
-              fabs(dlv.frame.origin.y - dlTarget.origin.y) > 0.5 ||
-              fabs(dlv.frame.size.width - dlTarget.size.width) > 0.5 ||
-              fabs(dlv.frame.size.height - dlTarget.size.height) > 0.5) {
-            dlv.frame = dlTarget;
-          }
-          arrangeDockIconsInView(dlv);
-        }
-      }
     }
     return;
   }
