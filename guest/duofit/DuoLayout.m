@@ -474,6 +474,24 @@ static void hookedSearchBarSetFrame(id self, SEL _cmd, CGRect f) {
   }
 }
 
+static void lockNestedVerticalScrollViews(UIView *root, int depth) {
+  if (!root || depth > 5) return;
+  for (UIView *sub in root.subviews) {
+    if ([sub isKindOfClass:[UIScrollView class]]) {
+      UIScrollView *sv = (UIScrollView *)sub;
+      if (!sv.pagingEnabled && sv.bounds.size.height > 200.0) {
+        if (!sv.directionalLockEnabled) sv.directionalLockEnabled = YES;
+        if (sv.alwaysBounceHorizontal) sv.alwaysBounceHorizontal = NO;
+        CGFloat bw = sv.bounds.size.width;
+        if (bw > 100.0 && sv.contentSize.width > bw + 0.5 && sv.contentSize.width < bw + 120.0) {
+          sv.contentSize = CGSizeMake(bw, sv.contentSize.height);
+        }
+      }
+    }
+    lockNestedVerticalScrollViews(sub, depth + 1);
+  }
+}
+
 static void hookedLibSearchViewDidLayoutSubviews(id self, SEL _cmd) {
   if (gOrigLibSearchLayout) {
     ((void (*)(id, SEL))gOrigLibSearchLayout)(self, _cmd);
@@ -483,6 +501,7 @@ static void hookedLibSearchViewDidLayoutSubviews(id self, SEL _cmd) {
   UIWindow *win = v.window;
   if (!win || win.bounds.size.width <= win.bounds.size.height || win.bounds.size.width < 700.0) return;
   if (!innerIsShorterThanNative(NULL, NULL)) return;
+  lockNestedVerticalScrollViews(v, 0);
   SEL sbSel = sel_registerName("searchBar");
   if (![self respondsToSelector:sbSel]) return;
   UIView *sb = ((id (*)(id, SEL))objc_msgSend)(self, sbSel);
@@ -682,6 +701,8 @@ static void hookedRootLayoutSubviews(id self, SEL _cmd) {
   }
 
   unclipIconListViews(self);
+  if (!sv.directionalLockEnabled) sv.directionalLockEnabled = YES;
+  lockNestedVerticalScrollViews(sv, 0);
   compactDockListFrame(self, b.size);
   centerPageControl(self, b.size);
 
