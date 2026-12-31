@@ -801,8 +801,8 @@ int guest_env(const char* gpath, const char** out) {
   }
   // Only SpringBoard draws the shared status bar and the Home Screen. The library keeps the
   // stock choice where there is one, and is told where the panel has its camera hole. Respect
-  // developer overrides.
-  if (identity::phone() &&
+  // developer overrides. Duo uses idroid-duo-layout.dylib below instead.
+  if (identity::phone() && identity::get().panel2_width == 0 &&
       !strcmp(gpath, "/System/Library/CoreServices/SpringBoard.app/SpringBoard")) {
     for (int i = 0; i < n; ++i)
       if (std::string_view(out[i]).starts_with("DYLD_INSERT_LIBRARIES=")) return n;
