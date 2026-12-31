@@ -92,14 +92,12 @@ static IMP gOrigRootLayoutSubviews = NULL;
 static IMP gOrigFolderScrollDidScroll = NULL;
 static IMP gOrigDockViewLayoutSubviews = NULL;
 static IMP gOrigDockListLayoutSubviews = NULL;
-static IMP gOrigBackdropLayoutSubviews = NULL;
 static IMP gOrigLibSearchLayout = NULL;
 static IMP gOrigSearchBarSetFrame = NULL;
 static IMP gOrigSearchBarSetBounds = NULL;
 static IMP gOrigSearchBarSetCenter = NULL;
 static IMP gOrigStatusBarLayoutSubviews = NULL;
 static IMP gOrigClassicModeFromSupportedTypes = NULL;
-static BOOL gLibSearchActive = NO;
 static const void *kAdjustedKey = &kAdjustedKey;
 static const void *kWidgetLoggedKey = &kWidgetLoggedKey;
 static const void *kScrollMaskKey = &kScrollMaskKey;
@@ -296,10 +294,10 @@ static void syncScrollMask(UIScrollView *sv, CGFloat fallbackWidth) {
   if (maxX > 100.0) {
     CGFloat distToEnd = maxX - sb.origin.x;
     CGFloat fadeSpan = screenW * 0.45;
-    if (distToEnd <= 40.0) {
+    if (distToEnd <= 20.0) {
       clip = 0.0;
     } else if (distToEnd < fadeSpan) {
-      clip = clip * ((distToEnd - 40.0) / (fadeSpan - 40.0));
+      clip = clip * ((distToEnd - 20.0) / (fadeSpan - 20.0));
     }
   }
   CGFloat visW = screenW - clip;
@@ -440,7 +438,7 @@ static BOOL viewHasFirstResponder(UIView *v) {
 static void hookedSearchBarSetCenter(id self, SEL _cmd, CGPoint c) {
   UIView *tf = (UIView *)self;
   UIWindow *win = tf.window;
-  if (!gLibSearchActive && !viewHasFirstResponder(tf) &&
+  if (!viewHasFirstResponder(tf) &&
       win && win.bounds.size.width > win.bounds.size.height && win.bounds.size.width >= 700.0 &&
       innerIsShorterThanNative(NULL, NULL) && tf.superview) {
     CGFloat targetW = targetSearchBarWidth();
@@ -458,7 +456,7 @@ static void hookedSearchBarSetCenter(id self, SEL _cmd, CGPoint c) {
 static void hookedSearchBarSetBounds(id self, SEL _cmd, CGRect b) {
   UIView *tf = (UIView *)self;
   UIWindow *win = tf.window;
-  if (!gLibSearchActive && !viewHasFirstResponder(tf) &&
+  if (!viewHasFirstResponder(tf) &&
       win && win.bounds.size.width > win.bounds.size.height && win.bounds.size.width >= 700.0 &&
       innerIsShorterThanNative(NULL, NULL)) {
     CGFloat targetW = targetSearchBarWidth();
@@ -480,7 +478,7 @@ static void hookedSearchBarSetBounds(id self, SEL _cmd, CGRect b) {
 static void hookedSearchBarSetFrame(id self, SEL _cmd, CGRect f) {
   UIView *tf = (UIView *)self;
   UIWindow *win = tf.window;
-  if (!gLibSearchActive && !viewHasFirstResponder(tf) &&
+  if (!viewHasFirstResponder(tf) &&
       win && win.bounds.size.width > win.bounds.size.height && win.bounds.size.width >= 700.0 &&
       innerIsShorterThanNative(NULL, NULL)) {
     CGFloat targetW = targetSearchBarWidth();
@@ -509,7 +507,6 @@ static void hookedLibSearchViewDidLayoutSubviews(id self, SEL _cmd) {
   BOOL isAct = ([self respondsToSelector:activeSel] &&
                 ((BOOL (*)(id, SEL))objc_msgSend)(self, activeSel));
   if (!isAct) isAct = viewHasFirstResponder(v);
-  gLibSearchActive = isAct;
   if (isAct) return;
   SEL sbSel = sel_registerName("searchBar");
   if (![self respondsToSelector:sbSel]) return;
@@ -534,34 +531,6 @@ static void hookedLibSearchViewDidLayoutSubviews(id self, SEL _cmd) {
   }
 }
 
-static void syncAppLibraryDockAndBackdrop(id folderView, UIScrollView *sv) {
-  UIWindow *win = sv.window;
-  if (!win || win.bounds.size.width <= win.bounds.size.height || win.bounds.size.width < 700.0) return;
-  CGFloat maxX = sv.contentSize.width - sv.bounds.size.width;
-  if (maxX <= 100.0) return;
-  CGFloat distToEnd = maxX - sv.bounds.origin.x;
-  CGFloat fadeSpan = win.bounds.size.width * 0.45;
-  CGFloat progress = 0.0;
-  if (distToEnd <= 40.0) progress = 1.0;
-  else if (distToEnd < fadeSpan) progress = 1.0 - (distToEnd - 40.0) / (fadeSpan - 40.0);
-
-  static BOOL gDimmedDock = NO;
-  SEL dvSel = sel_registerName("dockView");
-  UIView *dv = [folderView respondsToSelector:dvSel] ? ((id (*)(id, SEL))objc_msgSend)(folderView, dvSel) : nil;
-  if ([dv isKindOfClass:[UIView class]]) {
-    if (progress > 0.01) {
-      // Gently dim dock to subtle translucent state on App Library (rather than vanishing completely).
-      CGFloat targetAlpha = 1.0 - progress * 0.72;
-      if (targetAlpha < 0.28) targetAlpha = 0.28;
-      if (fabs(dv.alpha - targetAlpha) > 0.01) dv.alpha = targetAlpha;
-      gDimmedDock = YES;
-    } else if (gDimmedDock) {
-      if (dv.alpha < 0.99) dv.alpha = 1.0;
-      gDimmedDock = NO;
-    }
-  }
-}
-
 static void hookedFolderScrollViewDidScroll(id self, SEL _cmd, id scrollView) {
   if (gOrigFolderScrollDidScroll) {
     ((void (*)(id, SEL, id))gOrigFolderScrollDidScroll)(self, _cmd, scrollView);
@@ -570,7 +539,6 @@ static void hookedFolderScrollViewDidScroll(id self, SEL _cmd, id scrollView) {
   UIScrollView *sv = (UIScrollView *)scrollView;
   if (objc_getAssociatedObject(sv, kScrollMaskKey)) {
     syncScrollMask(sv, sv.bounds.size.width);
-    syncAppLibraryDockAndBackdrop(self, sv);
     centerPageControl(self, sv.bounds.size);
   } else if (sv.window && sv.window.bounds.size.width > sv.window.bounds.size.height &&
              sv.window.bounds.size.width >= 700.0) {
@@ -609,39 +577,6 @@ static NSUInteger arrangeDockIconsInView(UIView *dlv) {
   return n;
 }
 
-static void hookedBackdropLayoutSubviews(id self, SEL _cmd) {
-  if (gOrigBackdropLayoutSubviews) {
-    ((void (*)(id, SEL))gOrigBackdropLayoutSubviews)(self, _cmd);
-  }
-  if (gLibSearchActive) return;
-  UIView *v = (UIView *)self;
-  UIWindow *win = v.window;
-  if (!win || win.bounds.size.width <= win.bounds.size.height || win.bounds.size.width < 700.0) return;
-  if (!innerIsShorterThanNative(NULL, NULL)) return;
-  // Only widen the App Library page backdrop inside SBIconScrollView; never touch the
-  // active-search backdrop inside SBFTouchPassThroughView (which dismisses keyboard on change).
-  Class iconScrollCls = objc_lookUpClass("SBIconScrollView");
-  if (!iconScrollCls || ![v.superview isKindOfClass:iconScrollCls]) return;
-  CGRect inWin = [win convertRect:v.bounds fromView:v];
-  CGFloat rightEdge = CGRectGetMaxX(inWin);
-  CGFloat winW = win.bounds.size.width;
-  if (inWin.size.height >= win.bounds.size.height - 20.0 &&
-      rightEdge >= winW - 140.0 && rightEdge < winW - 1.0) {
-    // Keep SBSearchBackdropView's own bounds/center untouched so search transitions and
-    // keyboard presentation stay native; only widen its inner MTMaterialView child to cover the right 39pt.
-    if (v.clipsToBounds) v.clipsToBounds = NO;
-    CGFloat deficit = (winW + 30.0) - rightEdge;
-    CGRect b = v.bounds;
-    CGFloat wantW = b.size.width + deficit;
-    for (UIView *sub in v.subviews) {
-      if (sub.bounds.size.height >= b.size.height - 10.0 &&
-          fabs(sub.frame.size.width - wantW) > 1.0) {
-        sub.frame = CGRectMake(b.origin.x, b.origin.y, wantW, b.size.height);
-      }
-    }
-  }
-}
-
 static void hookedDockViewLayoutSubviews(id self, SEL _cmd) {
   if (gOrigDockViewLayoutSubviews) {
     ((void (*)(id, SEL))gOrigDockViewLayoutSubviews)(self, _cmd);
@@ -659,6 +594,7 @@ static void hookedDockViewLayoutSubviews(id self, SEL _cmd) {
   // Inner-screen landscape (778x669): enforce the exact 68x272pt pill frame AFTER SBDockView
   // lays itself out, so all 4 icons appear centered immediately on boot without needing a swipe.
   if (ww > wh && ww >= 700.0) {
+    if ([bg isKindOfClass:[UIView class]] && (bg.hidden || bg.alpha < 0.05)) return;
     if ([dlv isKindOfClass:[UIView class]] && dlv.superview) {
       CGFloat pillX = ww - (CGFloat)gConf.dockWidth + (CGFloat)gConf.dockBgTop;
       CGFloat pillW = (CGFloat)gConf.dockWidth - (CGFloat)gConf.dockBgTop - (CGFloat)gConf.dockBgBottom;
@@ -668,7 +604,12 @@ static void hookedDockViewLayoutSubviews(id self, SEL _cmd) {
         CGRect pillInWin = CGRectMake(pillX, pillY, pillW, pillH);
         CGRect pillInSup = [dlv.superview convertRect:pillInWin fromView:win];
         if (pillInSup.size.width > 20.0 && pillInSup.size.height > 20.0) {
-          dlv.frame = pillInSup;
+          if (fabs(dlv.frame.origin.x - pillInSup.origin.x) > 0.5 ||
+              fabs(dlv.frame.origin.y - pillInSup.origin.y) > 0.5 ||
+              fabs(dlv.frame.size.width - pillInSup.size.width) > 0.5 ||
+              fabs(dlv.frame.size.height - pillInSup.size.height) > 0.5) {
+            dlv.frame = pillInSup;
+          }
           arrangeDockIconsInView(dlv);
         }
       }
@@ -909,7 +850,6 @@ static void hookedRootLayoutSubviews(id self, SEL _cmd) {
         gConf.clipRight, svW, svW - gConf.clipRight]);
   }
   syncScrollMask(sv, svW);
-  syncAppLibraryDockAndBackdrop(self, sv);
 }
 
 static void adjustRootVisualConfig(id cfg, NSString *tag) {
@@ -1139,8 +1079,6 @@ __attribute__((constructor)) static void installDuoLayout(void) {
       "scrollViewDidScroll:", (IMP)hookedFolderScrollViewDidScroll, &gOrigFolderScrollDidScroll, NULL);
   hookMethodSafe(objc_lookUpClass("SBDockView"),
       "layoutSubviews", (IMP)hookedDockViewLayoutSubviews, &gOrigDockViewLayoutSubviews, NULL);
-  hookMethodSafe(objc_lookUpClass("SBSearchBackdropView"),
-      "layoutSubviews", (IMP)hookedBackdropLayoutSubviews, &gOrigBackdropLayoutSubviews, NULL);
   hookMethodSafe(objc_lookUpClass("SBDockIconListView"),
       "layoutSubviews", (IMP)hookedDockListLayoutSubviews, &gOrigDockListLayoutSubviews, NULL);
   hookMethodSafe(objc_lookUpClass("SBHLibrarySearchController"),
