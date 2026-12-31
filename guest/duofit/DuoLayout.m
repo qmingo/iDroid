@@ -78,7 +78,7 @@ static DuoLayoutConf gConf = {
   .dockListBottom = 16.0,
   .dockListRight = 0.0,
   .dockListH = 272.0,
-  .dockRadius = 34.0,
+  .dockRadius = 24.0,
   .clipRight = 90.0,
 };
 
@@ -330,8 +330,8 @@ static void centerPageControl(id folderView, CGSize rootSize) {
 }
 
 static CGFloat targetSearchBarWidth(void) {
-  CGFloat w = floor(316.0 * gConf.widgetScale);
-  return (w >= 210.0 && w <= 310.0) ? w : 259.0;
+  CGFloat w = floor(328.0 * gConf.widgetScale);
+  return (w >= 210.0 && w <= 310.0) ? w : 269.0;
 }
 
 // Equivalent to upstream #4460 (fullScreenApps in tools/fwprep/cache.go) for iPhone Duo:
@@ -599,8 +599,11 @@ static void compactDockListFrame(id rootFolderView, CGSize rootSize) {
 
   // Track the dock background view's live geometry so dock icons move together with the pill
   // when SpringBoard slides the dock partially off-screen (e.g. on the App Library page).
+  // Note: dockView may be rotated 90 degrees so bg.bounds can be ~397x68 (landscape) or 68x397.
   CGRect pillInSup = CGRectZero;
-  if (bg && bg.window && bg.bounds.size.width > 30.0 && bg.bounds.size.height > 150.0) {
+  CGFloat bgMin = bg ? MIN(bg.bounds.size.width, bg.bounds.size.height) : 0.0;
+  CGFloat bgMax = bg ? MAX(bg.bounds.size.width, bg.bounds.size.height) : 0.0;
+  if (bg && bg.window && bgMin > 30.0 && bgMax > 150.0) {
     pillInSup = [dlv.superview convertRect:bg.bounds fromView:bg];
   } else {
     CGFloat pillX = rootSize.width - (CGFloat)gConf.dockWidth + (CGFloat)gConf.dockBgTop;
@@ -750,37 +753,6 @@ static void adjustRootVisualConfig(id cfg, NSString *tag) {
           adj.top, adj.left, adj.bottom, adj.right]);
     }
   }
-
-  // Scale the 3x3 mini-icon grid inside folder icons proportionally with iconScale so mini-icons
-  // keep native padding inside the scaled folder frame.
-  SEL fvSel = sel_registerName("folderIconVisualConfiguration");
-  if (gConf.iconScale > 0.4 && gConf.iconScale < 1.2 && [cfg respondsToSelector:fvSel]) {
-    id fv = ((id (*)(id, SEL))objc_msgSend)(cfg, fvSel);
-    if (fv) {
-      const char *pairs[2][2] = {
-        {"gridCellSize", "setGridCellSize:"},
-        {"gridCellSpacing", "setGridCellSpacing:"},
-      };
-      for (int i = 0; i < 2; ++i) {
-        SEL gs = sel_registerName(pairs[i][0]);
-        SEL ss = sel_registerName(pairs[i][1]);
-        if ([fv respondsToSelector:gs] && [fv respondsToSelector:ss]) {
-          Method gm = class_getInstanceMethod(object_getClass(fv), gs);
-          const char *enc = gm ? method_getTypeEncoding(gm) : NULL;
-          if (enc && strstr(enc, "dd")) {
-            CGSize orig = ((CGSize (*)(id, SEL))objc_msgSend)(fv, gs);
-            if (orig.width > 0 && orig.height > 0) {
-              CGSize adj = CGSizeMake(floor(orig.width * gConf.iconScale * 2.0) * 0.5,
-                                      floor(orig.height * gConf.iconScale * 2.0) * 0.5);
-              ((void (*)(id, SEL, CGSize))objc_msgSend)(fv, ss, adj);
-              duoLog([NSString stringWithFormat:@"  -> %@.fv %s %.1fx%.1f -> %.1fx%.1f",
-                  tag, pairs[i][0], orig.width, orig.height, adj.width, adj.height]);
-            }
-          }
-        }
-      }
-    }
-  }
 }
 
 static id hookedLayoutForIconLocation(id self, SEL _cmd, id location) {
@@ -808,6 +780,38 @@ static id hookedLayoutForIconLocation(id self, SEL _cmd, id location) {
   SEL setLInsSel = sel_registerName("setLandscapeLayoutInsets:");
   SEL setPInsSel = sel_registerName("setPortraitLayoutInsets:");
   NSString *locStr = [location isKindOfClass:[NSString class]] ? (NSString *)location : @"";
+
+  // Scale the 3x3 mini-icon grid inside folder icons across all locations (Root, Folder, Dock)
+  // so mini-icons keep native ~7.5-8pt padding inside the scaled 51pt folder frame.
+  SEL fvSel = sel_registerName("folderIconVisualConfiguration");
+  if (gConf.iconScale > 0.4 && gConf.iconScale < 1.2 && [cfg respondsToSelector:fvSel]) {
+    id fv = ((id (*)(id, SEL))objc_msgSend)(cfg, fvSel);
+    if (fv) {
+      const char *pairs[2][2] = {
+        {"gridCellSize", "setGridCellSize:"},
+        {"gridCellSpacing", "setGridCellSpacing:"},
+      };
+      const double scales[2] = {gConf.iconScale * 0.90, gConf.iconScale};
+      for (int i = 0; i < 2; ++i) {
+        SEL gs = sel_registerName(pairs[i][0]);
+        SEL ss = sel_registerName(pairs[i][1]);
+        if ([fv respondsToSelector:gs] && [fv respondsToSelector:ss]) {
+          Method gm = class_getInstanceMethod(object_getClass(fv), gs);
+          const char *enc = gm ? method_getTypeEncoding(gm) : NULL;
+          if (enc && strstr(enc, "dd")) {
+            CGSize orig = ((CGSize (*)(id, SEL))objc_msgSend)(fv, gs);
+            if (orig.width > 0 && orig.height > 0) {
+              CGSize adj = CGSizeMake(floor(orig.width * scales[i] * 2.0) * 0.5,
+                                      floor(orig.height * scales[i] * 2.0) * 0.5);
+              ((void (*)(id, SEL, CGSize))objc_msgSend)(fv, ss, adj);
+              duoLog([NSString stringWithFormat:@"  -> %@.fv %s %.1fx%.1f -> %.1fx%.1f",
+                  locStr, pairs[i][0], orig.width, orig.height, adj.width, adj.height]);
+            }
+          }
+        }
+      }
+    }
+  }
 
   if ([locStr isEqualToString:@"SBIconLocationRoot"] ||
       [locStr isEqualToString:@"SBIconLocationRootWithWidgets"]) {
