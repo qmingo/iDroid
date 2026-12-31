@@ -186,11 +186,6 @@ enum Device {
         return this == PHONE || this == DUO;
     }
 
-    /** Whether the device is an iPhone: the phone's own controls (quick actions, picture in picture). */
-    boolean iphone() {
-        return this == PHONE;
-    }
-
     /** Whether the device runs tvOS, as an Apple TV and a HomeView do. */
     boolean tvos() {
         return this == TV || this == HOMEVIEW;
