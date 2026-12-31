@@ -90,7 +90,6 @@ static IMP gOrigGridInfoForClassOrient = NULL;
 static IMP gOrigGridInfoForClass = NULL;
 static IMP gOrigRootLayoutSubviews = NULL;
 static IMP gOrigFolderScrollDidScroll = NULL;
-static IMP gOrigIconScrollSetContentOffset = NULL;
 static IMP gOrigDockViewLayoutSubviews = NULL;
 static IMP gOrigDockListLayoutSubviews = NULL;
 static IMP gOrigBackdropLayoutSubviews = NULL;
@@ -572,40 +571,6 @@ static void hookedLibSearchViewDidLayoutSubviews(id self, SEL _cmd) {
   }
 }
 
-static void hookedIconScrollSetContentOffset(id self, SEL _cmd, CGPoint offset) {
-  UIScrollView *sv = (UIScrollView *)self;
-  UIWindow *win = sv.window;
-  if (win && win.bounds.size.width > win.bounds.size.height && win.bounds.size.width >= 700.0 &&
-      !gLibSearchActive && innerIsShorterThanNative(NULL, NULL)) {
-    if (objc_getAssociatedObject(sv, kScrollMaskKey)) {
-      CGFloat maxX = sv.contentSize.width - sv.bounds.size.width;
-      CGFloat curX = sv.contentOffset.x;
-      if (maxX > 100.0 && fabs(curX - maxX) < 4.0 &&
-          !sv.tracking && !sv.dragging &&
-          offset.x < maxX - 10.0 && offset.x > maxX - 260.0) {
-        static int loggedJump = 0;
-        if (loggedJump < 5) {
-          loggedJump++;
-          duoLog([NSString stringWithFormat:@"  -> blocked rootScroll X jump %.1f -> %.1f (maxX=%.1f)",
-              curX, offset.x, maxX]);
-        }
-        offset.x = curX;
-      }
-    } else if (!sv.pagingEnabled && sv.bounds.size.height > 200.0 && fabs(offset.x) > 0.5) {
-      static int loggedVert = 0;
-      if (loggedVert < 5) {
-        loggedVert++;
-        duoLog([NSString stringWithFormat:@"  -> clamped vertScroll %@ X %.1f -> 0 (w=%.1f cw=%.1f)",
-            NSStringFromClass([sv class]), offset.x, sv.bounds.size.width, sv.contentSize.width]);
-      }
-      offset.x = 0.0;
-    }
-  }
-  if (gOrigIconScrollSetContentOffset) {
-    ((void (*)(id, SEL, CGPoint))gOrigIconScrollSetContentOffset)(self, _cmd, offset);
-  }
-}
-
 static void syncAppLibraryDockAndBackdrop(id folderView, UIScrollView *sv) {
   UIWindow *win = sv.window;
   if (!win || win.bounds.size.width <= win.bounds.size.height || win.bounds.size.width < 700.0) return;
@@ -630,22 +595,6 @@ static void syncAppLibraryDockAndBackdrop(id folderView, UIScrollView *sv) {
     } else if (gDimmedDock) {
       if (dv.alpha < 0.99) dv.alpha = 1.0;
       gDimmedDock = NO;
-    }
-  }
-
-  if (progress > 0.5 && !gLibSearchActive) {
-    Class iconScrollCls = objc_lookUpClass("SBIconScrollView");
-    for (UIView *sub in sv.subviews) {
-      if (iconScrollCls && [NSStringFromClass([sub class]) isEqualToString:@"SBSearchBackdropView"]) {
-        CGRect inWin = [win convertRect:sub.bounds fromView:sub];
-        CGFloat rightEdge = CGRectGetMaxX(inWin);
-        if (rightEdge >= win.bounds.size.width - 140.0 && rightEdge < win.bounds.size.width - 1.0) {
-          CGFloat deficit = (win.bounds.size.width + 24.0) - rightEdge;
-          CGRect b = sub.bounds;
-          sub.bounds = CGRectMake(b.origin.x, b.origin.y, b.size.width + deficit, b.size.height);
-          sub.center = CGPointMake(sub.center.x + deficit * 0.5, sub.center.y);
-        }
-      }
     }
   }
 }
@@ -715,14 +664,16 @@ static void hookedBackdropLayoutSubviews(id self, SEL _cmd) {
   CGFloat winW = win.bounds.size.width;
   if (inWin.size.height >= win.bounds.size.height - 20.0 &&
       rightEdge >= winW - 140.0 && rightEdge < winW - 1.0) {
-    CGFloat deficit = (winW + 24.0) - rightEdge;
+    // Keep SBSearchBackdropView's own bounds/center untouched so search transitions and
+    // keyboard presentation stay native; only widen its inner MTMaterialView child to cover the right 39pt.
+    if (v.clipsToBounds) v.clipsToBounds = NO;
+    CGFloat deficit = (winW + 30.0) - rightEdge;
     CGRect b = v.bounds;
-    v.bounds = CGRectMake(b.origin.x, b.origin.y, b.size.width + deficit, b.size.height);
-    v.center = CGPointMake(v.center.x + deficit * 0.5, v.center.y);
+    CGFloat wantW = b.size.width + deficit;
     for (UIView *sub in v.subviews) {
       if (sub.bounds.size.height >= b.size.height - 10.0 &&
-          fabs(sub.frame.size.width - v.bounds.size.width) > 1.0) {
-        sub.frame = v.bounds;
+          fabs(sub.frame.size.width - wantW) > 1.0) {
+        sub.frame = CGRectMake(b.origin.x, b.origin.y, wantW, b.size.height);
       }
     }
   }
@@ -1225,8 +1176,6 @@ __attribute__((constructor)) static void installDuoLayout(void) {
       "layoutSubviews", (IMP)hookedRootLayoutSubviews, &gOrigRootLayoutSubviews, NULL);
   hookMethodSafe(objc_lookUpClass("SBFolderView"),
       "scrollViewDidScroll:", (IMP)hookedFolderScrollViewDidScroll, &gOrigFolderScrollDidScroll, NULL);
-  hookMethodSafe(objc_lookUpClass("SBIconScrollView"),
-      "setContentOffset:", (IMP)hookedIconScrollSetContentOffset, &gOrigIconScrollSetContentOffset, NULL);
   hookMethodSafe(objc_lookUpClass("SBDockView"),
       "layoutSubviews", (IMP)hookedDockViewLayoutSubviews, &gOrigDockViewLayoutSubviews, NULL);
   hookMethodSafe(objc_lookUpClass("SBSearchBackdropView"),
