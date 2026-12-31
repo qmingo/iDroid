@@ -91,6 +91,7 @@ static IMP gOrigGridInfoForClass = NULL;
 static IMP gOrigRootLayoutSubviews = NULL;
 static IMP gOrigFolderScrollDidScroll = NULL;
 static IMP gOrigIconScrollSetContentOffset = NULL;
+static IMP gOrigDockViewLayoutSubviews = NULL;
 static IMP gOrigDockListLayoutSubviews = NULL;
 static IMP gOrigLibSearchLayout = NULL;
 static IMP gOrigSearchBarSetFrame = NULL;
@@ -631,6 +632,57 @@ static NSUInteger arrangeDockIconsInView(UIView *dlv) {
   return n;
 }
 
+static void hookedDockViewLayoutSubviews(id self, SEL _cmd) {
+  if (gOrigDockViewLayoutSubviews) {
+    ((void (*)(id, SEL))gOrigDockViewLayoutSubviews)(self, _cmd);
+  }
+  UIView *dv = (UIView *)self;
+  UIWindow *win = dv.window;
+  if (!win || !innerIsShorterThanNative(NULL, NULL)) return;
+  CGFloat ww = win.bounds.size.width;
+  CGFloat wh = win.bounds.size.height;
+  // Inner-screen portrait (669x778): run AFTER SBDockView finishes its own layout so our
+  // compact native-Duo pill (313x76pt) is not overwritten back to ~400x68pt.
+  if (!(wh > ww && ww >= 600.0 && gConf.pdockBgLeft > 50.0)) return;
+  SEL bgSel = sel_registerName("backgroundView");
+  SEL dlSel = sel_registerName("dockListView");
+  UIView *bg = [dv respondsToSelector:bgSel] ? ((id (*)(id, SEL))objc_msgSend)(dv, bgSel) : nil;
+  UIView *dlv = [dv respondsToSelector:dlSel] ? ((id (*)(id, SEL))objc_msgSend)(dv, dlSel) : nil;
+  CGFloat targetW = ww - 2.0 * (CGFloat)gConf.pdockBgLeft;
+  CGFloat targetH = 76.0;
+  if (targetW < 240.0 || targetW > 380.0 || ![bg isKindOfClass:[UIView class]]) return;
+  CGRect bf = bg.frame;
+  if (bf.size.width < 100.0) return;
+  CGFloat cx = CGRectGetMidX(bf);
+  CGFloat bot = CGRectGetMaxY(bf);
+  CGRect nbf = CGRectMake(floor(cx - targetW * 0.5), floor(bot - targetH), targetW, targetH);
+  bg.frame = nbf;
+  if (gConf.dockRadius > 1.0) {
+    CGFloat targetR = MIN((CGFloat)gConf.dockRadius, targetH * 0.5);
+    SEL setCR = sel_registerName("_setContinuousCornerRadius:");
+    if ([bg respondsToSelector:setCR]) {
+      ((void (*)(id, SEL, CGFloat))objc_msgSend)(bg, setCR, targetR);
+    } else {
+      bg.layer.cornerRadius = targetR;
+      bg.layer.cornerCurve = kCACornerCurveContinuous;
+    }
+  }
+  if ([dlv isKindOfClass:[UIView class]] && dlv.superview) {
+    CGRect dlTarget = (dlv.superview == bg.superview)
+        ? nbf
+        : [dlv.superview convertRect:nbf fromView:bg.superview];
+    dlv.frame = dlTarget;
+    arrangeDockIconsInView(dlv);
+  }
+  static BOOL loggedPDock = NO;
+  if (!loggedPDock) {
+    loggedPDock = YES;
+    duoLog([NSString stringWithFormat:@"  -> portrait SBDockView bg=(%.1f,%.1f,%.1f,%.1f) -> (%.1f,%.1f,%.1f,%.1f)",
+        bf.origin.x, bf.origin.y, bf.size.width, bf.size.height,
+        nbf.origin.x, nbf.origin.y, nbf.size.width, nbf.size.height]);
+  }
+}
+
 static void hookedDockListLayoutSubviews(id self, SEL _cmd) {
   if (gOrigDockListLayoutSubviews) {
     ((void (*)(id, SEL))gOrigDockListLayoutSubviews)(self, _cmd);
@@ -1065,6 +1117,8 @@ __attribute__((constructor)) static void installDuoLayout(void) {
       "scrollViewDidScroll:", (IMP)hookedFolderScrollViewDidScroll, &gOrigFolderScrollDidScroll, NULL);
   hookMethodSafe(objc_lookUpClass("SBIconScrollView"),
       "setContentOffset:", (IMP)hookedIconScrollSetContentOffset, &gOrigIconScrollSetContentOffset, NULL);
+  hookMethodSafe(objc_lookUpClass("SBDockView"),
+      "layoutSubviews", (IMP)hookedDockViewLayoutSubviews, &gOrigDockViewLayoutSubviews, NULL);
   hookMethodSafe(objc_lookUpClass("SBDockIconListView"),
       "layoutSubviews", (IMP)hookedDockListLayoutSubviews, &gOrigDockListLayoutSubviews, NULL);
   hookMethodSafe(objc_lookUpClass("SBHLibrarySearchController"),
