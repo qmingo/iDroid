@@ -331,7 +331,7 @@ func islandCSSC(dir string) error {
 				if m.initp&4 == 0 {
 					continue
 				}
-				eachCodeSection(b, m, func(from, size uint64) {
+				eachIslandCodeSection(b, m, func(from, size uint64) {
 					for off := from; off+4 <= from+size; off += 4 {
 						w := le.Uint32(b[off:])
 						if csscKind(w) == "" {
@@ -407,10 +407,10 @@ func islandCSSC(dir string) error {
 	return writeFileAtomic(filepath.Join(dir, islandFile), out)
 }
 
-// eachCodeSection calls fn with the file offset and size of each instruction section of the
+// eachIslandCodeSection calls fn with the file offset and size of each instruction section of the
 // images whose header is in the executable mapping m, as rewriteCode looks at them (not
 // corecrypto's, which checks itself).
-func eachCodeSection(b []byte, m mapping, fn func(from, size uint64)) {
+func eachIslandCodeSection(b []byte, m mapping, fn func(from, size uint64)) {
 	end := m.foff + m.size
 	for h := m.foff; h+32 <= end; h += 0x1000 {
 		if le.Uint32(b[h:]) != machMagic64 || le.Uint32(b[h+4:]) != cpuTypeArm64 {
