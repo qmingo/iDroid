@@ -101,6 +101,7 @@ static IMP gOrigStatusBarLayoutSubviews = NULL;
 static IMP gOrigClassicModeFromSupportedTypes = NULL;
 static IMP gOrigAppSupportsVerticalBars = NULL;
 static BOOL gLibSearchActive = NO;
+static __weak UIView *gLastRootDockView = nil;
 static const void *kAdjustedKey = &kAdjustedKey;
 static const void *kWidgetLoggedKey = &kWidgetLoggedKey;
 static const void *kScrollMaskKey = &kScrollMaskKey;
@@ -542,15 +543,40 @@ static void hookedLibSearchViewDidLayoutSubviews(id self, SEL _cmd) {
   BOOL isAct = ([self respondsToSelector:activeSel] &&
                 ((BOOL (*)(id, SEL))objc_msgSend)(self, activeSel));
   if (!isAct) isAct = viewHasFirstResponder(v);
+  BOOL wasAct = gLibSearchActive;
   gLibSearchActive = isAct;
-  if (isAct) return;
+  UIView *rdv = gLastRootDockView;
+  if (rdv) {
+    if (isAct && rdv.alpha > 0.01) {
+      rdv.alpha = 0.0;
+    } else if (!isAct && wasAct && rdv.alpha < 0.05) {
+      rdv.alpha = 0.28;
+    }
+  }
   SEL sbSel = sel_registerName("searchBar");
   if (![self respondsToSelector:sbSel]) return;
   UIView *sb = ((id (*)(id, SEL))objc_msgSend)(self, sbSel);
   if (![sb isKindOfClass:[UIView class]]) return;
 
-  CGFloat targetW = targetSearchBarWidth();
   Class tfCls = objc_lookUpClass("SBHSearchTextField");
+  if (isAct) {
+    // Active A-Z search: align the search field's leading edge with the A-Z app icons (~347 pt)
+    // while keeping its trailing edge fixed so spacing to the "X" cancel button stays untouched.
+    for (UIView *sub in sb.subviews) {
+      if (tfCls && ![sub isKindOfClass:tfCls]) continue;
+      CGRect sf = sub.frame;
+      if (sf.size.width < 120.0 || sf.size.height > 80.0) continue;
+      CGRect inWin = [win convertRect:sf fromView:sb];
+      CGFloat targetLeft = 347.0;
+      CGFloat shift = targetLeft - inWin.origin.x;
+      if (shift > 1.5 && shift < 120.0 && sf.size.width - shift >= 160.0) {
+        sub.frame = CGRectMake(sf.origin.x + shift, sf.origin.y, sf.size.width - shift, sf.size.height);
+      }
+    }
+    return;
+  }
+
+  CGFloat targetW = targetSearchBarWidth();
   for (UIView *sub in sb.subviews) {
     if (tfCls && ![sub isKindOfClass:tfCls]) continue;
     if (viewHasFirstResponder(sub)) continue;
@@ -582,6 +608,12 @@ static void syncAppLibraryDockAndBackdrop(id folderView, UIScrollView *sv) {
   SEL dvSel = sel_registerName("dockView");
   UIView *dv = [folderView respondsToSelector:dvSel] ? ((id (*)(id, SEL))objc_msgSend)(folderView, dvSel) : nil;
   if ([dv isKindOfClass:[UIView class]]) {
+    gLastRootDockView = dv;
+    if (gLibSearchActive) {
+      if (dv.alpha > 0.01) dv.alpha = 0.0;
+      gDimmedDock = YES;
+      return;
+    }
     if (progress > 0.01) {
       // Gently dim dock to subtle translucent state on App Library (rather than vanishing completely).
       CGFloat targetAlpha = 1.0 - progress * 0.72;
