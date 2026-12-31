@@ -29,6 +29,7 @@ typedef struct {
 typedef struct {
   double iconScale;
   double widgetScale;
+  double smallWScale;
   double dockScale;
   double ltop, lleft, lbottom, lright;
   double ttop, tleft, tbottom, tright;
@@ -44,17 +45,18 @@ typedef struct {
 } DuoLayoutConf;
 
 static DuoLayoutConf gConf = {
-  .iconScale = 0.78,
-  .widgetScale = 0.78,
-  .dockScale = 0.74,
-  .ltop = 48.0,
-  .lleft = 48.0,
-  .lbottom = 66.0,
+  .iconScale = 0.82,
+  .widgetScale = 0.82,
+  .smallWScale = 0.97,
+  .dockScale = 0.78,
+  .ltop = 78.0,
+  .lleft = 44.0,
+  .lbottom = 86.0,
   .lright = 16.0,
-  .ttop = 48.0,
-  .tleft = 32.0,
-  .tbottom = 66.0,
-  .tright = 32.0,
+  .ttop = 78.0,
+  .tleft = 26.0,
+  .tbottom = 86.0,
+  .tright = 26.0,
   .ptop = 120.0,
   .pleft = 75.0,
   .pbottom = 235.0,
@@ -67,9 +69,9 @@ static DuoLayoutConf gConf = {
   .dockRight = 8.0,
   .dockWidth = 76.0,
   .dockBgTop = 6.0,
-  .dockBgLeft = 154.0,
+  .dockBgLeft = 168.0,
   .dockBgBottom = 12.0,
-  .dockBgRight = 225.0,
+  .dockBgRight = 235.0,
   .dockListTop = 0.0,
   .dockListLeft = 0.0,
   .dockListBottom = 12.0,
@@ -115,6 +117,7 @@ static void loadConf(void) {
     if (sscanf(line, " %63[^= \t] = %lf", key, &val) != 2) continue;
     if (strcmp(key, "icon_scale") == 0) gConf.iconScale = val;
     else if (strcmp(key, "widget_scale") == 0) gConf.widgetScale = val;
+    else if (strcmp(key, "small_w_scale") == 0) gConf.smallWScale = val;
     else if (strcmp(key, "dock_scale") == 0) gConf.dockScale = val;
     else if (strcmp(key, "ltop") == 0) gConf.ltop = val;
     else if (strcmp(key, "lleft") == 0) gConf.lleft = val;
@@ -230,19 +233,22 @@ static DuoIconImageInfo maybeScaleWidgetInfo(id layout, id gsc, DuoIconImageInfo
   // Regular app icons are <= 72pt; widgets (2x2, 4x2, 4x4, ...) are > 90pt.
   if (info.size.width <= 90.0 || info.size.height <= 90.0) return info;
 
-  double factor = gConf.widgetScale;
+  double wFactor = gConf.widgetScale;
+  double hFactor = gConf.widgetScale;
   // TodayView clips the 2-column Small (2x2) row to Medium (4x2)'s width, while the
-  // inter-column gap stays unscaled (~24pt). Trim Small slightly so 2*Small + gap <= Medium.
+  // inter-column gap stays unscaled. Keep Small's height aligned 1:1 with Medium and
+  // only trim its width slightly (tunable via small_w_scale) so 2*Small + gap <= Medium.
   if ([gsc isKindOfClass:[NSString class]] &&
       [(NSString *)gsc isEqualToString:@"SBHIconGridSizeClassSmall"] &&
-      info.size.width < 170.0) {
-    factor *= 0.93;
+      info.size.width < 170.0 &&
+      gConf.smallWScale > 0.7 && gConf.smallWScale <= 1.1) {
+    wFactor *= gConf.smallWScale;
   }
 
   DuoIconImageInfo next = info;
-  next.size.width = floor(info.size.width * factor);
-  next.size.height = floor(info.size.height * factor);
-  next.continuousCornerRadius = floor(info.continuousCornerRadius * factor);
+  next.size.width = floor(info.size.width * wFactor);
+  next.size.height = floor(info.size.height * hFactor);
+  next.continuousCornerRadius = floor(info.continuousCornerRadius * hFactor);
 
   NSMutableSet *logged = objc_getAssociatedObject(layout, kWidgetLoggedKey);
   if (!logged) {

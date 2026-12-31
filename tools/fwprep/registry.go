@@ -968,25 +968,6 @@ func lcd(dt *dtNode) bool {
 	return false
 }
 
-// backlightTable says whether the tree's backlight node has backlight-marketing-table, the
-// nits of each slider step, which CoreBrightness reads for a display with a backlight driver
-// (-[CBBacklightNode copyMarketingTable]) unless BrightnessControl's capabilities have one.
-// An iPhone Duo's node has none: its panels' brightness is under core-brightness, each with
-// a slider-mapping, and BrightnessControl gives a backlight driver capabilities whose
-// NitsToUserBrightnessTable is a list of curves, not of nits. CoreBrightness takes each
-// item for a number (DisplayCreateWithCapabilitiesAndID), and backboardd ends at its start
-// on "-[__NSFrozenArrayM floatValue]: unrecognized selector", again at each relaunch, until
-// launchd restarts the system.
-func backlightTable(dt *dtNode) bool {
-	for _, c := range dt.children {
-		if n, _ := c.prop("name"); cstr(n) == "backlight" {
-			_, ok := c.prop("backlight-marketing-table")
-			return ok
-		}
-	}
-	return false
-}
-
 // The host panel presents SDR (ADATASPACE_SRGB) with no physical luminance boost
 // above SDR white. Clamp DeviceTree EDR headroom above 1.0 (16.16 fixed-point) to
 // 1.0 so libEDR does not scale SDR UI down by 1/headroom when apps show HDR media.
