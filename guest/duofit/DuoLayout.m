@@ -100,6 +100,7 @@ static IMP gOrigSearchBarSetBounds = NULL;
 static IMP gOrigSearchBarSetCenter = NULL;
 static IMP gOrigStatusBarLayoutSubviews = NULL;
 static IMP gOrigClassicModeFromSupportedTypes = NULL;
+static BOOL gLibSearchActive = NO;
 static const void *kAdjustedKey = &kAdjustedKey;
 static const void *kWidgetLoggedKey = &kWidgetLoggedKey;
 static const void *kScrollMaskKey = &kScrollMaskKey;
@@ -428,10 +429,19 @@ static void hookedStatusBarLayoutSubviews(id self, SEL _cmd) {
   }
 }
 
+static BOOL viewHasFirstResponder(UIView *v) {
+  if (!v) return NO;
+  if (v.isFirstResponder) return YES;
+  for (UIView *sub in v.subviews) {
+    if (viewHasFirstResponder(sub)) return YES;
+  }
+  return NO;
+}
+
 static void hookedSearchBarSetCenter(id self, SEL _cmd, CGPoint c) {
   UIView *tf = (UIView *)self;
   UIWindow *win = tf.window;
-  if (!tf.isFirstResponder &&
+  if (!gLibSearchActive && !viewHasFirstResponder(tf) &&
       win && win.bounds.size.width > win.bounds.size.height && win.bounds.size.width >= 700.0 &&
       innerIsShorterThanNative(NULL, NULL) && tf.superview) {
     CGFloat targetW = targetSearchBarWidth();
@@ -449,7 +459,7 @@ static void hookedSearchBarSetCenter(id self, SEL _cmd, CGPoint c) {
 static void hookedSearchBarSetBounds(id self, SEL _cmd, CGRect b) {
   UIView *tf = (UIView *)self;
   UIWindow *win = tf.window;
-  if (!tf.isFirstResponder &&
+  if (!gLibSearchActive && !viewHasFirstResponder(tf) &&
       win && win.bounds.size.width > win.bounds.size.height && win.bounds.size.width >= 700.0 &&
       innerIsShorterThanNative(NULL, NULL)) {
     CGFloat targetW = targetSearchBarWidth();
@@ -471,7 +481,7 @@ static void hookedSearchBarSetBounds(id self, SEL _cmd, CGRect b) {
 static void hookedSearchBarSetFrame(id self, SEL _cmd, CGRect f) {
   UIView *tf = (UIView *)self;
   UIWindow *win = tf.window;
-  if (!tf.isFirstResponder &&
+  if (!gLibSearchActive && !viewHasFirstResponder(tf) &&
       win && win.bounds.size.width > win.bounds.size.height && win.bounds.size.width >= 700.0 &&
       innerIsShorterThanNative(NULL, NULL)) {
     CGFloat targetW = targetSearchBarWidth();
@@ -532,10 +542,11 @@ static void hookedLibSearchViewDidLayoutSubviews(id self, SEL _cmd) {
   // Do not touch constraints/scrollViews while search is active, otherwise SpringBoard
   // dismisses the keyboard and resigns first responder immediately.
   SEL activeSel = sel_registerName("isActive");
-  if ([self respondsToSelector:activeSel] &&
-      ((BOOL (*)(id, SEL))objc_msgSend)(self, activeSel)) {
-    return;
-  }
+  BOOL isAct = ([self respondsToSelector:activeSel] &&
+                ((BOOL (*)(id, SEL))objc_msgSend)(self, activeSel));
+  if (!isAct) isAct = viewHasFirstResponder(v);
+  gLibSearchActive = isAct;
+  if (isAct) return;
   lockNestedVerticalScrollViews(v, 0);
   expandLibraryBackdropToWindow(v, win.bounds.size);
   SEL sbSel = sel_registerName("searchBar");
@@ -547,7 +558,7 @@ static void hookedLibSearchViewDidLayoutSubviews(id self, SEL _cmd) {
   Class tfCls = objc_lookUpClass("SBHSearchTextField");
   for (UIView *sub in sb.subviews) {
     if (tfCls && ![sub isKindOfClass:tfCls]) continue;
-    if (sub.isFirstResponder) continue;
+    if (viewHasFirstResponder(sub)) continue;
     CGRect sf = sub.frame;
     if (sf.size.width > targetW + 10.0) {
       CGFloat dx = sf.size.width - targetW;
@@ -565,7 +576,7 @@ static void hookedIconScrollSetContentOffset(id self, SEL _cmd, CGPoint offset) 
   UIScrollView *sv = (UIScrollView *)self;
   UIWindow *win = sv.window;
   if (win && win.bounds.size.width > win.bounds.size.height && win.bounds.size.width >= 700.0 &&
-      innerIsShorterThanNative(NULL, NULL)) {
+      !gLibSearchActive && innerIsShorterThanNative(NULL, NULL)) {
     if (objc_getAssociatedObject(sv, kScrollMaskKey)) {
       CGFloat maxX = sv.contentSize.width - sv.bounds.size.width;
       CGFloat curX = sv.contentOffset.x;
@@ -991,7 +1002,7 @@ static void hookedRootLayoutSubviews(id self, SEL _cmd) {
 
   unclipIconListViews(self);
   if (!sv.directionalLockEnabled) sv.directionalLockEnabled = YES;
-  lockNestedVerticalScrollViews(sv, 0);
+  if (!gLibSearchActive) lockNestedVerticalScrollViews(sv, 0);
   compactDockListFrame(self, b.size);
   centerPageControl(self, b.size);
 
