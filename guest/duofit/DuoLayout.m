@@ -47,16 +47,16 @@ typedef struct {
 
 static DuoLayoutConf gConf = {
   .iconScale = 0.86,
-  .widgetScale = 0.82,
+  .widgetScale = 0.86,
   .smallWScale = 0.97,
   .dockScale = 0.80,
-  .ltop = 78.0,
+  .ltop = 84.0,
   .lleft = 60.0,
-  .lbottom = 86.0,
+  .lbottom = 108.0,
   .lright = -24.0,
-  .ttop = 78.0,
+  .ttop = 84.0,
   .tleft = 26.0,
-  .tbottom = 86.0,
+  .tbottom = 132.0,
   .tright = 26.0,
   .ptop = 120.0,
   .pleft = 75.0,
@@ -492,6 +492,23 @@ static void lockNestedVerticalScrollViews(UIView *root, int depth) {
   }
 }
 
+static void expandLibraryBackdropToWindow(UIView *v, CGSize winSize) {
+  if (!v || winSize.width < 700.0) return;
+  UIView *cur = v;
+  for (int up = 0; up < 3 && cur; ++up, cur = cur.superview) {
+    for (UIView *sub in cur.subviews) {
+      if ([sub isKindOfClass:[UIScrollView class]]) continue;
+      CGRect f = sub.frame;
+      if (f.size.height >= winSize.height - 12.0 &&
+          f.size.width >= winSize.width - 120.0 &&
+          f.size.width < winSize.width - 2.0 &&
+          fabs(f.origin.x) <= 4.0) {
+        sub.frame = CGRectMake(f.origin.x, f.origin.y, winSize.width - f.origin.x, f.size.height);
+      }
+    }
+  }
+}
+
 static void hookedLibSearchViewDidLayoutSubviews(id self, SEL _cmd) {
   if (gOrigLibSearchLayout) {
     ((void (*)(id, SEL))gOrigLibSearchLayout)(self, _cmd);
@@ -502,6 +519,7 @@ static void hookedLibSearchViewDidLayoutSubviews(id self, SEL _cmd) {
   if (!win || win.bounds.size.width <= win.bounds.size.height || win.bounds.size.width < 700.0) return;
   if (!innerIsShorterThanNative(NULL, NULL)) return;
   lockNestedVerticalScrollViews(v, 0);
+  expandLibraryBackdropToWindow(v, win.bounds.size);
   SEL sbSel = sel_registerName("searchBar");
   if (![self respondsToSelector:sbSel]) return;
   UIView *sb = ((id (*)(id, SEL))objc_msgSend)(self, sbSel);
@@ -533,6 +551,9 @@ static void hookedFolderScrollViewDidScroll(id self, SEL _cmd, id scrollView) {
   if (objc_getAssociatedObject(sv, kScrollMaskKey)) {
     syncScrollMask(sv, sv.bounds.size.width);
     centerPageControl(self, sv.bounds.size);
+  } else if (sv.window && sv.window.bounds.size.width > sv.window.bounds.size.height &&
+             sv.window.bounds.size.width >= 700.0) {
+    centerPageControl(self, sv.window.bounds.size);
   }
 }
 
