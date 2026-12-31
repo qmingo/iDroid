@@ -645,8 +645,8 @@ static void compactDockListFrame(id rootFolderView, CGSize rootSize) {
     }
   }
 
-  // Compute the visible pill frame in root coordinates (68x272pt) rather than bg.bounds (~397x68pt),
-  // otherwise arrangeDockIconsInView spreads the 4 icons across 397pt and pushes the last 2 off-pill.
+  // Use the visible pill dimensions (68x272pt) centered on bg's live position in dlv.superview,
+  // so the 4 icons stay tightly inside the 272pt pill AND slide together with dockBg on App Library.
   CGFloat pillX = rootSize.width - (CGFloat)gConf.dockWidth + (CGFloat)gConf.dockBgTop;
   CGFloat pillW = (CGFloat)gConf.dockWidth - (CGFloat)gConf.dockBgTop - (CGFloat)gConf.dockBgBottom;
   CGFloat pillY = (CGFloat)gConf.dockBgRight;
@@ -655,6 +655,14 @@ static void compactDockListFrame(id rootFolderView, CGSize rootSize) {
 
   CGRect pillInRoot = CGRectMake(pillX, pillY, pillW, pillH);
   CGRect pillInSup = [dlv.superview convertRect:pillInRoot fromView:rfv];
+  if (bg && bg.window && MIN(bg.bounds.size.width, bg.bounds.size.height) > 30.0) {
+    CGRect bgInSup = [dlv.superview convertRect:bg.bounds fromView:bg];
+    CGPoint bgMid = CGPointMake(CGRectGetMidX(bgInSup), CGRectGetMidY(bgInSup));
+    pillInSup = CGRectMake(bgMid.x - pillInSup.size.width * 0.5,
+                           bgMid.y - pillInSup.size.height * 0.5,
+                           pillInSup.size.width,
+                           pillInSup.size.height);
+  }
   if (pillInSup.size.width > 20.0 && pillInSup.size.height > 20.0) {
     if (fabs(dlv.frame.origin.x - pillInSup.origin.x) > 0.5 ||
         fabs(dlv.frame.origin.y - pillInSup.origin.y) > 0.5 ||
