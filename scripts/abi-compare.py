@@ -5,6 +5,7 @@
 XNU (scripts/test-abi.sh runs the tests and calls this).
 
   scripts/abi-compare.py [--all] [--kernel NAME] [--deviations FILE] EXPECTED_DIR GOT_DIR TEST...
+  scripts/abi-compare.py --check-record FILE   (validate a candidate without comparing it)
 
 A record is a line "key: value". A test holds when it recorded the same keys in the same
 order with the same values, up to its last one ("end: reached"). FILE lists the records in
@@ -30,12 +31,27 @@ def records(path):
         return None
     out = []
     with open(path, encoding="utf-8", errors="replace") as f:
-        for line in f:
+        for number, line in enumerate(f, 1):
             line = line.rstrip("\n")
             if line:
-                key, _, value = line.partition(": ")
+                key, separator, value = line.partition(": ")
+                if not separator or not key.strip():
+                    raise ValueError(f"{path}:{number}: expected 'key: value', got {line!r}")
                 out.append((key, value))
     return out
+
+
+def record_error(rows):
+    """Why a single file cannot serve as a kept record, if anything."""
+    if rows is None:
+        return "is missing"
+    seen = set()
+    for key, _ in rows:
+        if key in seen:
+            return f"has a duplicate record key: {key!r}"
+        seen.add(key)
+    if not rows or rows[-1] != ("end", "reached"):
+        return "does not end with 'end: reached'"
 
 
 def deviations(path):
@@ -67,10 +83,9 @@ def compare(test, expected, got, listed):
         diff = difflib.unified_diff([f"{k}: {v}" for k, v in expected], [f"{k}: {v}" for k, v in got],
                                     "XNU", "here", lineterm="", n=1)
         return ["it recorded other keys, or stopped early:"] + ["  " + d for d in diff], []
-    if len(set(k for k, _ in expected)) != len(expected):
-        return ["a key is recorded twice: keys have to be unique within a test"], []
-    if expected[-1] != ("end", "reached"):
-        return ["XNU's kept record does not end with 'end: reached'"], []
+    error = record_error(expected)
+    if error:
+        return [f"XNU's kept record {error}"], []
     for (key, want), (_, have) in zip(expected, got):
         dev = listed.get(key)
         if dev is None:
@@ -90,6 +105,16 @@ def compare(test, expected, got, listed):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    if sys.argv[1:2] == ["--check-record"]:
+        ap.add_argument("--check-record", metavar="FILE")
+        path = ap.parse_args().check_record
+        try:
+            error = record_error(records(path))
+        except (OSError, ValueError) as e:
+            sys.exit(str(e))
+        if error:
+            sys.exit(f"{path} {error}")
+        return
     ap.add_argument("--kernel", default="here", help="what ran the tests, for the messages")
     ap.add_argument("--deviations", metavar="FILE")
     ap.add_argument("--all", action="store_true", help="TEST... are all the tests there are")
@@ -100,8 +125,11 @@ def main():
     listed = deviations(args.deviations) if args.deviations else {}
     failed = False
     for test in args.tests:
-        wrong, used = compare(test, records(os.path.join(args.expected_dir, test + ".txt")),
-                              records(os.path.join(args.got_dir, test + ".txt")), listed.get(test, {}))
+        try:
+            wrong, used = compare(test, records(os.path.join(args.expected_dir, test + ".txt")),
+                                  records(os.path.join(args.got_dir, test + ".txt")), listed.get(test, {}))
+        except ValueError as e:
+            wrong, used = [str(e)], []
         print(f"{'FAILED ' if wrong else 'ok     '} abi {test}" + (f"  ({len(used)} listed deviations)" if used and not wrong else ""))
         for line in wrong:
             print(f"    {line}")

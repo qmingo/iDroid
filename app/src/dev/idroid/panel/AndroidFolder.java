@@ -158,6 +158,7 @@ final class AndroidFolder {
                     if (active.remove(device, socket)) Log.e("iDroid", "Android folder listener stopped", e);
                 }
             } finally {
+                try { server.close(); } catch (IOException e) { Log.w("iDroid", "Closing folder server", e); }
                 try { socket.close(); } catch (IOException e) { Log.w("iDroid", "Closing folder listener", e); }
             }
         }, "Android folder").start();
@@ -170,6 +171,7 @@ final class AndroidFolder {
 
     private static void serve(Context app, Device device, LocalSocket peer) {
         try (LocalSocket socket = peer) {
+            if (socket.getPeerCredentials().getUid() != android.os.Process.myUid()) return;
             socket.setSoTimeout(5000);
             DataInputStream in = new DataInputStream(new BufferedInputStream(socket.getInputStream()));
             DataOutputStream out = new DataOutputStream(new BufferedOutputStream(socket.getOutputStream()));
@@ -229,13 +231,7 @@ final class AndroidFolder {
         try (InputStream source = resolver.openInputStream(DocumentsContract.buildDocumentUriUsingTree(tree, id))) {
             if (source == null) throw new FileNotFoundException();
             frame(out, result.toString().getBytes(StandardCharsets.UTF_8));
-            byte[] buffer = new byte[65536];
-            for (int n; (n = source.read(buffer)) != -1; ) {
-                if (!saved.equals(prefs(app).getString(device.name(), null))) throw new IOException("revoked");
-                out.writeInt(n);
-                out.write(buffer, 0, n);
-            }
-            out.writeInt(0);
+            FolderStream.write(source, out, () -> saved.equals(prefs(app).getString(device.name(), null)));
         }
     }
 

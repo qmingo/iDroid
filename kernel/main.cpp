@@ -6,9 +6,12 @@
 #include <cstdint>
 #include <dirent.h>
 #include <signal.h>
+#include <ucontext.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -16,22 +19,26 @@
 #include <string>
 
 #include "aks.h"
+#include "amfi.h"
 #include "avc.h"
 #include "battery.h"
 #include "bluetooth.h"
 #include "bluetooth_audio.h"
+#include "calendar.h"
 #include "cellular.h"
 #include "cpu_topo.h"
 #include "darwin.h"
 #include "device_id.h"
 #include "diskimage.h"
 #include "fileport.h"
+#include "fsevents.h"
 #include "sensors.h"
 #include "gpu.h"
 #include "home_cores.h"
 #include "hostlink.h"
 #include "identity.h"
 #include "isa_compat.h"
+#include "start_boost.h"
 #include "torch.h"
 #include "wifi.h"
 #include "commpage.h"
@@ -39,13 +46,18 @@
 #include "log.h"
 #include "path.h"
 #include "signals.h"
+#include "start_order.h"
 #include "threads.h"
 #include "tcp_endpoints.h"
 #include "ipc.h"
+#include "kcdata.h"
+#include "launch_services.h"
 #include "iokit.h"
 #include "sandbox.h"
 #include "shm.h"
+#include "sysv_msg.h"
 #include "sysv_sem.h"
+#include "sysv_shm.h"
 #include "proc.h"
 #include "iokit.h"
 #include "iosurface.h"
@@ -64,7 +76,7 @@ namespace {
 void usage() {
   fprintf(stderr,
           "usage: ikernel --root DIR [--direct-lookup] [--log trap,missing,load,vm,path] [-e KEY=VALUE]... "
-          "[--device-model MODEL] [--phone-display WxH@SCALE] [--dynamic-island activities|always] [--panel-port N] [--panel-socket PATH] [--audio-socket PATH] [--panel WxH[@PPI]] [--panel2 WxH] [--touch-rotate DEG] [--refresh HZ] [--glass-lead US] [--home-cores] [--adaptive-phase] [--no-frame-pace] [--serial SERIAL] [--sileo] [--tweaks] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... [--gpu-only PROGRAM]... "
+          "[--device-model MODEL] [--phone-display WxH@SCALE] [--dynamic-island activities|always] [--panel-port N] [--panel-socket PATH] [--audio-socket PATH] [--panel WxH[@PPI]] [--panel2 WxH] [--touch-rotate DEG] [--refresh HZ] [--glass-lead US] [--home-cores] [--adaptive-phase] [--no-frame-pace] [--serial SERIAL] [--packages] [--tweaks] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... [--gpu-only PROGRAM]... "
           "[--bluetooth-socket PATH] [--carplay-bluetooth] [--carplay] [--casefold-volume PATH] "
           "[--scratch DIR] [--pacga-trap] [--rcv-spin US] [--battery-socket PATH] [--torch-socket PATH] [--wifi-socket PATH] "
           "[--gamepad SLOT VID PID FLAGS UUID NAME]... [--keyboard SLOT VID PID FLAGS UUID NAME]... [--mouse SLOT VID PID FLAGS UUID NAME]... "
@@ -101,6 +113,20 @@ void host_rejects_syscall(int, siginfo_t* si, void*) {
   _exit(126);
 }
 
+// Whether the host lets this process ask for fast cores (start_boost.h): its seccomp filter may
+// reject the call, which then has to read as a refusal and not end the process.
+void probe_start_boost() {
+  struct sigaction sa{}, old{};
+  sa.sa_sigaction = [](int, siginfo_t*, void* uc) {
+    static_cast<ucontext_t*>(uc)->uc_mcontext.regs[0] = static_cast<uint64_t>(-ENOSYS);
+  };
+  sa.sa_flags = SA_SIGINFO;
+  sigaction(SIGSYS, &sa, &old);
+  start_boost::begin(start_boost::kExecNs);
+  start_boost::end();
+  sigaction(SIGSYS, &old, nullptr);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -110,8 +136,10 @@ int main(int argc, char** argv) {
     sa.sa_flags = SA_SIGINFO;
     sigaction(SIGSYS, &sa, nullptr);
   }
+  probe_start_boost();
   const char* root = nullptr;
   const char* device_model = nullptr;
+  bool spin_given = false;
   const char* display = nullptr;
   const char* gpu_record = nullptr;
   const char* gpu_host = nullptr;
@@ -121,7 +149,7 @@ int main(int argc, char** argv) {
   const char* torch_socket = nullptr;
   const char* wifi_socket = nullptr;
   int first_pid = -1;
-  bool sileo_enabled = false;
+  bool packages_enabled = false;
   bool home_placement = false;
   const char* envs[64];
   int nenv = 0;
@@ -247,12 +275,13 @@ int main(int argc, char** argv) {
     else if (!strcmp(argv[i], "--gpu-not") && i + 1 < argc) gpu::keep_from(argv[++i]);
     else if (!strcmp(argv[i], "--scratch") && i + 1 < argc) scratch = argv[++i];
     else if (!strcmp(argv[i], "--casefold-volume") && !fold_volume && i + 1 < argc) fold_volume = argv[++i];
-    else if (!strcmp(argv[i], "--sileo")) sileo_enabled = true;
+    else if (!strcmp(argv[i], "--packages")) packages_enabled = true;
     else if (!strcmp(argv[i], "--tweaks")) proc::g_tweaks_enabled = true;
     else if (!strcmp(argv[i], "--p-cores") && i + 1 < argc) proc::g_p_core_programs = argv[++i];
     else if (!strcmp(argv[i], "--e-cores") && i + 1 < argc) proc::g_e_core_programs = argv[++i];
     else if (!strcmp(argv[i], "--no-qos-nice")) threads::g_qos_nice = false;
     else if (!strcmp(argv[i], "--rcv-spin") && i + 1 < argc) {
+      spin_given = true;
       const int us = atoi(argv[++i]);
       shm::g_spin_cap_us = us <= 0 ? 0 : us > 10000 ? 10000 : static_cast<uint32_t>(us);
     }
@@ -262,12 +291,11 @@ int main(int argc, char** argv) {
   if (!root || i >= argc) usage();
   // With one CPU what a watcher waits for can only come once it stops.
   if (sysconf(_SC_NPROCESSORS_ONLN) <= 1) shm::g_spin_cap_us = 0;
-  proc::g_sileo_enabled = sileo_enabled;
-  proc::g_tweaks_enabled = proc::g_tweaks_enabled && sileo_enabled;
-  if (sileo_enabled) {
+  proc::g_packages_enabled = packages_enabled;
+  proc::g_tweaks_enabled = proc::g_tweaks_enabled && packages_enabled;
+  if (packages_enabled) {
     envs[0] = "PATH=/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:/usr/bin:/bin:/usr/sbin:/sbin";
   }
-  envs[nenv] = nullptr;
   const char* program = argv[i];
   snprintf(g_exe_path, sizeof g_exe_path, "%s", program);
 
@@ -282,6 +310,8 @@ int main(int argc, char** argv) {
   threads::qos_nice_init();
   if (scratch) path::set_shm_parent(scratch);
   path::set_root(root);
+  if (!spin_given && identity::phone()) shm::g_spin_cap_us = std::min(shm::g_spin_cap_us, shm::kPhoneSpinCapUs);
+  path::g_path_of_id = trap::path_of_id;
   if (bluetooth::socket_path) {
     // Keep the idle VM fallback for other roots or a developer's own transport.
     const auto& model = identity::get();
@@ -308,6 +338,7 @@ int main(int argc, char** argv) {
   // Determine System-volume seal policy once from the host-selected guest root and preserve
   // it across all guest fork/exec calls (never derived from guest Mach-O metadata).
   darwin::g_macos_ssv = identity::mac();
+  darwin::g_ios_documents = identity::ios();
   if (fold_volume && !trap::set_casefold_volume(fold_volume)) {
     logf("ikernel: --casefold-volume requires a casefold directory under /Users/darwin/");
     return 2;
@@ -360,18 +391,34 @@ int main(int argc, char** argv) {
   }
   cpu_topo::init();
   shm::init();
+  path::init_root_cache_gen(shm::make<std::atomic<uint32_t>>());
   if (home_placement && cpu_topo::info().heterogeneous && cpu_topo::info().p_cpus >= 2)
     home_cores::until = shm::make<std::atomic<uint32_t>>();
+  start_order::began = shm::make<std::atomic<int64_t>>();
+  start_order::began->store(start_order::coarse_ms(), std::memory_order_relaxed);
   sandbox::init();
   if (bluetooth::socket_path) bluetooth::audio::init();
   trap::init_status_lock();  // serialize file status flag updates across guest processes
   hostlink::init_brightness();  // before fork: guest backlight publishes into shm for the panel
   hostlink::init();
+  trap::init_locked_files();
   trap::init_ino_cache();  // before the first fork: shared fsgetpath/openbyid inode cache
   // The disk images' volumes an earlier boot left: gone. Only by the macOS system's own boot
   // (not a --scratch run or a single program beside a running guest, whose volumes they are).
   if (identity::mac() && !scratch && !strcmp(program, "/sbin/launchd")) diskimage::boot();
+  // Likewise only by iOS's own boot: the mark of an lsd ended while it loaded its database.
+  if (identity::ios() && !scratch && !strcmp(program, "/sbin/launchd") &&
+      launch_services::forget_interrupted_load(path::root()) > 0)
+    logf("ikernel: removed the mark of an unfinished LaunchServices database load");
   trap::init_boot_session();
+  {
+    const std::string amfi_path = amfi::state_path_for(path::root(), scratch);
+    if (!amfi::init_state(shm::make<amfi::State>(), amfi_path.c_str(),
+                          strcmp(program, "/sbin/launchd") == 0)) {
+      logf("ikernel: cannot read or clear AMFI boot mode state at %s (errno %d)",
+           amfi_path.c_str(), errno);
+    }
+  }
   iokit::init_panel_power();
   battery::init();  // before the first fork: every guest process reads the same report
   cellular::init();  // the same for the phone's SIM cards
@@ -391,11 +438,16 @@ int main(int argc, char** argv) {
   if (first_pid < 0) first_pid = strcmp(program, "/sbin/launchd") == 0 ? 1 : 100;
   ipc::init(first_pid);
   proc::init_first(first_pid);
+  sysv_msg::init();
   sysv_sem::init();
+  sysv_shm::init();
   proc::load_tweak_daemons();
   fileport::init();
+  fsevents::init();
+  calendar::watch();  // after fileport::init, whose descriptors have fixed places
   if (darwin::g_macos_ssv) tcp_endpoints::init();
   memobj::init();
+  kcdata::init();
   if (first_pid == 1) memobj::start_collector();
   iosurface::init();
   iokit::init_input();
@@ -417,6 +469,32 @@ int main(int argc, char** argv) {
   umask(0022);
   install_signal_handlers();
   install_seccomp();
+  // Load launchdhook-idroid.dylib into PID 1 (/sbin/launchd) on iOS/tvOS when present,
+  // aligning with vphone-cli's LaunchHook -> SystemHook injection chain.
+  static std::string launchd_insert_env;
+  if (first_pid == 1 && !identity::mac()) {
+    char hook_host[path::kMax];
+    if (path::resolve("/usr/lib/launchdhook-idroid.dylib", true, hook_host) == 0 &&
+        access(hook_host, R_OK) == 0) {
+      int insert_idx = -1;
+      for (int e = 0; e < nenv; ++e) {
+        if (envs[e] && strncmp(envs[e], "DYLD_INSERT_LIBRARIES=", 22) == 0) {
+          insert_idx = e;
+          break;
+        }
+      }
+      if (insert_idx >= 0) {
+        if (strstr(envs[insert_idx] + 22, "/usr/lib/launchdhook-idroid.dylib") == nullptr) {
+          launchd_insert_env = std::string("DYLD_INSERT_LIBRARIES=/usr/lib/launchdhook-idroid.dylib:") +
+                               (envs[insert_idx] + 22);
+          envs[insert_idx] = launchd_insert_env.c_str();
+        }
+      } else if (nenv < 31) {
+        envs[nenv++] = "DYLD_INSERT_LIBRARIES=/usr/lib/launchdhook-idroid.dylib";
+      }
+    }
+  }
+  envs[nenv] = nullptr;
   char* gargv[64];
   int gargc = 0;
   for (int k = i; k < argc && gargc < 63; ++k) gargv[gargc++] = argv[k];

@@ -2,10 +2,10 @@
 
 package dev.idroid.panel;
 
-import android.app.AlertDialog;
 import android.content.DialogInterface;
 
 import java.io.DataInputStream;
+import java.io.EOFException;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
@@ -18,7 +18,7 @@ import java.nio.ByteOrder;
 final class CompanionRemote {
     static void show(MainActivity activity, Device peer) {
         boolean watch = peer == Device.WATCH;
-        AlertDialog dialog = new AlertDialog.Builder(activity)
+        Dialogs.Modal dialog = Dialogs.builder(activity)
                 .setTitle(watch ? "Apple Watch" : "iPhone")
                 .setMessage(R.string.companion_connecting)
                 .setPositiveButton(watch ? R.string.companion_crown : R.string.companion_home, null)
@@ -32,7 +32,7 @@ final class CompanionRemote {
         query(dialog, path, 0);
     }
 
-    private static void query(AlertDialog dialog, File path, int usage) {
+    private static void query(Dialogs.Modal dialog, File path, int usage) {
         android.widget.Button send = dialog.getButton(DialogInterface.BUTTON_POSITIVE);
         android.widget.Button refresh = dialog.getButton(DialogInterface.BUTTON_NEUTRAL);
         send.setEnabled(false);
@@ -92,7 +92,13 @@ final class CompanionRemote {
         try {
             for (int i = 0; i < 64; ++i) {
                 checkDeadline(start);
-                in.readFully(packet.array(), 0, 16);
+                int read = in.read(packet.array(), 0, 16);
+                if (read < 0) {
+                    // A clean close while waiting for wake does not undo a complete ACK.
+                    if (received) return power;
+                    throw new EOFException("No panel acknowledgement");
+                }
+                in.readFully(packet.array(), read, 16 - read);
                 int magic = packet.getInt(0);
                 if (magic == TIME_SAMPLE) {
                     if (packet.getLong(4) <= 0 || packet.getInt(12) != 0 || received)
@@ -111,7 +117,8 @@ final class CompanionRemote {
                         checkDeadline(start);
                         in.readFully(scratch, 0, Math.min(left, scratch.length));
                     }
-                } else if (magic != PanelLink.SENSOR_RATE) {
+                } else if (!PanelLink.linkMagic(magic)) {
+                    // A record this app does not know is passed over, as PanelLink's reader does.
                     throw new IOException("Unexpected panel record");
                 }
                 // A sleeping peer can wake after it has acknowledged the key.

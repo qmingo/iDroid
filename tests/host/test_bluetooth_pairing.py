@@ -63,6 +63,11 @@ STUBS = {
     "android.os.Build": """
         public static final class VERSION { public static int SDK_INT = 36; }
     """,
+    "android.util.Log": """
+        public static int i(String tag, String msg) { return 0; }
+        public static int w(String tag, String msg) { return 0; }
+        public static int w(String tag, String msg, Throwable t) { return 0; }
+    """,
     "android.os.SystemClock": """
         public static long now = 1000L;
         public static long elapsedRealtime() { return now; }
@@ -287,6 +292,7 @@ STUBS = {
             void handoff(String ssid, String passphrase, String host, int port);
             default boolean joining() { return false; }
             default boolean requested() { return false; }
+            default boolean requestSpent() { return false; }
             default void cancel() {}
         }
         BluetoothHandoff(Target t) {}

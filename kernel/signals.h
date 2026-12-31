@@ -45,7 +45,7 @@ struct ThreadHost {
   uint64_t tmp_x16;     // +72: fast-svc scratch for guest x16 (entry.S / trampoline)
   uint32_t pending_sigs;   // +80: per-thread pending Darwin signals (checked in entry.S)
   uint32_t guest_sigmask;  // +84: per-thread blocked Darwin signals (checked in entry.S)
-  int32_t suspend_count;   // +88: Mach thread_suspend outstanding count (checked in entry.S)
+  int32_t suspend_count;   // +88: the guest's thread_suspends and ikernel's holds (checked in entry.S)
   uint32_t traps;          // +92: how many it has made (trap.cpp: when to look at the quiescent counter)
   alignas(16) uint64_t fast_q[64];  // +96: saved guest q0..q31 (512 bytes)
   alignas(16) ucontext_t fast_uc;   // +608: guest register frame for userspace fast svc
@@ -92,6 +92,16 @@ struct ThreadHost {
   // What the shared cache's reads of TPIDR_EL0 get: the thread's CPU and cluster
   // (cpu_topo.h cpu_register, loader.cpp patch_shared_cache_fast_svc).
   uint64_t cpu_register;
+  // Held at PTHREAD_START_SUSPENDED before entering guest code (allows thread_set_mach_voucher).
+  // startup_lock serializes the unstarted -> started transition with peer thread_set_mach_voucher.
+  int32_t startup_lock;
+  int32_t unstarted;
+  // Per-thread POSIX cancellation flags (XNU bsd/sys/user.h uthread.uu_flag:
+  // UT_NOTCANCELPT, UT_CANCEL, UT_CANCELED, UT_CANCELDISABLE). Atomic accesses.
+  uint32_t cancel_flags;
+  // How many of suspend_count are ikernel's own holds (thread_get_state, thread_terminate, exec);
+  // the others are the guest's thread_suspends. Under RetiredHold.
+  int32_t suspend_holds;
 };
 static_assert(__builtin_offsetof(ThreadHost, host_x18) == 8);
 static_assert(__builtin_offsetof(ThreadHost, host_tpidr) == 48);
@@ -125,6 +135,10 @@ struct LiveThread {
 // task_threads. The caller makes the send rights from the keys; a thread that ended since is
 // then simply not found by thread_info and the like.
 uint32_t live_threads(LiveThread* out, uint32_t max);
+// Whether a thread of this process goes by `port`: by the name it has now, or by the one in its
+// TSD, which it has from its start and marks its locks with. The two differ once it has dropped
+// the right to its own port and asked for it again (thread_self_trap).
+bool live_thread_named(uint32_t port);
 // The calling thread is about to end (pthread_exit follows): its block may be reused once
 // it is gone.
 void thread_retire();
@@ -134,6 +148,17 @@ ThreadHost* self_thread();     // valid on any host thread after thread_prepare
 // Invokes `fn` on the live thread of this task named by `port` (holding retired-thread
 // teardown while looking up a peer so its ThreadHost and host_tid stay live).
 bool thread_with_port(uint32_t port, void (*fn)(ThreadHost* th, void* ctx), void* ctx);
+// Same as thread_with_port, also passing the validated stable kThread port key.
+bool thread_with_port_key(uint32_t port, void (*fn)(ThreadHost* th, uint64_t key, void* ctx), void* ctx);
+// Invokes `fn` on every live thread of this task, none of which can go meanwhile.
+void each_live_thread(void (*fn)(ThreadHost* th));
+// Serializes leaving PTHREAD_START_SUSPENDED hold with peer thread_set_mach_voucher.
+void thread_mark_started(ThreadHost* th);
+// Marks a newly created thread as standing in a kernel startup call with its initial
+// guest register frame (`th->fast_uc`) until it enters guest code, so peer thread_suspend
+// and thread_get_state never time out while the thread waits in host startup paths.
+void thread_startup_enter(ThreadHost* th);
+void thread_startup_leave(ThreadHost* th);
 
 // kill -PWR PID from outside: every thread of the process logs where its guest code is
 // (the program counter and the frames' return addresses; in a system call, the call's).
@@ -151,8 +176,15 @@ inline constexpr int kSuspendSignal = 63;  // a real-time signal no guest signal
 // blocked in inside a system call ends (the waits that would take a message or an event look
 // at thread_ending() before they do).
 inline constexpr int kTerminateSignal = 62;
+// __pthread_markcancel's wake: without SA_RESTART, interrupts a target blocked inside a
+// cancellation point so its syscall returns EINTR (analogous to XNU's thread_abort_safely).
+inline constexpr int kCancelSignal = 61;
 int thread_suspend_port(uint32_t port);
 int thread_resume_port(uint32_t port);
+// Marks the live thread of this task named by `port` for POSIX cancellation and wakes it if
+// cancellation is enabled and it is currently inside a cancellation point. Returns false (ESRCH)
+// if `port` does not name a live thread of this task.
+bool thread_markcancel_port(uint32_t port);
 // Mach thread_terminate on a thread of this process. As XNU, the thread's blocked wait is
 // interrupted and it ends on its way back to user mode; another thread has stopped (it runs
 // no more guest code and takes nothing more) before this returns KERN_SUCCESS, the caller's
@@ -179,6 +211,11 @@ int thread_get_state_port(uint32_t port, uint32_t flavor, uint32_t* out, uint32_
 int thread_info_port(uint32_t port, int32_t flavor, uint32_t* out, uint32_t* count);
 void set_dispatchqueue_offset(uint64_t off);
 bool try_heal_zero_x18_tsd_fault(ucontext_t* uc, uint64_t faddr, uint64_t tsd);
+// True when a synchronous SIGSEGV at a null (or PAC-tagged null) PC came from guest execution
+// rather than host code. `from_guest` comes from idroid_signal_entry checking whether the
+// interrupted TPIDR_EL0 matched this thread's ThreadHost*.
+bool is_guest_null_pc_fault(int sig, int si_code, uint64_t pc, uint64_t fault_addr,
+                            const ThreadHost* th, uint64_t sp, uint64_t lr, bool from_guest);
 // Where a system call returns to guest code: stops there while the thread is suspended.
 void stop_if_suspended(ThreadHost* th, ucontext_t* uc);
 
@@ -208,11 +245,22 @@ int guest_sigprocmask(ThreadHost* th, int how, uint64_t set_addr, uint64_t oset_
 int guest_sigsuspend(ThreadHost* th, uint32_t dmask);
 // __sigwait(set, sig): takes a pending signal of the set at `set_addr`, sleeping until one
 // comes, and writes its number to `sig_addr` (kernel/sigwait.h).
-int guest_sigwait(ThreadHost* th, uint64_t set_addr, uint64_t sig_addr);
+int guest_sigwait(ThreadHost* th, uint64_t set_addr, uint64_t sig_addr, bool cancelable = false);
 int guest_masked_poll(ThreadHost* th, uint32_t dmask, pollfd* fds, nfds_t count, int timeout);
+// Cancelable sleep / poll helpers that block kCancelSignal across the cancellation check and
+// atomically unblock it in ppoll so no wake from __pthread_markcancel can be lost before sleep.
+bool guest_cancelable_sleep(ThreadHost* th, const struct timespec* ts);
+int guest_cancelable_poll(ThreadHost* th, pollfd* fds, nfds_t count, int timeout);
 int guest_sigaltstack(ThreadHost* th, uint64_t nss_addr, uint64_t oss_addr);
 bool guest_sigreturn(ThreadHost* th, ucontext_t* uc, uint64_t uctx_addr, int infostyle, int* err_out);
 bool guest_signal_is_caught(int dsig);
+// Whether a signal the process sends itself goes to the host, which holds it while it is blocked
+// and otherwise runs its handler or takes its default action, as Darwin does. Not one the process
+// ignores, which XNU forgets even where it is blocked (Linux would keep it, and ends a process on
+// SIGIO), nor the signals of a fault, SIGEMT and SIGINFO, which ikernel keeps or Linux has not. And
+// not one whose default is to stop: the host would stop the other threads wherever they are, also
+// with a lock of the shared arena held, for which every other process then waits.
+bool guest_signal_for_host(int dsig);
 bool guest_signal_has_pending(ThreadHost* th);
 // The signals pending for the thread and blocked (sigpending), as a Darwin 32-bit mask.
 uint32_t guest_sigpending(ThreadHost* th);
@@ -270,3 +318,10 @@ extern "C" int idroid_guest_store_rel(void* addr, uint64_t val, unsigned size);
 extern "C" char idroid_guest_word_fault_lo[];
 extern "C" char idroid_guest_word_fault_hi[];
 extern "C" char idroid_guest_word_recover[];
+// Zero-window cancelable Linux syscall helper (entry.S): checks cancel_flags before `svc #0`
+// and redirects kCancelSignal in [lo, hi) to idroid_cancel_syscall_eintr (-EINTR).
+extern "C" long idroid_cancel_syscall(const uint32_t* cancel_flags, long num,
+                                      long a0, long a1, long a2, long a3, long a4, long a5);
+extern "C" char idroid_cancel_syscall_lo[];
+extern "C" char idroid_cancel_syscall_hi[];
+extern "C" char idroid_cancel_syscall_eintr[];

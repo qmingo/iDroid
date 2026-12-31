@@ -55,7 +55,7 @@ final class CarPlay {
     private String lastReadySsid;
     private boolean lastReadyHidden;
     private LocalSocket bound;
-    private LocalServerSocket server;
+    private volatile LocalServerSocket server;
 
     static final class Link {
         final Network network;
@@ -85,6 +85,9 @@ final class CarPlay {
                 wm.addLocalOnlyConnectionFailureListener(main::post, failureListener);
                 failureListenerRegistered = true;
             } catch (RuntimeException unavailable) {
+                // Without this listener onUnavailable() has no failure reason
+                // and releases instead of running the factory retry ladder.
+                Log.w(TAG, "No local-only Wi-Fi failure reasons", unavailable);
                 failureListenerRegistered = false;
             }
         }
@@ -238,10 +241,18 @@ final class CarPlay {
             join(this, ssid, passphrase, peer, hidden, security, channel, 0);
             // Other threads read this together with requestSession(), so it
             // must not become true before join() has stored the request.
-            requested = true;
+            synchronized (joinLock) {
+                requested = true;
+            }
         }
 
         @Override public boolean requested() { return requested; }
+
+        @Override public boolean requestSpent() {
+            synchronized (joinLock) {
+                return requested && (joined == null || !joined.active());
+            }
+        }
 
         @Override public boolean joining() {
             synchronized (joinLock) {
@@ -302,6 +313,7 @@ final class CarPlay {
             req.pending = null;
             try {
                 owner.cm.requestNetwork(pending, req, owner.main, 45000);
+                req.approved();
                 Log.i(TAG, "Requested head unit Wi-Fi");
             } catch (RuntimeException failure) {
                 Log.w(TAG, "Unable to request head unit Wi-Fi");
@@ -367,6 +379,7 @@ final class CarPlay {
             return;
         }
         Request old = request;
+        Request next = null;
         try {
             WifiNetworkSpecifier.Builder specBuilder = new WifiNetworkSpecifier.Builder()
                     .setSsid(ssid);
@@ -390,7 +403,7 @@ final class CarPlay {
             }
             // Retain passphrase only in memory for in-flight retryable AP failures;
             // cleared on link ready or release(). Never persisted to disk.
-            Request next = new Request(handoff, ssid, peer == null ? passphrase : null, peer, hidden,
+            next = new Request(handoff, ssid, peer == null ? passphrase : null, peer, hidden,
                     effectiveSec, channel, retryStep, spec, req);
             synchronized (joinLock) {
                 if (old != null && old.handoff != null && old.handoff != handoff) {
@@ -406,7 +419,11 @@ final class CarPlay {
         } catch (RuntimeException | IOException failure) {
             // Framework exception messages can contain the network specifier.
             Log.w(TAG, "Unable to request head unit Wi-Fi");
-            release(request);
+            if (next != null) {
+                release(next);
+            } else if (retryStep > 0 && handoff != null && old != null && old.handoff == handoff) {
+                release(old);
+            }
         }
     }
 
@@ -498,6 +515,16 @@ final class CarPlay {
         // usable address must not hold an association indefinitely.
         void waitForAddress() {
             if (waiting) return;
+            waiting = true;
+            main.postDelayed(expiry, 45000);
+        }
+
+        // The framework is not asked until the guest approves, and its own
+        // prompt has a 45 s budget from requestNetwork(). Restart the address
+        // deadline there so the approval wait is not spent from the same
+        // timer that bounds the association.
+        void approved() {
+            main.removeCallbacks(expiry);
             waiting = true;
             main.postDelayed(expiry, 45000);
         }
@@ -636,6 +663,10 @@ final class CarPlay {
                 release(this);
                 return;
             }
+            // Android's request has ended without an association; do not let the stale
+            // 45 s address timer cancel the 200 ms failure wait or 1500 ms factory retry.
+            main.removeCallbacks(expiry);
+            waiting = false;
             if (retryableFailure) {
                 scheduleFactoryRetry();
                 return;
@@ -668,58 +699,82 @@ final class CarPlay {
         } catch (ErrnoException e) {
             if (e.errno != OsConstants.ENOENT) throw new IOException(e);
         }
-        bound = new LocalSocket(LocalSocket.SOCKET_STREAM);
+        LocalSocket socket = new LocalSocket(LocalSocket.SOCKET_STREAM);
+        LocalServerSocket listener;
         try {
-            bound.bind(new LocalSocketAddress(path.getPath(), LocalSocketAddress.Namespace.FILESYSTEM));
-            LocalServerSocket listener = new LocalServerSocket(bound.getFileDescriptor());
-            server = listener;
-            new Thread(() -> serve(listener), "carplay-bind").start();
-            return true;
+            socket.bind(new LocalSocketAddress(path.getPath(), LocalSocketAddress.Namespace.FILESYSTEM));
+            listener = new LocalServerSocket(socket.getFileDescriptor());
         } catch (IOException | RuntimeException e) {
-            closeServer();
+            try { socket.close(); } catch (IOException ignored) { }
             throw e;
         }
+        bound = socket;
+        server = listener;
+        try {
+            new Thread(() -> serve(socket, listener), "carplay-bind").start();
+        } catch (RuntimeException e) {
+            server = null;
+            bound = null;
+            try { listener.close(); } catch (IOException ignored) { }
+            try { socket.close(); } catch (IOException ignored) { }
+            throw e;
+        }
+        return true;
     }
 
     private synchronized void closeServer() {
-        if (server != null) try { server.close(); } catch (IOException ignored) { }
-        if (bound != null) try { bound.close(); } catch (IOException ignored) { }
+        // Wake a blocked accept() on the listening descriptor; the listener thread owns close().
+        if (bound != null) {
+            try { Os.shutdown(bound.getFileDescriptor(), OsConstants.SHUT_RDWR); }
+            catch (ErrnoException ignored) { }
+        }
         server = null;
         bound = null;
     }
 
-    private void serve(LocalServerSocket listener) {
-        while (current == this) {
-            LocalSocket client;
-            try { client = listener.accept(); } catch (IOException closed) { return; }
-            try (LocalSocket owned = client) {
-                if (owned.getPeerCredentials().getUid() != android.os.Process.myUid()) continue;
-                owned.setSoTimeout(500);
-                DataInputStream input = new DataInputStream(new LocalSocketInput(owned.getInputStream()));
-                int op = input.read();
-                FileDescriptor[] fds = owned.getAncillaryFileDescriptors();
-                boolean ok = false;
-                try {
-                    if (op == 'B' && fds != null && fds.length == 1) {
-                        int id = Integer.reverseBytes(input.readInt());
-                        Link selected = route();
-                        if (current == this && selected != null && selected.session == id
-                                && OsConstants.S_ISSOCK(Os.fstat(fds[0]).st_mode)) {
-                            selected.network.bindSocket(fds[0]);
-                            Link now = route();
-                            ok = current == this && now != null && id == now.session
-                                    && selected.network.equals(now.network);
+    private void serve(LocalSocket socket, LocalServerSocket listener) {
+        try {
+            while (current == this && server == listener) {
+                LocalSocket client;
+                try { client = listener.accept(); } catch (IOException closed) { return; }
+                try (LocalSocket owned = client) {
+                    if (owned.getPeerCredentials().getUid() != android.os.Process.myUid()) continue;
+                    owned.setSoTimeout(500);
+                    DataInputStream input = new DataInputStream(new LocalSocketInput(owned.getInputStream()));
+                    int op = input.read();
+                    FileDescriptor[] fds = owned.getAncillaryFileDescriptors();
+                    boolean ok = false;
+                    try {
+                        if (op == 'B' && fds != null && fds.length == 1) {
+                            int id = Integer.reverseBytes(input.readInt());
+                            Link selected = route();
+                            if (current == this && selected != null && selected.session == id
+                                    && OsConstants.S_ISSOCK(Os.fstat(fds[0]).st_mode)) {
+                                selected.network.bindSocket(fds[0]);
+                                Link now = route();
+                                ok = current == this && now != null && id == now.session
+                                        && selected.network.equals(now.network);
+                            }
+                        }
+                    } catch (IOException | ErrnoException | RuntimeException unavailable) {
+                        ok = false;
+                    } finally {
+                        if (fds != null) for (FileDescriptor fd : fds) {
+                            if (fd != null) try { Os.close(fd); } catch (ErrnoException ignored) { }
                         }
                     }
-                } catch (IOException | ErrnoException | RuntimeException unavailable) {
-                    ok = false;
-                } finally {
-                    if (fds != null) for (FileDescriptor fd : fds) {
-                        if (fd != null) try { Os.close(fd); } catch (ErrnoException ignored) { }
-                    }
+                    owned.getOutputStream().write(ok ? '1' : '0');
+                } catch (IOException | RuntimeException ignored) { }
+            }
+        } finally {
+            synchronized (this) {
+                if (server == listener) {
+                    server = null;
+                    bound = null;
                 }
-                owned.getOutputStream().write(ok ? '1' : '0');
-            } catch (IOException | RuntimeException ignored) { }
+            }
+            try { listener.close(); } catch (IOException ignored) { }
+            try { socket.close(); } catch (IOException ignored) { }
         }
     }
 }

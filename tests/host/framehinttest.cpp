@@ -3,6 +3,7 @@
 // Host test of the frame hint's timing, thread selection and fallback on service refusal.
 //   scripts/test-host.sh
 #include <pthread.h>
+#include <sys/wait.h>
 
 #include <algorithm>
 #include <chrono>
@@ -1156,6 +1157,10 @@ void test_guest_compositor_stays() {
 }
 
 void test_driver_and_display_reader_classification() {
+  for (const char* comm : {"m2v-submit", "m2v-complete", "gpu-service", "display-link",
+                           "display-panvk", "display-panvk\n"}) {
+    check(FrameHint::classify_comm(comm) == FrameHint::ThreadKind::kFrame, comm);
+  }
   for (const char* comm :
        {"mali-event-hand", "mali-event-hand\n", "ImageReader-117", "ImageReader-117\n"}) {
     check(FrameHint::classify_comm(comm) == FrameHint::ThreadKind::kVgpu, comm);
@@ -1301,9 +1306,64 @@ void test_parse_proc_stat() {
   for (const char* bad : {static_cast<const char*>(nullptr), "10 no-parens S 1 1 1 0 -1 0 0 0 0 0 1 2\n",
                           "10 )flipped( S 1 1 1 0 -1 0 0 0 0 0 1 2\n", "10 (nospace)S 1 1 1 0 -1 0 0 0 0 0 1 2\n",
                           "10 (short) S 1 1 1 0 -1 0 0 0 0 0 1\n", "10 (short) S 1 1 1 0 -1\r\n18 7\n",
-                          "10 (neg) S 1 1 1 0 -1 0 0 0 0 0 -1 2\n", "10 (ws) S 1 1 1 0 -1 0 0 0 0 0 \v1 2\n"})
+                          "10 (neg) S 1 1 1 0 -1 0 0 0 0 0 -1 2\n", "10 (ws) S 1 1 1 0 -1 0 0 0 0 0 \v1 2\n",
+                          "10 (zombie) Z 1 1 1 0 -1 0 0 0 0 0 5 3\n", "10 (dead) X 1 1 1 0 -1 0 0 0 0 0 5 3\n",
+                          "10 (dead2) x 1 1 1 0 -1 0 0 0 0 0 5 3\n"})
     accepted_bad |= FrameHint::parse_proc_stat(bad, &comm, &ticks);
-  check(!accepted_bad, "proc stat rejects malformed lines");
+  check(!accepted_bad, "proc stat rejects malformed and zombie/dead ('Z'/'X'/'x') lines");
+  check(FrameHint::parse_proc_stat("4203 (worker) Z) S 1 1 1 0 -1 0 0 0 0 0 3 4 0 0\n", &comm, &ticks) &&
+            comm == "worker) Z" && ticks == 7,
+        "proc stat accepts 'Z' inside comm when task state is live ('S')");
+
+  // Verify any_thread_comm reads live child comm and rejects an unreaped Linux zombie child
+  // even while /proc/<pid>/comm still succeeds before waitpid().
+  int pipe_fds[2] = {-1, -1};
+  if (pipe(pipe_fds) == 0) {
+    const pid_t child = fork();
+    if (child == 0) {
+      close(pipe_fds[1]);
+      char c = 0;
+      const ssize_t r = read(pipe_fds[0], &c, 1);
+      (void)r;
+      close(pipe_fds[0]);
+      _exit(0);
+    }
+    close(pipe_fds[0]);
+    if (child > 0) {
+      char live_comm[64] = {};
+      check(FrameHint::any_thread_comm(static_cast<int32_t>(child), live_comm) && live_comm[0] != '\0',
+            "any_thread_comm succeeds for a live child process");
+      close(pipe_fds[1]);  // let child _exit(0) into EXIT_ZOMBIE without reaping yet
+      char stat_path[48];
+      snprintf(stat_path, sizeof stat_path, "/proc/%d/stat", static_cast<int>(child));
+      bool reached_zombie = false;
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+      while (std::chrono::steady_clock::now() < deadline) {
+        const int fd = open(stat_path, O_RDONLY | O_CLOEXEC);
+        if (fd >= 0) {
+          char buf[512];
+          const ssize_t n = read(fd, buf, sizeof buf - 1);
+          close(fd);
+          if (n > 0) {
+            buf[n] = '\0';
+            const char* rp = strrchr(buf, ')');
+            if (rp && (rp[1] == ' ' || rp[1] == '\t') && rp[2] == 'Z') {
+              reached_zombie = true;
+              break;
+            }
+          }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+      char zombie_comm[64] = {};
+      check(reached_zombie && !FrameHint::any_thread_comm(static_cast<int32_t>(child), zombie_comm),
+            "any_thread_comm rejects an unreaped Linux zombie child before waitpid");
+      int status = 0;
+      (void)waitpid(child, &status, 0);
+    } else {
+      close(pipe_fds[1]);
+    }
+  }
   check(FrameHint::classify_vgpu_role("rvg-control") == FrameHint::VgpuRole::kControl &&
             FrameHint::classify_vgpu_role("rvg-refresh") == FrameHint::VgpuRole::kControl &&
             FrameHint::classify_vgpu_role("rvg-ring0-2") == FrameHint::VgpuRole::kControl &&
@@ -1762,6 +1822,59 @@ void test_session_creates_with_panel_target() {
   check(fake.made_targets.size() == 2 && fake.made_targets[0] == want_target &&
             fake.made_targets[1] == want_target,
         "host and guest sessions pass 75% panel refresh target to createSession");
+}
+
+void test_guest_reopens_with_live_host_target() {
+  constexpr int64_t period_120hz = 8333333, period_30hz = 33333333;
+  constexpr int64_t target_120hz = period_120hz * 3 / 4, target_30hz = period_30hz * 3 / 4;
+  for (bool exit_during_set : {false, true}) {
+    Fake fake;
+    g = &fake;
+    fake.threads = {101};
+    fake.guests[500] = "FirstApp";
+    auto seams = test_seams();
+    seams.set_threads = [](void*, const pid_t* tids, size_t size) -> int {
+      ++g->sets;
+      if (size == 1 && tids[0] == 501) {
+        g->guests.erase(501);
+        return -1;
+      }
+      return 0;
+    };
+    FrameHint hint(seam_say, seams, &fake);
+    hint.add_guest(500);
+    hint.report(4000000, period_120hz);
+    check(fake.made_targets == std::vector<int64_t>({target_120hz, target_120hz}),
+          "host and original guest start at the 120 Hz target");
+
+    fake.guests.erase(500);
+    if (exit_during_set) {
+      fake.guests[501] = "ExitingApp";
+      hint.add_guest(501);
+    }
+    fake.now += 2100000000;
+    hint.report(4000000, period_120hz);
+    check(fake.closes == 1 && fake.made.size() == 2 && fake.sets == (exit_during_set ? 1 : 0),
+          exit_during_set ? "re-pruning after setThreads refusal closes the guest session"
+                          : "pruning an empty guest roster closes the guest session");
+
+    // Let the live host accept the new refresh target while no guest session exists.
+    fake.targets.clear();
+    fake.now += 10000000;
+    hint.report(4000000, period_30hz);
+    check(fake.targets == std::vector<int64_t>({target_30hz}),
+          "only the host updates to the 30 Hz target while the guest is absent");
+
+    fake.guests[502] = "NewApp";
+    hint.add_guest(502);
+    fake.now += 10000000;
+    hint.report(4000000, period_30hz);
+    check(fake.made.size() == 3 && fake.made.back() == std::vector<int32_t>({502}) &&
+              fake.made_targets.back() == target_30hz,
+          "the new guest is created at the host's 30 Hz target");
+    check(fake.targets == std::vector<int64_t>({target_30hz}),
+          "the new guest needs no corrective target update");
+  }
 }
 
 void test_snapshot_filters_exited_threads() {
@@ -2231,6 +2344,232 @@ void test_no_import_workers_and_fresh_other_priority() {
   }
 }
 
+void test_guest_cold_launch_boost() {
+  constexpr int64_t ms = 1000000;
+  constexpr int64_t period = 8333333;           // 120 Hz
+  constexpr int64_t target = (period * 3) / 4;  // 6.25 ms
+
+  // 1) Immediate admission, workload increase, boosted report, bridge floor, and fast
+  //    50 ms GuestWork promotion even with 20 idle apps ahead in the roster.
+  {
+    Fake fake;
+    g = &fake;
+    fake.threads = {101};
+    fake.guests = {{500, "SpringBoard"}, {501, "backboardd"}};
+    for (int32_t tid = 502; tid < 522; ++tid) {
+      fake.guests[tid] = "Idle" + std::to_string(tid);
+      fake.runtime[tid] = 0;
+    }
+    auto seams = test_seams();
+    seams.guest_runtime = seam_runtime;
+    FrameHint hint(seam_say, seams, &fake);
+    hint.add_guest(500);
+    hint.add_guest(501, true);
+    for (int32_t tid = 502; tid < 522; ++tid) hint.add_guest(tid);
+
+    // Pre-first-frame launch flag must not create a session or notify prematurely.
+    fake.guests[599] = "EarlyApp";
+    fake.runtime[599] = 0;
+    hint.add_guest(599, false, true);
+    check(fake.creates == 0 && fake.workload_increases.empty() && fake.reports.empty(),
+          "cold-launch flag before first frame does not create sessions prematurely");
+
+    fake.now = 1000 * ms;
+    hint.report(1 * ms, period);
+    fake.workload_increases.clear();
+    fake.reports.clear();
+    fake.set_to.clear();
+    fake.runtime_reads.clear();
+
+    // Launch a foreground app while the screen is static (no report() yet).
+    fake.guests[600] = "Preferences";
+    fake.runtime[600] = 100 * ms;
+    fake.now += 5 * ms;
+    hint.add_guest(600, false, true);
+
+    check(fake.set_to.size() == 1 &&
+              std::binary_search(fake.set_to.back().begin(), fake.set_to.back().end(), 600),
+          "cold-launching app joins guest ADPF session immediately without waiting for next frame");
+    check(fake.workload_increases.size() == 2 &&
+              fake.workload_increases[0].name == "idroid-launch" &&
+              fake.workload_increases[0].cpu && fake.workload_increases[0].gpu &&
+              fake.workload_increases[1].name == "idroid-launch",
+          "cold launch fires idroid-launch workload increase on both guest and host sessions");
+    check(fake.reports.size() == 1 && fake.reports.back() == target * 2,
+          "cold launch immediately reports boosted duration to guest session");
+
+    // During the initial 50 ms scan window, short compositor zoom swaps keep the host at 1 ms
+    // while bridging the guest session at target * 2 so PowerHAL does not drop headroom early.
+    bool bridge_ok = true;
+    bool bounded = true;
+    for (int i = 0; i < 5; ++i) {
+      fake.now += period;
+      fake.runtime[600] += 7500000;  // 7.5 ms CPU work per 8.33 ms frame (~90%)
+      const size_t reads_before = fake.runtime_reads.size();
+      hint.report(1 * ms, period);
+      bounded &= fake.runtime_reads.size() - reads_before <= 2;
+      const int64_t host_ns = fake.reports[fake.reports.size() - 2];
+      const int64_t guest_ns = fake.reports.back();
+      bridge_ok &= (host_ns == 1 * ms && guest_ns == target * 2);
+    }
+    check(bridge_ok && bounded,
+          "launch floor bridges short zoom frames on guest session only while bounding schedstat reads");
+
+    // Frame 6 (50 ms elapsed): GuestWork scans tid 600 immediately despite 20+ idle apps and
+    // promotes it; frame 7 (58.3 ms) hands off from the synthetic floor to real measured 7.5 ms CPU.
+    fake.now += period;
+    fake.runtime[600] += 7500000;
+    hint.report(1 * ms, period);  // 50 ms: scans & selects tid 600
+    fake.now += period;
+    fake.runtime[600] += 7500000;
+    hint.report(1 * ms, period);  // 58.3 ms: reports real 7.5 ms CPU, clears floor
+    check(fake.reports[fake.reports.size() - 2] == 1 * ms && fake.reports.back() == 7500000,
+          "busy cold-launching app promotes within ~58 ms and switches from floor to measured CPU");
+
+    // Cooldown prevents burst launch notifications within 100 ms, while still admitting the TID.
+    fake.workload_increases.clear();
+    fake.reports.clear();
+    fake.guests[601] = "BurstApp";
+    fake.runtime[601] = 0;
+    fake.now += 10 * ms;
+    hint.add_guest(601, false, true);
+    check(std::binary_search(fake.set_to.back().begin(), fake.set_to.back().end(), 601) &&
+              fake.workload_increases.empty() && fake.reports.empty(),
+          "burst launch within cooldown still admits TID without spamming ADPF notifications");
+
+    // Shell (SpringBoard) and compositor threads never trigger cold-launch boost.
+    fake.now += 200 * ms;
+    fake.guests[602] = "SpringBoard";
+    fake.guests[603] = "WindowServer";
+    hint.add_guest(602, false, true);
+    hint.add_guest(603, true, true);
+    check(fake.workload_increases.empty() && fake.reports.empty(),
+          "SpringBoard and compositor registrations do not trigger cold-launch boost");
+
+    // An idle launching app expires its bridge floor at 100 ms and does not keep guest reports high.
+    fake.guests[604] = "IdleLaunch";
+    fake.runtime[604] = 0;
+    fake.runtime[600] = 0;  // previous app stops burning CPU
+    // Age out previous active app first.
+    for (int i = 0; i < 70; ++i) {
+      fake.now += 10 * ms;
+      hint.report(1 * ms, period);
+    }
+    fake.workload_increases.clear();
+    fake.reports.clear();
+    hint.add_guest(604, false, true);
+    check(fake.workload_increases.size() == 2 && fake.reports.back() == target * 2,
+          "subsequent app launch after cooldown boosts immediately");
+    fake.now += 110 * ms;
+    hint.report(1 * ms, period);
+    check(fake.reports.back() == 1 * ms,
+          "idle launching app drops launch floor cleanly after 100 ms");
+  }
+
+  // 2) Unsupported HAL stays silent on launch flag.
+  {
+    Fake fake;
+    g = &fake;
+    fake.rate = -1;
+    fake.refuse_above = 0;
+    fake.threads = {101};
+    fake.guests = {{500, "SpringBoard"}};
+    FrameHint hint(seam_say, test_seams(), &fake);
+    hint.add_guest(500);
+    second(hint);
+    const int creates = fake.creates;
+    fake.guests[501] = "Preferences";
+    hint.add_guest(501, false, true);
+    check(fake.creates == creates && fake.workload_increases.empty(),
+          "cold-launch flag is a no-op when power HAL has no hint sessions");
+  }
+}
+
+void test_active_gpu_client_outranks_sleeping_queues() {
+  check(FrameHint::classify_comm("gpu-client-4") == FrameHint::ThreadKind::kVgpu,
+        "gpu-client-4 classifies as kVgpu");
+  check(FrameHint::classify_vgpu_role("gpu-client-4") == FrameHint::VgpuRole::kClient,
+        "gpu-client-4 has VgpuRole::kClient");
+  check(FrameHint::classify_comm("gpu-client-x") == FrameHint::ThreadKind::kHost,
+        "non-indexed gpu-client-x stays kHost");
+
+  Fake fake;
+  g = &fake;
+  fake.self = 100;
+  fake.threads = {100, 101, 102, 103, 104, 200, 201, 202};
+  fake.window = {101};
+  fake.frame = {102, 103, 104};
+  fake.vgpu = {200, 201, 202};
+  fake.cap = fake.refuse_above = 6;  // self + window + 3 kFrame + 1 kVgpu slot
+  std::vector<FrameHint::Thread> snap = {
+      {100, "display-link-rx", 0},
+      {101, "reims-vgpu.wind", 0},
+      {102, "m2v-submit", 0},
+      {103, "m2v-complete", 0},
+      {104, "gpu-service", 0},
+      {200, "rvg-queue-0x100", 10},
+      {201, "gpu-client-4", 10},
+      {202, "gpu-client-5", 10},
+  };
+  FrameHint hint(seam_say, test_seams(), &fake);
+  auto step = [&]() {
+    fake.now += 2000000000LL;
+    hint.offer_threads(snap);
+    hint.report(4000000, 8333333, true, true);
+  };
+  step();  // creates session (idle: rvg-queue-0x100 takes the 6th slot)
+  step();  // consumes first snapshot and records baseline ticks (all idle, delta = 0)
+  check(!fake.made.empty() && fake.made.back().size() == 6 &&
+            std::find(fake.made.back().begin(), fake.made.back().end(), 200) != fake.made.back().end() &&
+            std::find(fake.made.back().begin(), fake.made.back().end(), 201) == fake.made.back().end(),
+        "when idle, rvg-queue outranks gpu-client under cap 6");
+
+  // gpu-client-4 becomes active (delta = 5 >= kPromoteTickDelta), while rvg-queue-0x100 sleeps.
+  for (FrameHint::Thread& t : snap)
+    if (t.tid == 201) t.ticks += 5;
+  step();
+  check(!fake.set_to.empty() && fake.set_to.back().size() == 6 &&
+            std::find(fake.set_to.back().begin(), fake.set_to.back().end(), 201) != fake.set_to.back().end() &&
+            std::find(fake.set_to.back().begin(), fake.set_to.back().end(), 104) != fake.set_to.back().end(),
+        "active gpu-client-4 displaces sleeping rvg-queue without displacing core kFrame threads");
+}
+
+void test_pineboard_and_needs_snapshot() {
+  Fake fake;
+  g = &fake;
+  fake.self = 10;
+  fake.threads = {10, 11};
+  fake.guests[200] = "backboardd";
+  fake.guests[201] = "PineBoard";  // seam_guest_comm appends '\n'
+  for (int32_t tid = 202; tid < 240; ++tid) fake.guests[tid] = "App";
+  FrameHint hint(seam_say, test_seams(), &fake);
+  hint.add_guest(200, true);
+  hint.add_guest(201, false);
+  for (int32_t tid = 202; tid < 240; ++tid) hint.add_guest(tid, false);
+  hint.report(4000000, 16666666, true, true);
+  const auto& gmade = fake.made.back();
+  check(std::find(gmade.begin(), gmade.end(), 200) != gmade.end() &&
+            std::find(gmade.begin(), gmade.end(), 201) != gmade.end(),
+        "capped guest session keeps compositor and PineBoard");
+  check(!hint.needs_snapshot(2000000), "needs_snapshot is false before kThreadRefreshNs");
+  fake.now += 2000000000;
+  check(hint.needs_snapshot(2000000), "needs_snapshot asks for a fresh placement scan once overdue");
+  check(!hint.needs_snapshot(2000000), "needs_snapshot throttles duplicate requests within kThreadRefreshNs");
+  hint.offer_threads({{10, "reporter"}, {11, "worker"}});
+  // Sustained cheap 10 Hz idle updates (>2s) must not trigger periodic placement scans.
+  bool idle_requested = false;
+  for (int i = 0; i < 25; ++i) {
+    fake.now += 100000000;  // 100 ms (10 Hz)
+    if (hint.needs_snapshot(2000000)) idle_requested = true;
+    hint.report(2000000, 16666666, true, true);
+  }
+  check(!idle_requested, "needs_snapshot stays suppressed during >2s of cheap 10 Hz idle frames");
+  // Resumed active rendering (16 ms gap) immediately triggers an overdue snapshot scan.
+  fake.now += 16000000;
+  check(hint.needs_snapshot(2000000), "needs_snapshot re-triggers when active rendering resumes");
+  check(!hint.needs_snapshot(2000000), "needs_snapshot throttles immediately after resumed trigger");
+}
+
 int main() {
   test_frame_policy();
   test_timeout_samples();
@@ -2271,10 +2610,14 @@ int main() {
   test_refused_same_tid_rotation_keeps_session_size();
   test_reporter_handoff_with_vgpu_ticks();
   test_session_creates_with_panel_target();
+  test_guest_reopens_with_live_host_target();
   test_snapshot_filters_exited_threads();
   test_guest_reprunes_on_transient_exit();
   test_live_proc_drops_vanished_host_tid();
   test_no_import_workers_and_fresh_other_priority();
+  test_guest_cold_launch_boost();
+  test_active_gpu_client_outranks_sleeping_queues();
+  test_pineboard_and_needs_snapshot();
   if (failures) {
     fprintf(stderr, "%d failed\n", failures);
     return 1;

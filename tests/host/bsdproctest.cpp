@@ -3,8 +3,8 @@
 // Host test of proc_info / proc_info_extended_id (kernel/bsd_proc.cpp):
 // LISTPIDS, PIDINFO (bsdinfo, shortbsdinfo, pathinfo, uniqid, platform, coalition,
 // taskinfo, listfds, vnodepathinfo), PIDFDINFO (vnode, pipe, socket error),
-// PIDRUSAGE (flavors 0..6), LISTCOALITIONS, TERMINATE, DIRTYCONTROL, SET_DYLD_IMAGES,
-// permission checks, truncation, and EFAULT handling.
+// PIDRUSAGE (flavors 0..6), LISTCOALITIONS, TERMINATE, the calls that take an audit token
+// (SIGNAL, TERMINATE and their DELEGATE forms), DIRTYCONTROL, SET_DYLD_IMAGES, permission checks, truncation, and EFAULT handling.
 //   scripts/test-host.sh
 #include <fcntl.h>
 #include <signal.h>
@@ -24,6 +24,7 @@
 #include "../../kernel/kevent.h"
 #include "../../kernel/loader.h"
 #include "../../kernel/log.h"
+#include "../../kernel/open_guard.h"
 #include "../../kernel/path.h"
 #include "../../kernel/proc.h"
 #include "../../kernel/shm.h"
@@ -32,6 +33,7 @@
 
 namespace idroid {
 
+char g_exe_path[1024] = "/sbin/launchd";
 uint32_t g_log_mask = 0;
 void logf(const char*, ...) {}
 
@@ -45,13 +47,15 @@ static proc::Cred g_caller_cred{501, 501, 501, 501, 501, 501};
 static int32_t g_self_pid = 100;
 static bool g_fail_copy_out = false;
 static bool g_may_signal = true;
+static bool g_entitled = false;
 static int g_terminated_pid = 0;
+static int g_killed_pid = 0, g_killed_sig = 0;
 static int g_dirty_pid = 0, g_dirty_flavor = 0;
 static uint32_t g_dirty_arg = 0;
 static uint64_t g_dyld_addr = 0;
 static uint32_t g_dyld_len = 0;
 static int g_dyld_calls = 0;
-static char g_root[128] = "/tmp";
+static char g_root[128] = "/";  // a directory every host has
 static char g_cwd[128] = "/var/mobile";
 
 namespace identity {
@@ -69,7 +73,11 @@ const char* cache_region_path(const char* name, uint64_t, uint64_t, uint64_t&) {
 
 namespace darwin {
 bool g_macos_ssv = false;
-void sealed_volume_times(const char*, struct stat&) {}
+int err(int linux_errno) { return linux_errno; }
+void stat_from_linux(const struct stat& in, stat64_* out) {
+  *out = {};
+  out->ino = in.st_ino;
+}
 }  // namespace darwin
 
 namespace gpu {
@@ -99,6 +107,9 @@ int resolve(const char* p, bool, char* out, char*, const char*, bool) {
   snprintf(out, path::kMax, "%s%s", g_root, p);
   return 0;
 }
+int resolve_real(const char* p, bool follow, char* out, char*) { return resolve(p, follow, out, nullptr, nullptr, false); }
+bool to_process_name(char*) { return true; }
+const char* process_root() { return "/"; }
 }  // namespace path
 
 namespace proc {
@@ -109,9 +120,17 @@ int ppid_of(int32_t pid) {
   if (pid == 200) return 100;
   return 0;
 }
+int32_t pgid_of(int32_t pid) { return pid; }
 int host_pid_of(int32_t pid) {
   if (pid == 100 || pid == 200) return getpid();
   return 0;
+}
+bool image_of(int32_t pid, char* path, size_t cap, ExecImage* out) {
+  if (!path_of(pid, path, cap)) return false;
+  *out = {};
+  if (pid == 200)
+    for (unsigned i = 0; i < sizeof out->uuid; ++i) out->uuid[i] = i + 1;
+  return true;
 }
 bool path_of(int32_t pid, char* out, size_t cap) {
   if (pid == 100) {
@@ -120,6 +139,14 @@ bool path_of(int32_t pid, char* out, size_t cap) {
   }
   if (pid == 200) {
     snprintf(out, cap, "/usr/libexec/otherd");
+    return true;
+  }
+  if (pid == 300) {
+    snprintf(out, cap, "/System/Library/ExtensionKit/Extensions/PhotosPosterProvider.appex/PhotosPosterProvider");
+    return true;
+  }
+  if (pid == 400) {
+    snprintf(out, cap, "/System/Library/Frameworks/WebKit.framework/com.apple.WebKit.WebContent.EnhancedSecurity");
     return true;
   }
   return false;
@@ -145,6 +172,10 @@ uint64_t start_abstime_of(int32_t) { return 424242; }
 uint64_t guest_vsize(int) { return 1ull << 30; }
 bool is_image_fd(int) { return false; }
 bool cwd_of(int32_t, char* out, size_t cap) {
+  snprintf(out, cap, "/");
+  return true;
+}
+bool root_of(int32_t, char* out, size_t cap) {
   snprintf(out, cap, "/");
   return true;
 }
@@ -185,6 +216,11 @@ int terminate_process(int32_t pid) {
   g_terminated_pid = pid;
   return 0;
 }
+trap::Sys kill(trap::Ctx&, const uint64_t* a) {
+  g_killed_pid = static_cast<int>(a[0]);
+  g_killed_sig = static_cast<int>(a[1]);
+  return g_may_signal ? trap::Sys::ok() : trap::Sys::fail(darwin::EPERM_);
+}
 trap::Sys dirty_control(int32_t pid, int flavor, uint32_t arg) {
   g_dirty_pid = pid;
   g_dirty_flavor = flavor;
@@ -203,9 +239,24 @@ namespace trap {
 Sys proc_info(Ctx&, const uint64_t* a);
 Sys proc_info_extended_id(Ctx& c, const uint64_t* a);
 
-int32_t volume_dev(const char*, bool*) { return -1; }
+int32_t volume_dev(const char*, uint64_t*, bool) { return -1; }
+constexpr int32_t kVolume = 0x1000004;  // no device of the host's
+darwin::stat64_ stat_of_file(const char*, struct stat st, int, bool) {
+  darwin::stat64_ s{};
+  s.dev = kVolume;
+  s.ino = st.st_ino;
+  return s;
+}
 bool is_open_receiver(int) { return false; }
 bool net_is_internal_fd(int) { return false; }
+bool entitlement(const char* path, const char* key, char*, size_t) {
+  return g_entitled && !strcmp(path, "/sbin/launchd") && !strcmp(key, "com.apple.private.delegate-signals");
+}
+bool copy_in(void* dst, uint64_t src, size_t n) {
+  if (src < 4096) return false;
+  memcpy(dst, reinterpret_cast<const void*>(src), n);
+  return true;
+}
 bool copy_out(uint64_t dst, const void* src, size_t n) {
   if (g_fail_copy_out || !dst) return false;
   memcpy(reinterpret_cast<void*>(dst), src, n);
@@ -298,6 +349,27 @@ void test_pidinfo() {
   check(!call_proc(2, 100, 13, 0, sbsd, sizeof sbsd).err, "PROC_PIDT_SHORTBSDINFO succeeds");
   check(strcmp(reinterpret_cast<const char*>(sbsd + 16), "TestApp") == 0, "SHORTBSDINFO exe name matches");
 
+  // Names >= 16 / >= 32 bytes must stay NUL-terminated inside pbi_comm[16], pbi_name[32],
+  // and pbsi_comm[16] instead of bleeding into adjacent struct fields.
+  uint8_t bsd300[136] = {};
+  check(!call_proc(2, 300, 3, 0, bsd300, sizeof bsd300).err, "PROC_PIDTBSDINFO pid 300 succeeds");
+  check(bsd300[48 + 15] == '\0' &&
+            strcmp(reinterpret_cast<const char*>(bsd300 + 48), "PhotosPosterPro") == 0,
+        "PROC_PIDTBSDINFO pbi_comm NUL-terminates 20-char name");
+  check(strcmp(reinterpret_cast<const char*>(bsd300 + 64), "PhotosPosterProvider") == 0,
+        "PROC_PIDTBSDINFO pbi_name keeps 20-char name");
+  uint8_t sbsd300[64] = {};
+  check(!call_proc(2, 300, 13, 0, sbsd300, sizeof sbsd300).err, "SHORTBSDINFO pid 300 succeeds");
+  check(sbsd300[16 + 15] == '\0' &&
+            strcmp(reinterpret_cast<const char*>(sbsd300 + 16), "PhotosPosterPro") == 0,
+        "SHORTBSDINFO pbsi_comm NUL-terminates 20-char name");
+  uint8_t bsd400[136] = {};
+  check(!call_proc(2, 400, 3, 0, bsd400, sizeof bsd400).err, "PROC_PIDTBSDINFO pid 400 succeeds");
+  check(bsd400[48 + 15] == '\0' && bsd400[64 + 31] == '\0' &&
+            strcmp(reinterpret_cast<const char*>(bsd400 + 48), "com.apple.WebKi") == 0 &&
+            strcmp(reinterpret_cast<const char*>(bsd400 + 64), "com.apple.WebKit.WebContent.Enh") == 0,
+        "PROC_PIDTBSDINFO NUL-terminates pbi_comm and pbi_name for 44-char name");
+
   char pbuf[256] = {};
   auto pr = call_proc(2, 100, 11, 0, pbuf, sizeof pbuf);
   check(!pr.err && pr.v0 == 0 && strcmp(pbuf, "/Applications/TestApp.app/TestApp") == 0,
@@ -306,6 +378,10 @@ void test_pidinfo() {
 
   uint8_t uniq[56] = {};
   check(!call_proc(2, 200, 17, 0, uniq, sizeof uniq).err, "PROC_PIDUNIQIDENTIFIERINFO succeeds");
+  uint8_t combined[192] = {};
+  check(!call_proc(2, 200, 18, 0, combined, sizeof combined).err, "BSDINFOWITHUNIQID succeeds");
+  for (unsigned i = 0; i < 16; ++i)
+    check(uniq[i] == i + 1 && combined[136 + i] == uniq[i], "both flavors report the target UUID");
   uint64_t uid64 = 0, puniq64 = 0;
   int32_t ver = 0;
   memcpy(&uid64, uniq + 16, 8);
@@ -343,6 +419,9 @@ void test_pidinfo() {
   check(!vr.err && strcmp(reinterpret_cast<const char*>(vnp + 152), "/var/mobile") == 0 &&
             strcmp(reinterpret_cast<const char*>(vnp + 1176 + 152), "/") == 0,
         "PROC_PIDVNODEPATHINFO populates cwd and root");
+  int32_t dev = 0;
+  memcpy(&dev, vnp + 1176, sizeof dev);
+  check(dev == trap::kVolume, "PROC_PIDVNODEPATHINFO gives the device the guest's stat gives");
 
   // EFAULT handling.
   g_fail_copy_out = true;
@@ -372,6 +451,22 @@ void test_fdinfo() {
   check(call_proc(3, 100, 6, pfd[0], pipe_info, sizeof pipe_info).err == d::EBADF_,
         "PIDFDINFO hides open internal fd");
   g_internal_fd = -1;
+
+  // Another process's file is held by a descriptor of ikernel's own, which is gone afterwards.
+  const int file = open("/dev/null", O_RDONLY);  // an app may not read "/"
+  const int next = dup(file);
+  check(file >= 0 && next >= 0, "open() and dup() succeed for PIDFDINFO tests");
+  close(next);
+  g_caller_cred = {0, 0, 0, 0, 0, 0};
+  uint8_t vnode_info[24 + 152] = {};
+  r = call_proc(3, 200, 1, file, vnode_info, sizeof vnode_info);
+  int32_t dev = 0;
+  memcpy(&dev, vnode_info + 24, sizeof dev);
+  check(!r.err && r.v0 == sizeof vnode_info && dev == trap::kVolume, "vnode flavor of another process");
+  check(call_proc(3, 200, 1, pfd[0], nullptr, 0).err == d::EBADF_, "vnode flavor on another's pipe returns EBADF");
+  check(fcntl(next, F_GETFD) < 0 && trap::g_pending_opens.empty(), "vnode flavor leaves no descriptor open");
+  g_caller_cred = {501, 501, 501, 501, 501, 501};
+  close(file);
 
   close(pfd[0]);
   close(pfd[1]);
@@ -424,6 +519,54 @@ void test_rusage_coalitions_and_misc() {
   check(call_proc(99, 0, 0, 0, nullptr, 0).err == d::ENOTSUP_, "unknown proc_info call returns ENOTSUP");
 }
 
+void test_audit_tokens() {
+  enum { kSignal = 0x11, kTerminate = 0x12, kDelegateSignal = 0x13, kDelegateTerminate = 0x14 };
+  struct Token { uint32_t val[8]; };
+  auto token = [](uint32_t pid) { return Token{{0, 0, 0, 0, 0, pid, 0, 1}}; };
+  Token self = token(100), other = token(200), gone = token(999), stale = token(200);
+  stale.val[7] = 2;
+  g_terminated_pid = g_killed_pid = 0;
+
+  auto r = call_proc(kSignal, 0, 15, 0, &other, sizeof other);
+  check(!r.err && r.v0 == 0 && g_killed_pid == 200 && g_killed_sig == 15, "SIGNAL_AUDITTOKEN sends the signal");
+  g_killed_pid = 0;
+  check(call_proc(kSignal, 0, 15, 0, nullptr, sizeof other).err == d::EINVAL_, "SIGNAL_AUDITTOKEN no buffer");
+  check(call_proc(kSignal, 0, 15, 0, &other, 31).err == d::EINVAL_, "SIGNAL_AUDITTOKEN size");
+  check(call_proc(kSignal, 0, 15, 0, reinterpret_cast<void*>(8), 32).err == d::EFAULT_, "SIGNAL_AUDITTOKEN EFAULT");
+  check(call_proc(kSignal, 0, 0, 0, &other, sizeof other).err == d::EINVAL_, "SIGNAL_AUDITTOKEN signal 0");
+  check(call_proc(kSignal, 0, 32, 0, &other, sizeof other).err == d::EINVAL_, "SIGNAL_AUDITTOKEN signal 32");
+  check(call_proc(kSignal, 0, 15, 0, &gone, sizeof gone).err == d::ESRCH_, "SIGNAL_AUDITTOKEN unknown pid");
+  check(call_proc(kSignal, 0, 15, 0, &stale, sizeof stale).err == d::ESRCH_, "SIGNAL_AUDITTOKEN other idversion");
+  check(g_killed_pid == 0, "a refused SIGNAL_AUDITTOKEN sends nothing");
+
+  check(call_proc(kTerminate, 0, 0, 0, &self, sizeof self).err == d::EPERM_, "TERMINATE_AUDITTOKEN self");
+  check(call_proc(kTerminate, 0, 0, 0, &stale, sizeof stale).err == d::ESRCH_, "TERMINATE_AUDITTOKEN other idversion");
+  g_may_signal = false;
+  check(call_proc(kTerminate, 0, 0, 0, &other, sizeof other).err == d::EPERM_, "TERMINATE_AUDITTOKEN denied");
+  g_may_signal = true;
+  check(g_terminated_pid == 0, "a refused TERMINATE_AUDITTOKEN ends nothing");
+  r = call_proc(kTerminate, 0, 0, 0, &other, sizeof other);
+  check(!r.err && r.v0 == SIGKILL && g_terminated_pid == 200, "TERMINATE_AUDITTOKEN returns its signal");
+
+  // The process that asked, then the target.
+  g_terminated_pid = 0;
+  Token pair[2] = {self, other}, asked_by_gone[2] = {gone, other}, of_gone[2] = {self, gone};
+  check(call_proc(kDelegateSignal, 0, 15, 0, pair, sizeof pair).err == d::EPERM_, "DELEGATE_SIGNAL needs the entitlement");
+  check(call_proc(kDelegateTerminate, 0, 0, 0, pair, sizeof pair).err == d::EPERM_,
+        "DELEGATE_TERMINATE needs the entitlement");
+  check(g_killed_pid == 0 && g_terminated_pid == 0, "a refused delegate call does nothing");
+  g_entitled = true;
+  check(call_proc(kDelegateSignal, 0, 15, 0, pair, sizeof(Token)).err == d::EINVAL_, "DELEGATE_SIGNAL takes two tokens");
+  check(call_proc(kDelegateTerminate, 0, 0, 0, asked_by_gone, sizeof pair).err == d::ESRCH_,
+        "DELEGATE_TERMINATE for a process that is gone");
+  check(call_proc(kDelegateTerminate, 0, 0, 0, of_gone, sizeof pair).err == d::ESRCH_, "DELEGATE_TERMINATE unknown pid");
+  r = call_proc(kDelegateSignal, 0, 1, 0, pair, sizeof pair);
+  check(!r.err && r.v0 == 0 && g_killed_pid == 200 && g_killed_sig == 1, "DELEGATE_SIGNAL signals the target");
+  r = call_proc(kDelegateTerminate, 0, 0, 0, pair, sizeof pair);
+  check(!r.err && r.v0 == SIGKILL && g_terminated_pid == 200, "DELEGATE_TERMINATE ends the target");
+  g_entitled = false;
+}
+
 }  // namespace
 
 int main() {
@@ -432,6 +575,7 @@ int main() {
   test_pidinfo();
   test_fdinfo();
   test_rusage_coalitions_and_misc();
+  test_audit_tokens();
   if (g_failures) {
     fprintf(stderr, "%d failure(s)\n", g_failures);
     return 1;

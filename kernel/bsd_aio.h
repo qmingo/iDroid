@@ -6,6 +6,8 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include <sys/types.h>
+#include <sys/uio.h>
 
 #include "trap.h"
 
@@ -69,12 +71,14 @@ struct Ops {
   bool (*copy_in)(void* dst, uint64_t src, size_t n);
   bool (*range_in_guest)(uint64_t addr, size_t n);
   bool (*prepare_write)(uint64_t addr, size_t n);
+  void (*prepare_read)(int fd, const iovec* iov, int count, const off_t* offset);
   void (*deliver_signal)(int darwin_sig);
   int log_fd = 1000;
 };
 
 // Dispatches Darwin BSD syscalls 313..320 and 421. Returns true when handled.
-bool call(int num, const uint64_t* a, trap::Sys* out, const Ops& ops);
+bool call(int num, const uint64_t* a, trap::Sys* out, const Ops& ops,
+          idroid::ThreadHost* th = nullptr);
 
 // Discards all tracked requests and resets lock state (in a forked child or on exec).
 void reset();

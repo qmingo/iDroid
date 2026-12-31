@@ -55,14 +55,22 @@ type firmwareSet struct {
 }
 
 const (
-	phoneDevice = "iPhone14,7"
-	macDevice   = "MacBookAir10,1"
-	duoDevice   = "iPhone19,4"
-	tvDevice    = "AppleTV14,1"
+	phoneDevice  = "iPhone14,7"
+	macDevice    = "MacBookAir10,1"
+	duoDevice    = "iPhone19,4"
+	tvDevice     = "AppleTV14,1"
+	visionDevice = "RealityDevice14,1"
+	visionBuild  = "24N124"
 )
 
 // The firmwares install knows, by device. Device.java lists the same IPSW members.
 var firmwares = map[string]firmwareSet{
+	// N301AP, visionOS 27.2.1. The customer install (not the recovery
+	// identity) has one System image and no separate OS or App cryptex.
+	visionDevice: {
+		ipswSize: 13021336589, systemImage: "141-17569-169.dmg.aea", systemSize: 12348030976,
+		deviceTree: "DeviceTree.n301ap.im4p", deviceTreeSize: 47079,
+	},
 	phoneDevice: {ipswSize, systemImage, systemSize, cryptexImage, cryptexSize, appCryptexImage, appCryptexSize, deviceTree, deviceTreeSize, "", 0},
 	"Watch7,1":  {5578255034, "141-08453-168.dmg.aea", 5033164800, "", 0, "", 0, "DeviceTree.n207sap.im4p", 39613, "", 0},
 	// MacBook Air (M1): macOS 27.2.1 (26B131).
@@ -339,21 +347,26 @@ func install(args []string) error {
 				return fmt.Errorf("App cryptex: %w", err)
 			}
 			if *device == macDevice {
-				linkDir := filepath.Join(*root, "System/Cryptexes")
-				if err := mkdirInRoot(*root, linkDir); err != nil {
+				if err := ensureMacApplicationsLinks(*root); err != nil {
 					return err
-				}
-				link := filepath.Join(linkDir, "App")
-				if _, lerr := os.Lstat(link); os.IsNotExist(lerr) {
-					if err := os.Symlink("../Volumes/Preboot/Cryptexes/App", link); err != nil {
-						return err
-					}
 				}
 			}
 		}
 	}
 
 	step("cache")
+	if *device == visionDevice {
+		if err := checkVisionRoot(*root); err != nil {
+			return err
+		}
+		dt, _, err := readDeviceTree(treePath)
+		if err != nil {
+			return fmt.Errorf("visionOS device tree: %w", err)
+		}
+		if m, _ := dt.prop("model"); cstr(m) != visionDevice {
+			return fmt.Errorf("visionOS: unexpected device tree model %q", cstr(m))
+		}
+	}
 	if err := patchCache(cacheDir); err != nil {
 		return fmt.Errorf("shared cache: %w", err)
 	}
@@ -382,6 +395,12 @@ func install(args []string) error {
 		if err := os.WriteFile(filepath.Join(*root, f), nil, 0o644); err != nil {
 			return err
 		}
+	}
+	// From here on the app takes the root as it is, and the images go, below or by the app: a
+	// phone that restarts on its own soon after must not have a root of empty files and
+	// nothing to make it from again.
+	if err := syncRoot(*root); err != nil {
+		return err
 	}
 	if !*keep && !*local {
 		for _, name := range []string{fw.systemImage, fw.cryptexImage, fw.appCryptexImage, fw.ota} {

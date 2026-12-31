@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="cellular_status">Mobiel signaal</string>
+    <string name="cellular_status_detail">Toont het signaal, de provider en het netwerktype van deze telefoon in de statusbalk van iOS. Alleen weergave.</string>
+    <string name="cellular_status_denied">Geef iDroid de telefoonmachtiging in de Android-instellingen, keer daarna hier terug en schakel Mobiel signaal in.</string>
+</resources>

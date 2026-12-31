@@ -12,7 +12,7 @@
 cd "$(dirname "$0")/.." || exit 1
 HOST=1
 if [ "${1:-}" = --no-host ]; then HOST=0; shift; fi
-TESTS="${*:-foundation installtxn spawn fork appfork xpcreply xpcburst manyports portsets surfacetiles bigdir volattr vfsconf pwritev openlock punchrace setattrlist clone mementry mainpanel panelpower workloops workloop_sync bootfixes vmreclaim fileport killed terminate killperm dirtytrack exitquiet mincore persona auditsession settid issetugid isa portchurn devid deviceid workgroup remapshare vmcopy sendonce machnotify rwlock condtarget decoderthreads threadprobe semshare surfaceport network necpclaim kqclear kqproc kqexec kqwatch kqkill hidmotion motionattitude hidkeyboard hidmouse hidgamepad timebase itimer aio torch quickactions csreplace once location remove shebang miscfault machfault syncfile procfault bsdfault latemap sysctlfault fsfault threadfault kqfault sendfile sigstackfault sigfault}"
+TESTS="${*:-foundation installtxn spawn fork appfork xpcreply xpcburst manyports portsets surfacetiles bigdir volattr vfsconf pwritev openlock volfsopen punchrace preallocate setattrlist renamespelling clone mementry mainpanel panelpower workloops workloop_sync bootfixes vmreclaim fileport killed terminate killperm dirtytrack exitquiet exitlinger mincore persona auditsession settid issetugid isa portchurn devid deviceid workgroup remapshare vmcopy sendonce machnotify rwlock condtarget decoderthreads threadprobe semshare surfaceport network necpclaim kqclear kqproc kqexec fsevents kqwatch kqkill hidmotion motionattitude hidkeyboard hidmouse hidgamepad timebase itimer aio torch quickactions csreplace once credexec location remove shebang miscfault machfault syncfile machexc procfault bsdfault latemap sysctlfault fsfault threadfault kqfault sendfile sigstackfault sigfault faultstate evtonly acl}"
 # Android SELinux can deny the shell user pathname Unix sockets. The app and
 # local targets run this by default. A shell with permission can request it explicitly.
 if [ -z "$*" ] && [ "${IDROID_TARGET:-shell}" != shell ]; then TESTS="$TESTS loopdgram"; fi
@@ -20,6 +20,11 @@ if [ -z "$*" ]; then TESTS="$TESTS micaccess"; fi
 if [ -z "$*" ]; then TESTS="$TESTS taskdyld"; fi
 if [ -z "$*" ]; then TESTS="$TESTS sigwait"; fi
 if [ -z "$*" ]; then TESTS="$TESTS cpunumber"; fi
+if [ -z "$*" ]; then TESTS="$TESTS clockrate"; fi
+if [ -z "$*" ]; then TESTS="$TESTS spawncred"; fi
+if [ -z "$*" ]; then TESTS="$TESTS spawnsetsid"; fi
+if [ -z "$*" ]; then TESTS="$TESTS socknosigpipe"; fi
+if [ -z "$*" ] && [ "${IDROID_TARGET:-shell}" != shell ]; then TESTS="$TESTS localpeer"; fi
 if [ "${IDROID_PREPARE:-}" != skip ]; then
   # The isolated HID tests stage themselves. Only prepare the shared system
   # (which stops a running shell guest) if a test actually needs it.

@@ -135,13 +135,14 @@ STUBS.update({
         public LocalSocket accept() throws java.io.IOException { throw new java.io.IOException(); }
         public void close() throws java.io.IOException {}
     """,
-    "android.system.OsConstants": "public static final int ENOENT=2; public static boolean S_ISSOCK(int m){return false;}",
+    "android.system.OsConstants": "public static final int ENOENT=2, SHUT_RDWR=2; public static boolean S_ISSOCK(int m){return false;}",
     "android.system.ErrnoException": "public int errno = OsConstants.ENOENT;",
     "android.system.StructStat": "public int st_mode, st_uid;",
     "android.system.Os": """
         public static StructStat lstat(String p) throws ErrnoException { throw new ErrnoException(); }
         public static StructStat fstat(java.io.FileDescriptor fd) throws ErrnoException { throw new AssertionError(); }
         public static void close(java.io.FileDescriptor fd) throws ErrnoException { throw new AssertionError(); }
+        public static void shutdown(java.io.FileDescriptor fd, int how) throws ErrnoException {}
     """,
 })
 STUBS["android.content.Context"] = STUBS["android.content.Context"].replace(
@@ -435,8 +436,40 @@ public class RequestReplay {
         NetworkCallback cbUnexplained = cm.callback;
         cbUnexplained.onUnavailable();
         check(unexplained.joining() && android.os.Handler.delays.get(android.os.Handler.delays.size() - 1) == 200L);
+        check(!android.os.Handler.delays.contains(45000L));
         android.os.Handler.runLastDelayed();
         check(CarPlay.requestSession() == 0 && cm.registered.isEmpty() && !unexplained.joining());
+
+        // A retryable failure arriving right around the 45 s address timer must not be aborted
+        // by the stale expiry callback during either the 1500 ms retry backoff or 200 ms wait.
+        android.os.Handler.delayed.clear();
+        android.os.Handler.delays.clear();
+        BluetoothHandoff.Target lateRetry = CarPlay.handoffTarget();
+        lateRetry.handoff("DIRECT-OEM", "pass1234", null, 0, 2, true);
+        int lrLate1 = CarPlay.requestSession();
+        check(android.os.Handler.delays.equals(java.util.Collections.singletonList(45000L)));
+        CarPlay.approve(lrLate1);
+        NetworkCallback cbLate1 = cm.callback;
+        app.wm.fireFailure(android.net.wifi.WifiNetworkSpecifier.lastBuilt,
+                android.net.wifi.WifiManager.STATUS_LOCAL_ONLY_CONNECTION_FAILURE_NOT_FOUND);
+        cbLate1.onUnavailable();
+        check(lateRetry.joining() && android.os.Handler.delays.equals(java.util.Collections.singletonList(1500L)));
+        android.os.Handler.runLastDelayed();
+        int lrLate2 = CarPlay.requestSession();
+        check(lrLate2 != lrLate1 && lateRetry.joining());
+        check(android.os.Handler.delays.equals(java.util.Collections.singletonList(45000L)));
+        CarPlay.approve(lrLate2);
+        NetworkCallback cbLate2 = cm.callback;
+        cbLate2.onUnavailable();
+        check(lateRetry.joining() && android.os.Handler.delays.equals(java.util.Collections.singletonList(200L)));
+        app.wm.fireFailure(android.net.wifi.WifiNetworkSpecifier.lastBuilt,
+                android.net.wifi.WifiManager.STATUS_LOCAL_ONLY_CONNECTION_FAILURE_ASSOCIATION);
+        // retryStep == 1 posts the next join immediately (synchronously under this Handler stub).
+        int lrLate3 = CarPlay.requestSession();
+        check(lrLate3 != lrLate2 && lateRetry.joining());
+        check(android.os.Handler.delays.equals(java.util.Collections.singletonList(45000L)));
+        CarPlay.leave(lrLate3);
+        check(CarPlay.requestSession() == 0 && !lateRetry.joining() && android.os.Handler.delayed.isEmpty());
 
         // The target counts as used only once the deferred factory join has made its request.
         android.os.Handler.delayed.clear();
@@ -605,3 +638,315 @@ class CarPlayRequestTest(unittest.TestCase):
             subprocess.run(["javac", "--release", "8", "-Xlint:-options", "-d", tmp,
                             *folder.glob("*.java"), *sources], check=True)
             subprocess.run(["java", "-cp", tmp, "dev.idroid.panel.RequestReplay"], check=True, timeout=15)
+
+    def test_stop_shuts_down_blocked_bind_listener(self):
+        stubs = dict(STUBS)
+        stubs["android.net.LocalSocket"] = """
+            public static final int SOCKET_STREAM = 1;
+            public static volatile LocalSocket lastBound;
+            public final java.io.FileDescriptor fd = new java.io.FileDescriptor();
+            public final java.util.concurrent.CountDownLatch closed = new java.util.concurrent.CountDownLatch(1);
+            public final java.util.concurrent.atomic.AtomicInteger closeCount = new java.util.concurrent.atomic.AtomicInteger();
+            public volatile boolean closedOutsideAcceptThread;
+            public volatile String closedByThread;
+            public LocalSocket(int type) {}
+            public void bind(LocalSocketAddress addr) { lastBound = this; }
+            public java.io.FileDescriptor getFileDescriptor() { return fd; }
+            public java.io.FileDescriptor[] getAncillaryFileDescriptors() { return null; }
+            public void setSoTimeout(int ms) {}
+            public LocalSocket getPeerCredentials() { return this; }
+            public int getUid() { return 42; }
+            public java.io.InputStream getInputStream() { return new java.io.ByteArrayInputStream(new byte[0]); }
+            public java.io.OutputStream getOutputStream() { return new java.io.ByteArrayOutputStream(); }
+            public void close() throws java.io.IOException {
+                String who = Thread.currentThread().getName();
+                closedByThread = who;
+                if (!"carplay-bind".equals(who)) closedOutsideAcceptThread = true;
+                closeCount.incrementAndGet();
+                closed.countDown();
+            }
+        """
+        stubs["android.net.LocalServerSocket"] = """
+            public static volatile LocalServerSocket lastListener;
+            public final java.io.FileDescriptor fd;
+            public final java.util.concurrent.CountDownLatch accepting = new java.util.concurrent.CountDownLatch(1);
+            public final java.util.concurrent.CountDownLatch woken = new java.util.concurrent.CountDownLatch(1);
+            public final java.util.concurrent.CountDownLatch closed = new java.util.concurrent.CountDownLatch(1);
+            public final java.util.concurrent.atomic.AtomicInteger closeCount = new java.util.concurrent.atomic.AtomicInteger();
+            public volatile String closedByThread;
+            public volatile boolean closedOutsideAcceptThread;
+            public LocalServerSocket(java.io.FileDescriptor fd) throws java.io.IOException {
+                this.fd = fd;
+                lastListener = this;
+            }
+            public LocalSocket accept() throws java.io.IOException {
+                accepting.countDown();
+                try {
+                    if (!woken.await(5, java.util.concurrent.TimeUnit.SECONDS)) {
+                        throw new AssertionError("accept() stayed blocked: shutdown(SHUT_RDWR) was not called");
+                    }
+                } catch (InterruptedException e) {
+                    throw new AssertionError(e);
+                }
+                throw new java.io.IOException("shut down");
+            }
+            public void close() throws java.io.IOException {
+                closedByThread = Thread.currentThread().getName();
+                if (!"carplay-bind".equals(closedByThread)) closedOutsideAcceptThread = true;
+                closeCount.incrementAndGet();
+                closed.countDown();
+            }
+        """
+        stubs["android.system.Os"] = """
+            public static volatile java.io.FileDescriptor lastShutdownFd;
+            public static volatile int lastShutdownHow = -1;
+            public static StructStat lstat(String p) throws ErrnoException { throw new ErrnoException(); }
+            public static StructStat fstat(java.io.FileDescriptor fd) throws ErrnoException { throw new AssertionError(); }
+            public static void close(java.io.FileDescriptor fd) throws ErrnoException { throw new AssertionError(); }
+            public static void shutdown(java.io.FileDescriptor fd, int how) throws ErrnoException {
+                lastShutdownFd = fd;
+                lastShutdownHow = how;
+                android.net.LocalServerSocket l = android.net.LocalServerSocket.lastListener;
+                if (l != null && l.fd == fd && how == OsConstants.SHUT_RDWR) l.woken.countDown();
+            }
+        """
+        driver = """package dev.idroid.panel;
+import android.content.Context;
+import android.net.LocalServerSocket;
+import android.net.LocalSocket;
+import android.system.Os;
+import android.system.OsConstants;
+import java.util.concurrent.TimeUnit;
+
+public class BindShutdownReplay {
+    static void check(boolean ok, String msg) { if (!ok) throw new AssertionError(msg); }
+
+    public static void main(String[] args) throws Exception {
+        Context app = new Context();
+        CarPlay.configure(app, true);
+        BluetoothHandoff.Target target = CarPlay.handoffTarget();
+        target.handoff("DIRECT-CAR", "pass1234", "192.0.2.1", 7000);
+        CarPlay.approve(CarPlay.requestSession());
+
+        LocalSocket bound = LocalSocket.lastBound;
+        LocalServerSocket listener = LocalServerSocket.lastListener;
+        check(bound != null && listener != null, "bind server not started");
+        check(listener.accepting.await(5, TimeUnit.SECONDS), "carplay-bind did not enter accept()");
+
+        CarPlay.stop();
+
+        check(Os.lastShutdownFd == bound.fd && Os.lastShutdownHow == OsConstants.SHUT_RDWR,
+                "stop() did not call Os.shutdown(boundFd, SHUT_RDWR)");
+        check(listener.closed.await(5, TimeUnit.SECONDS), "listener was not closed after stop()");
+        check(bound.closed.await(5, TimeUnit.SECONDS), "bound socket was not closed after stop()");
+        check(!listener.closedOutsideAcceptThread, "listener was closed off carplay-bind thread");
+        check(!bound.closedOutsideAcceptThread, "bound socket was closed off carplay-bind thread");
+        check(listener.closeCount.get() == 1, "listener closeCount=" + listener.closeCount.get());
+        check(bound.closeCount.get() == 1, "bound closeCount=" + bound.closeCount.get());
+        check("carplay-bind".equals(listener.closedByThread), "listener closed by " + listener.closedByThread);
+        check("carplay-bind".equals(bound.closedByThread), "bound closed by " + bound.closedByThread);
+
+        // If the bind listener exits on its own (accept failure), it detaches server/bound
+        // before closing so stop() does not call Os.shutdown() on a closed descriptor and a
+        // subsequent handoff can start a fresh listener.
+        Os.lastShutdownFd = null;
+        Os.lastShutdownHow = -1;
+        CarPlay.configure(app, true);
+        BluetoothHandoff.Target t2 = CarPlay.handoffTarget();
+        t2.handoff("DIRECT-CAR-2", "pass1234", "192.0.2.1", 7000);
+        CarPlay.approve(CarPlay.requestSession());
+        LocalSocket bound2 = LocalSocket.lastBound;
+        LocalServerSocket listener2 = LocalServerSocket.lastListener;
+        check(listener2 != listener && listener2.accepting.await(5, TimeUnit.SECONDS), "second listener not accepting");
+        listener2.woken.countDown(); // simulate spontaneous accept() IOException
+        check(listener2.closed.await(5, TimeUnit.SECONDS), "failed listener did not close");
+        check(bound2.closed.await(5, TimeUnit.SECONDS), "failed bound socket did not close");
+        // A later handoff recreates the listener instead of reusing the dead one.
+        BluetoothHandoff.Target t3 = CarPlay.handoffTarget();
+        t3.handoff("DIRECT-CAR-3", "pass1234", "192.0.2.2", 7000);
+        CarPlay.approve(CarPlay.requestSession());
+        LocalServerSocket listener3 = LocalServerSocket.lastListener;
+        check(listener3 != listener2 && listener3.accepting.await(5, TimeUnit.SECONDS), "replacement listener not started");
+        CarPlay.stop();
+        check(listener3.closed.await(5, TimeUnit.SECONDS), "replacement listener not closed on stop");
+        check(LocalSocket.lastBound.closed.await(5, TimeUnit.SECONDS), "replacement bound socket not closed on stop");
+        check(!LocalSocket.lastBound.closedOutsideAcceptThread && LocalSocket.lastBound.closeCount.get() == 1,
+                "replacement bound socket closed off thread or more than once");
+    }
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            base = {"ErrnoException": " extends Exception", "LocalSocket": " implements java.io.Closeable"}
+            for qualified, body in stubs.items():
+                package, name = qualified.rsplit(".", 1)
+                decl = f"package {package}; public class {name}{base.get(name, '')} {{{body}}}\n"
+                (folder / (name + ".java")).write_text(decl)
+            (folder / "BindShutdownReplay.java").write_text(driver)
+            sources = [PANEL / (name + ".java") for name in
+                       ("CarPlay", "CarPlayRoute", "BluetoothHandoff", "LocalSocketInput")]
+            subprocess.run(["javac", "--release", "8", "-Xlint:-options", "-d", tmp,
+                            *folder.glob("*.java"), *sources], check=True)
+            subprocess.run(["java", "-cp", tmp, "dev.idroid.panel.BindShutdownReplay"], check=True, timeout=15)
+
+    def test_failed_new_join_preserves_existing_session(self):
+        stubs = dict(STUBS)
+        stubs["android.net.wifi.WifiNetworkSpecifier"] = """
+            public static String lastSsid;
+            public static boolean lastHidden;
+            public static boolean lastWpa3;
+            public static int[] lastChannels;
+            public static WifiNetworkSpecifier lastBuilt;
+            public final String ssid;
+            public final boolean hidden;
+            public final boolean wpa3;
+            public WifiNetworkSpecifier(String ssid, boolean hidden, boolean wpa3) {
+                this.ssid = ssid;
+                this.hidden = hidden;
+                this.wpa3 = wpa3;
+            }
+            public static class Builder {
+                private String ssid;
+                private boolean hidden;
+                private boolean wpa3;
+                private int[] channels;
+                private static void checkAscii(String s) {
+                    for (int i = 0; i < s.length(); i++) {
+                        if (s.charAt(i) > 0x7f) {
+                            throw new IllegalArgumentException("passphrase is not ASCII");
+                        }
+                    }
+                }
+                public Builder setPreferredChannelsFrequenciesMhz(int[] mhz) { channels = mhz; return this; }
+                public Builder setSsid(String s) { ssid = s; return this; }
+                public Builder setWpa2Passphrase(String s) { checkAscii(s); wpa3 = false; return this; }
+                public Builder setWpa3Passphrase(String s) { checkAscii(s); wpa3 = true; return this; }
+                public Builder setIsHiddenSsid(boolean h) { hidden = h; return this; }
+                public static int retryBuildCount;
+                public WifiNetworkSpecifier build() {
+                    if ("THROW-BUILD".equals(ssid)) {
+                        throw new IllegalArgumentException("bad specifier");
+                    }
+                    if ("THROW-ON-RETRY".equals(ssid) && ++retryBuildCount > 1) {
+                        throw new IllegalArgumentException("retry specifier failed");
+                    }
+                    lastSsid = ssid;
+                    lastHidden = hidden;
+                    lastWpa3 = wpa3;
+                    lastChannels = channels;
+                    lastBuilt = new WifiNetworkSpecifier(ssid, hidden, wpa3);
+                    return lastBuilt;
+                }
+            }
+        """
+        stubs["dev.idroid.panel.WifiLink"] = """
+            static int announced;
+            static boolean failNextRefresh;
+            static void refresh() {
+                if (failNextRefresh) {
+                    failNextRefresh = false;
+                    throw new RuntimeException("refresh failed");
+                }
+                announced = CarPlay.requestSession();
+            }
+            static java.io.File socketPath(android.content.Context c) { return new java.io.File("unused"); }
+        """
+        driver = """package dev.idroid.panel;
+import android.content.Context;
+import android.net.ConnectivityManager;
+import android.os.Handler;
+import java.nio.charset.StandardCharsets;
+
+public class FailedJoinReplay {
+    static void check(boolean ok, String msg) { if (!ok) throw new AssertionError(msg); }
+
+    public static void main(String[] args) {
+        Context app = new Context();
+        CarPlay.configure(app, true);
+        BluetoothHandoff.Target active = CarPlay.handoffTarget();
+        active.handoff("ACTIVE-CAR", "pass1234", "192.0.2.1", 7000);
+        int activeSession = CarPlay.requestSession();
+        check(activeSession != 0, "active session was not created");
+        CarPlay.approve(activeSession);
+        ConnectivityManager.NetworkCallback activeCb = app.cm.callback;
+        check(activeCb != null && app.cm.registered.contains(activeCb), "active request was not registered");
+        android.net.Network wifi = new android.net.Network();
+        activeCb.onAvailable(wifi);
+        activeCb.onCapabilitiesChanged(wifi, new android.net.NetworkCapabilities());
+        activeCb.onLinkPropertiesChanged(wifi, new android.net.LinkProperties());
+        CarPlay.Link activeRoute = CarPlay.route();
+        android.net.wifi.WifiManager wm = app.getSystemService(android.net.wifi.WifiManager.class);
+        check(activeRoute != null && activeRoute.session == activeSession, "active route was not published");
+        check(wm.lastMulticastLock != null && wm.lastMulticastLock.isHeld(), "multicast lock was not acquired");
+        check(!active.requestSpent(), "active handoff must not be spent");
+
+        // 8 non-ASCII UTF-8 characters (16 bytes): accepted by BluetoothHandoff.text() and
+        // CarPlay.join() length check, then rejected by WifiNetworkSpecifier.Builder.
+        String nonAscii = "\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9";
+        check(nonAscii.length() == 8 && nonAscii.getBytes(StandardCharsets.UTF_8).length == 16,
+                "bad non-ASCII passphrase fixture");
+        BluetoothHandoff.Target incoming = CarPlay.handoffTarget();
+        incoming.handoff("BAD-CAR", nonAscii, "192.0.2.2", 7000);
+        check(CarPlay.requestSession() == activeSession, "failed retryStep=0 join cleared active session");
+        check(CarPlay.route() == activeRoute, "failed retryStep=0 join cleared active route");
+        check(wm.lastMulticastLock.isHeld(), "failed retryStep=0 join released multicast lock");
+        check(app.cm.registered.contains(activeCb), "failed retryStep=0 join released active callback");
+        check(active.joining() && !active.requestSpent(), "failed retryStep=0 join detached active handoff");
+        check(!incoming.joining() && incoming.requested() && incoming.requestSpent(),
+                "failed retryStep=0 handoff must be marked spent");
+
+        // Build failure on a new SSID with retryStep=0 must also preserve active.
+        BluetoothHandoff.Target buildFail = CarPlay.handoffTarget();
+        buildFail.handoff("THROW-BUILD", "pass1234", "192.0.2.3", 7000);
+        check(CarPlay.requestSession() == activeSession, "build failure on new SSID cleared active session");
+        check(CarPlay.route() == activeRoute, "build failure on new SSID cleared active route");
+        check(wm.lastMulticastLock.isHeld(), "build failure on new SSID released multicast lock");
+        check(app.cm.registered.contains(activeCb), "build failure on new SSID released active callback");
+        check(buildFail.requested() && buildFail.requestSpent(), "build failure handoff must be marked spent");
+
+        // After replacing request with next, a failure in WifiLink.refresh() must release next.
+        WifiLink.failNextRefresh = true;
+        BluetoothHandoff.Target next = CarPlay.handoffTarget();
+        next.handoff("NEXT-CAR", "pass5678", "192.0.2.4", 7000);
+        check(CarPlay.requestSession() == 0, "post-install refresh failure left broken request active");
+        check(!next.joining() && next.requestSpent(), "post-install refresh failure left next handoff joined");
+        check(active.requestSpent(), "replaced handoff must be marked spent");
+
+        // retryStep > 0 failure on the active handoff itself must release it (matching join() guard).
+        Handler.delayed.clear();
+        Handler.delays.clear();
+        BluetoothHandoff.Target retry = CarPlay.handoffTarget();
+        retry.handoff("THROW-ON-RETRY", "pass1234", null, 0, 2, true);
+        int retrySession = CarPlay.requestSession();
+        check(retrySession != 0, "retry fixture session was not created");
+        CarPlay.approve(retrySession);
+        ConnectivityManager.NetworkCallback retryCb = app.cm.callback;
+        check(retryCb != null && app.cm.registered.contains(retryCb), "retry callback was not registered");
+        android.net.wifi.WifiNetworkSpecifier badSpec = android.net.wifi.WifiNetworkSpecifier.lastBuilt;
+        app.wm.fireFailure(badSpec, android.net.wifi.WifiManager.STATUS_LOCAL_ONLY_CONNECTION_FAILURE_NOT_FOUND);
+        retryCb.onUnavailable();
+        check(Handler.delays.get(Handler.delays.size() - 1) == 1500L, "factory retry was not scheduled");
+        Handler.runLastDelayed();
+        check(android.net.wifi.WifiNetworkSpecifier.Builder.retryBuildCount == 2,
+                "retryStep>0 build was not attempted");
+        check(CarPlay.requestSession() == 0, "retryStep>0 failure on active handoff kept stale session");
+        check(!app.cm.registered.contains(retryCb), "retryStep>0 failure did not unregister active callback");
+        check(!retry.joining() && retry.requestSpent(), "retryStep>0 failure left retry handoff joining");
+
+        CarPlay.stop();
+    }
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            base = {"ErrnoException": " extends Exception", "LocalSocket": " implements java.io.Closeable"}
+            for qualified, body in stubs.items():
+                package, name = qualified.rsplit(".", 1)
+                decl = f"package {package}; public class {name}{base.get(name, '')} {{{body}}}\n"
+                (folder / (name + ".java")).write_text(decl)
+            (folder / "FailedJoinReplay.java").write_text(driver)
+            sources = [PANEL / (name + ".java") for name in
+                       ("CarPlay", "CarPlayRoute", "BluetoothHandoff", "LocalSocketInput")]
+            subprocess.run(["javac", "--release", "8", "-Xlint:-options", "-d", tmp,
+                            *folder.glob("*.java"), *sources], check=True)
+            subprocess.run(["java", "-cp", tmp, "dev.idroid.panel.FailedJoinReplay"], check=True, timeout=15)

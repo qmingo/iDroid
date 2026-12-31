@@ -2,6 +2,8 @@
 
 package dev.idroid.panel;
 
+import java.util.List;
+
 /** First usable Camera2 source for each guest lens, in Android's enumeration order. */
 final class CameraSelection<T> {
     enum Request { INVENTORY, FRONT, BACK, WIDE, PREFER_WIDE }
@@ -48,6 +50,58 @@ final class CameraSelection<T> {
         }
     }
 
+    // Native stops on the active rear source. The same focal length on two
+    // different sensors need not give the same field of view.
+    static final class Lens {
+        final String id;
+        final float factor;
+        final float closestDiopters;
+        final boolean standalone;
+        final boolean hasFlash;
+
+        Lens(String id, float factor, float closestDiopters, boolean standalone, boolean hasFlash) {
+            this.id = id;
+            this.factor = factor;
+            this.closestDiopters = closestDiopters;
+            this.standalone = standalone;
+            this.hasFlash = hasFlash;
+        }
+    }
+
+    static float relativeField(float focal, float width, float height) {
+        if (!(focal > 0 && width > 0 && height > 0)
+                || !Float.isFinite(focal) || !Float.isFinite(width) || !Float.isFinite(height)) return 0;
+        return focal / Math.max(width, height);
+    }
+
+    static float maximum(List<Lens> lenses) {
+        float max = 1;
+        for (Lens lens : lenses) max = Math.max(max, lens.factor);
+        return max;
+    }
+
+    // The guest can crop a wider frame, but cannot recover pixels outside a
+    // telephoto frame. Switch up only at the native factor. Allow a small
+    // dead band on the way back to avoid reopening on slider jitter.
+    // null denotes the original source, including the ultra-wide baseline.
+    static Lens selectLens(List<Lens> lenses, float requested, Lens active, float focusDiopters) {
+        return selectLens(lenses, requested, active, focusDiopters, false);
+    }
+
+    static Lens selectLens(List<Lens> lenses, float requested, Lens active, float focusDiopters,
+                           boolean requireFlash) {
+        if (!Float.isFinite(requested) || requested <= 1) return null;
+        Lens best = null;
+        for (Lens lens : lenses) {
+            if (requireFlash && !lens.hasFlash) continue;
+            if (lens.closestDiopters > 0 && focusDiopters > lens.closestDiopters * 1.1f) continue;
+            float threshold = lens == active ? lens.factor * 0.98f : lens.factor;
+            if (requested >= threshold && (best == null || lens.factor > best.factor))
+                best = lens;
+        }
+        return best;
+    }
+
     /**
      * Translates a guest zoom factor (>= 1x) relative to the selected Camera2 source's
      * baseline ratio (e.g., 0.6x for ultra-wide or 1.0x for main wide), clamped to the
@@ -64,13 +118,73 @@ final class CameraSelection<T> {
     }
 
     /**
-     * Maximum guest zoom factor (relative to the source's baseline ratio) that Camera2 can
-     * satisfy optically/in-hardware. Returns 1.0f when Camera2 zoom is unavailable.
+     * Legacy mode 10 accepts the whole Camera2 range, including digital zoom.
      */
     static float maxGuestZoom(Float baseZoom, Float minZoom, Float maxZoom) {
         if (minZoom == null || maxZoom == null || maxZoom < minZoom || maxZoom <= 0f) return 1.0f;
         float base = baseZoom != null && Float.isFinite(baseZoom) && baseZoom > 0f ? baseZoom : 1.0f;
         float relativeMax = maxZoom / base;
         return Float.isFinite(relativeMax) && relativeMax > 1.0f ? relativeMax : 1.0f;
+    }
+
+    /**
+     * Maximum video frame rate to advertise to the guest for a lens: 60 when the phone has
+     * headroom, the preview stream's minimum frame duration supports 60 fps (<= 17 ms), any
+     * paired non-JPEG YUV still stream also supports 60 fps (<= 17 ms), and Camera2 exposes
+     * an AE target FPS range with an upper bound of 60 fps; otherwise 30.
+     * Pass pairedYuvStillMinFrameDurationNs = 0 when there is no separate YUV still stream
+     * (e.g., preview-only or JPEG still output, which is not part of the repeating preview).
+     */
+    static int advertisedMaxFrameRate(boolean constrainedMemory, int[] lowers, int[] uppers,
+                                      long previewMinFrameDurationNs,
+                                      long pairedYuvStillMinFrameDurationNs) {
+        if (constrainedMemory) return 30;
+        if (previewMinFrameDurationNs <= 0 || previewMinFrameDurationNs > 17_000_000L) return 30;
+        if (pairedYuvStillMinFrameDurationNs < 0 || pairedYuvStillMinFrameDurationNs > 17_000_000L) return 30;
+        if (lowers == null || uppers == null || lowers.length != uppers.length) return 30;
+        for (int i = 0; i < uppers.length; i++) {
+            if (lowers[i] > 0 && uppers[i] >= lowers[i] && uppers[i] == 60) return 60;
+        }
+        return 30;
+    }
+
+    /**
+     * Returns the rear Camera2 source that supplies live frames for "Back Camera" under the
+     * current Prefer Ultra Wide setting so capability advertisement matches open().
+     */
+    static <T> T rearCapabilitySource(boolean preferWide, T back, T wide) {
+        return preferWide && wide != null ? wide : back;
+    }
+
+    /**
+     * Selects the best Camera2 AE target FPS range index with upper == 60 when the guest
+     * explicitly requests 60 fps (requestedMax == 60). Returns -1 for lower or intermediate
+     * limits (such as 30 or 50 fps) so Camera2 never exceeds the guest's explicit maximum.
+     */
+    static int selectFpsRangeIndex(int[] lowers, int[] uppers, int requestedMin, int requestedMax) {
+        if (requestedMax != 60) return -1;
+        if (lowers == null || uppers == null || lowers.length != uppers.length) return -1;
+        int minReq = requestedMin > 0 ? Math.min(requestedMin, 60) : 15;
+        int best = -1;
+        int bestLowerPenalty = Integer.MAX_VALUE;
+        for (int i = 0; i < lowers.length; i++) {
+            int lo = lowers[i], hi = uppers[i];
+            if (lo <= 0 || hi < lo || hi != 60) continue;
+            // Prefer an exact match on lower, else the closest lower
+            // (favoring lower <= minReq so exposure can still adapt slightly if exact match is absent).
+            int lowerPenalty;
+            if (lo == minReq) {
+                lowerPenalty = 0;
+            } else if (lo < minReq) {
+                lowerPenalty = (minReq - lo);
+            } else {
+                lowerPenalty = (lo - minReq) + 500;
+            }
+            if (best < 0 || lowerPenalty < bestLowerPenalty) {
+                best = i;
+                bestLowerPenalty = lowerPenalty;
+            }
+        }
+        return best;
     }
 }

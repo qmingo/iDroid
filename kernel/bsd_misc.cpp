@@ -13,17 +13,20 @@
 #include <atomic>
 #include <cstring>
 #include <ctime>
+#include <vector>
 
 #include "commpage.h"
 #include "darwin.h"
 #include "device_id.h"
 #include "fileport.h"
+#include "fsevents.h"
 #include "identity.h"
 #include "ipc.h"
 #include "kevent.h"
 #include "loader.h"
 #include "log.h"
 #include "path.h"
+#include "persona.h"
 #include "mig.h"
 #include "proc.h"
 #include "shm.h"
@@ -80,13 +83,13 @@ struct AuditSession {
   uint64_t flags;
 };
 struct AuditTable {
-  static constexpr int kCapacity = 128;
+  static constexpr int kCapacity = 512;
   shm::Lock changes;  // serialize creation, adoption and new port references
   shm::Lock lock;
   int32_t next_asid;
   AuditSession sessions[kCapacity];
 };
-static_assert(sizeof(AuditTable) <= 16 * 1024);  // preallocated by proc::init_first
+static_assert(sizeof(AuditTable) <= 32 * 1024);  // preallocated by proc::init_first
 std::atomic<AuditTable*> g_audit;
 
 AuditTable* audit_table() {
@@ -130,19 +133,19 @@ AuditSession* audit_alloc_locked(AuditTable* t, int32_t asid) {
 // Caller holds changes. IPC message construction reads the audit table
 // with the IPC lock held, so never query ports under the table lock.
 void audit_make_room(AuditTable* t, int32_t requested) {
-  int32_t ids[AuditTable::kCapacity];
-  int n = 0;
+  std::vector<int32_t> ids;
+  ids.reserve(AuditTable::kCapacity);
   {
     shm::Hold h(t->lock);
     for (const auto& s : t->sessions) {
       if (!s.used || s.asid == requested) return;
-      if (s.asid != 100000) ids[n++] = s.asid;
+      if (s.asid != 100000) ids.push_back(s.asid);
     }
   }
-  for (int i = 0; i < n; ++i) {
-    if (proc::audit_session_in_use(ids[i])) continue;
+  for (int32_t id : ids) {
+    if (proc::audit_session_in_use(id)) continue;
     shm::Hold h(t->lock);
-    if (auto* s = audit_find_locked(t, ids[i])) s->used = false;
+    if (auto* s = audit_find_locked(t, id)) s->used = false;
     return;
   }
 }
@@ -156,6 +159,24 @@ bool copy_out_audit_addr(const AuditSession& s, uint64_t dst, size_t len) {
   memcpy(buf + 12, s.termid, 24);
   memcpy(buf + 36, &s.asid, 4);
   memcpy(buf + 40, &s.flags, 8);
+  size_t head = len < sizeof buf ? len : sizeof buf;
+  if (head && !copy_out(dst, buf, head)) return false;
+  if (len > sizeof buf && !zero_guest(dst + sizeof buf, len - sizeof buf)) return false;
+  return true;
+}
+
+// auditpinfo_addr_t (56 bytes on 64-bit Darwin) inserts 4 bytes of alignment padding
+// between ap_asid (offset 40) and uint64_t ap_flags (offset 48). Caller passes dst = a[1] + 4
+// and len = buffer_len - 4 (at least 52 bytes).
+bool copy_out_audit_pinfo_addr(const AuditSession& s, uint64_t dst, size_t len) {
+  if (!vm::range_in_guest(dst, len)) return false;
+  uint8_t buf[52] = {};
+  memcpy(buf + 0, &s.auid, 4);
+  memcpy(buf + 4, &s.mask_s, 4);
+  memcpy(buf + 8, &s.mask_f, 4);
+  memcpy(buf + 12, s.termid, 24);
+  memcpy(buf + 36, &s.asid, 4);
+  memcpy(buf + 44, &s.flags, 8);
   size_t head = len < sizeof buf ? len : sizeof buf;
   if (head && !copy_out(dst, buf, head)) return false;
   if (len > sizeof buf && !zero_guest(dst + sizeof buf, len - sizeof buf)) return false;
@@ -186,7 +207,7 @@ PersonaTable* personas() {
       // kpersona_palloc when id 1000 already exists; containermanagerd validates queries by it.
       persona_fill(g_personas->info[0], 1000, 5 /*PERSONA_DEFAULT*/, 501,
                    "FEEDEEEE-DDDD-CCCC-BBBB-0000000001F5");
-      persona_fill(g_personas->info[1], 1001, 6 /*PERSONA_SYSTEM_PROXY*/, 0, "systemproxy");
+      persona_fill(g_personas->info[1], kPresetProxyPersona, 6 /*PERSONA_SYSTEM_PROXY*/, 0, "systemproxy");
       g_personas->n = 2;
       g_personas->next_id = 2;
       // A watch's launchd spawns nothing into a persona, and its daemons still ask for the
@@ -229,16 +250,19 @@ Sys fileport_makeport(int fd, uint64_t name_out) {
 Sys fileport_makefd(uint32_t name) {
   uint64_t key;
   if (ipc::kobject_of(name, &key) != mig::Kobj::kFileport) return Sys::fail(d::EINVAL_);
-  int fd = fileport::copy(key);
+  bool duplicated = false;
+  int fd = fileport::copy(key, &duplicated);
   if (fd < 0) {
     int error = errno;
     ILOG(kMissing, "fileport_makefd: %s", strerror(error));
     return Sys::fail(d::err(error));
   }
+  if (!duplicated) net_fd_received(fd);
+  fsevents::fd_received(fd);
   return Sys::ok(static_cast<uint64_t>(fd));
 }
 
-Sys persona_call(const uint64_t* a) {
+Sys persona_call(Ctx& c, const uint64_t* a) {
   // persona(operation, flags, kpersona_info* info, uid_t* id, size_t* idlen, char* path)
   uint32_t op = static_cast<uint32_t>(a[0]);
   PersonaTable* t = personas();
@@ -248,6 +272,17 @@ Sys persona_call(const uint64_t* a) {
   if (op == 6 && a[3] && !copy_in(&about, a[3], 4)) return Sys::fail(d::EFAULT_);
   if (op == 10 && a[3] && !copy_in(&about, a[3] + 20, 4)) return Sys::fail(d::EFAULT_);
   uint32_t current = proc::persona_of_pid(about);
+  // XNU current_persona_get_id(): GET (4) and INFO (5, id == 0) observe the calling
+  // thread's adopted voucher persona before falling back to the process persona, while
+  // PIDINFO (6, 10) always reports the target process's persona.
+  if (op == 4 || op == 5) {
+    ThreadHost* th = c.th ? c.th : self_thread();
+    uint64_t key = th ? __atomic_load_n(&th->thread_port_key, __ATOMIC_ACQUIRE) : 0;
+    if (!key && th && th->thread_port) key = ipc::kobject_key(th->thread_port, mig::Kobj::kThread);
+    uint32_t vp = proc::kNoPersona;
+    if (key && ipc::thread_voucher_persona_by_key(key, &vp) && vp != proc::kNoPersona)
+      current = vp;
+  }
   auto id_of_buf = [](const uint8_t* buf) { uint32_t v; memcpy(&v, buf + 4, 4); return v; };
   auto type_of_buf = [](const uint8_t* buf) { int32_t v; memcpy(&v, buf + 8, 4); return v; };
   switch (op) {
@@ -373,6 +408,15 @@ Sys persona_call(const uint64_t* a) {
 
 }  // namespace
 
+uint32_t received_persona(uint32_t sent) {
+  const uint32_t own = proc::self_persona();
+  if (own == sent) return sent;
+  PersonaTable* t = personas();
+  if (!t) return sent;
+  shm::Hold h(t->lock);
+  return persona_for_receiver(t->info, t->n, own, sent);
+}
+
 int32_t audit_auid_of(int32_t asid) {
   auto* t = audit_table();
   shm::Hold h(t->lock);
@@ -384,6 +428,13 @@ AuditIdentity audit_identity_of_pid(int32_t pid) {
   shm::Hold change(audit_table()->changes);
   int32_t asid = proc::asid_of_pid(pid);
   return {asid, audit_auid_of(asid)};
+}
+
+bool responsible_identity(int32_t pid, proc::ResponsibleProcess* out, int32_t* auid) {
+  shm::Hold change(audit_table()->changes);
+  if (!proc::responsible_process_of(pid, out)) return false;
+  *auid = audit_auid_of(out->asid);
+  return true;
 }
 
 // launchd's exit status after reboot(): the app (Kernel.watchEnd) tells a shut down from a
@@ -428,18 +479,9 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     }
     case B_memorystatus_control: {
       // (command, pid, flags, buffer, buffersize)
-      uint32_t cmd = static_cast<uint32_t>(a[0]);
-      switch (cmd) {
-        case 1:   // GET_PRIORITY_LIST: no entries
-        case 3:   // GET_SNAPSHOT
-          *out = Sys::ok(0);
-          return true;
-        case 2:   // SET_PRIORITY_PROPERTIES
-        default:
-          ILOG(kTrap, "  memorystatus_control cmd %u pid %d", cmd, static_cast<int>(a[1]));
-          *out = Sys::ok(0);
-          return true;
-      }
+      *out = proc::memorystatus_control(static_cast<uint32_t>(a[0]), static_cast<int32_t>(a[1]),
+                                        static_cast<uint32_t>(a[2]), a[3], a[4]);
+      return true;
     }
     case B_memorystatus_get_level:
       if (a[0]) {
@@ -554,7 +596,7 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         return true;
       }
       if (cmd == 28 /*A_GETPINFO_ADDR*/) {
-        if (!a[1] || len < 44) { *out = Sys::fail(d::EINVAL_); return true; }
+        if (!a[1] || len < 56) { *out = Sys::fail(d::EINVAL_); return true; }
         int32_t pid = 0;
         if (!copy_in(&pid, a[1], 4)) { *out = Sys::fail(d::EFAULT_); return true; }
         AuditSession snap{};
@@ -567,7 +609,7 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
           if (!s) { *out = Sys::fail(d::EINVAL_); return true; }
           snap = *s;
         }
-        *out = copy_out_audit_addr(snap, a[1] + 4, len - 4) ? Sys::ok(0) : Sys::fail(d::EFAULT_);
+        *out = copy_out_audit_pinfo_addr(snap, a[1] + 4, len - 4) ? Sys::ok(0) : Sys::fail(d::EFAULT_);
         return true;
       }
       *out = Sys::ok(0);
@@ -792,7 +834,7 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       return true;
     }
     case B_persona:
-      *out = persona_call(a);
+      *out = persona_call(c, a);
       return true;
     case B_fileport_makeport:
       *out = fileport_makeport(static_cast<int>(a[0]), a[1]);

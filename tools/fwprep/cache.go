@@ -237,6 +237,14 @@ var codePatches = []codePatch{
 		words: []uint32{0x911E8108}},
 	{addr: 0x1B41B2640, cpuSubcache: ".13", always: true, padCPU: true, sum: "1239d82441fbff8dac609ced4f401f6f5aba694f4442a062fb46c0ca8a689db0",
 		words: []uint32{0x911E8108}},
+	// AVIOKitOutputSettingsAssistantVideoEncoderCapabilities on iPhone 24B156:
+	// averageNonDroppableFrameIntervalIsSupportedByDefaultEncoderForVideoCodec:
+	// assumes any H.264 encoder supports temporal layers. The software encoder
+	// rejects AverageNonDroppableFrameRate, so AVAssetWriterInput throws on
+	// AVOutputSettingsAssistant's own 60 fps preset (#4572). Report NO here
+	// (mov w0, #0; ret) to omit that hint and keep ExpectedFrameRate intact.
+	{addr: 0x19692D6E4, phone: true, sum: "25bf99d71a3670d53ce414cec458f5dca0d00305cfa6694de97b6d7f359001e5",
+		words: []uint32{0x52800000, 0xD65F03C0}},
 	// H264SW (24B156): a non-reference B picture can repeat the preceding reference's
 	// frame_num in some streams. With gaps enabled, treating that as a full wrap fills
 	// the reference list with missing pictures and turns subsequent frames green (#2139).
@@ -1058,6 +1066,7 @@ var duoCodePatches = []codePatch{
 }
 
 // macOS 27.2.1 (26B131, MacBookAir10,1).
+const macCacheUUID = "c208f2eb29b03d9eba5645fd90e37b16"
 const macNativeGlyphAddr = 0x18F2F57EC
 
 // libsystem_malloc's xzone pointer-range reservation
@@ -1074,16 +1083,87 @@ var macCodePatches = []codePatch{
 	// Metal path. IconServices then caches just the coloured enclosure.
 	// Choose the scale before CoreUI computes both the transform and the bounds.
 	{addr: macNativeGlyphAddr, sum: "e10ae31aa3d6786c60df39869a99d9d07b89b7a79a6041fd6940598a83edd1a0", words: []uint32{0x5280001A}},
+
+	// QuartzCore's vibrant text (CA::OGL::render_vibrant_color_matrix) loses its layer's
+	// opacity in a window drawn into a kept copy: copying the backdrop sets the current
+	// color to 1, and the function reads it only after that, so the sidebar labels of an
+	// unfocused Finder window stay bright. Read the color from the graphics state, as the
+	// caller (emit_filter) does: ldr x8, [x19, #0x2d8]; ldr d1, [x8, #0x20].
+	{addr: 0x18DEB6E6C, sum: "8827bb009e0a8b6285424166efa0775023ce98505b067fdfddf8131cb9ad65ca", words: []uint32{0xF9416E68, 0xFD401101}},
+}
+
+// visionOS 27.2.1 (24N124, N301AP). Display compatibility and simulated input
+// sites adapted from Dennis Aleynikov, tiann/iDroid#3576, f04eb4f3 (GPL-3.0-or-later).
+// In particular no pointing events are delivered by the physical headset driver.
+var visionCodePatches = []codePatch{
+	// No Bora MSG frame clock. Use the non-MSG scheduling path.
+	{addr: 0x25A636204, sum: "59f6578039ee28cd7c0a6ddd95b2f110cb87461440d24b9fbaa903076d112d45", words: []uint32{0x52800000, 0xD65F03C0}},
+	{addr: 0x25A636280, sum: "fab6546beb41e1491b7057f2f410fd469df582e4eb1aa8ca183e796b6493689d", words: []uint32{0x52800000, 0xD65F03C0}},
+	{addr: 0x25A5EBE18, sum: "028031523364a1d7f4d2782ab1e913ccbb5ffd34e5bda5551aff36d87d300d9f", words: []uint32{branch(0x25A5EBE18, 0x25A5EBE30)}},
+	// CVCalibration can return no result for a virtual panel. Let the
+	// display mode manager consume the empty calibration value.
+	{addr: 0x1D70EF03C, sum: "c74aa1994ee5892bb5c765a9a733bc01705b903ad946923b3cbc6a8dfbdb4afb", words: []uint32{branch(0x1D70EF03C, 0x1D70EF028)}},
+	// There is no depth-camera stream. Return an empty depth processor
+	// to RealitySimulation instead of constructing FusedDepth's tracker.
+	{addr: 0x1D439E130, sum: "c8e79cf1c9b3b14c65f6448d72a9a83e0fa02ae02687ca9d78e548462a5256e2", words: []uint32{0xA9007F1F, branch(0x1D439E134, 0x1D439E1D4)}},
+	// The second FusedDepth factory (CoreRE+0x11c6448) returns the
+	// same empty result using the caller's indirect result register.
+	{addr: 0x1D4298448, sum: "833815e35c3412aa91317bcf4c98e683f6c8d43e2838dac4a7754ca0c32abf66", words: []uint32{0xA9007D1F, 0xD65F03C0}},
+	// With no SLAM pose stream, use ARKit's fixed head pose fallback.
+	{addr: 0x2B662850C, sum: "9fdfc341010f45bc45c782f0fa83155c3e4fb94f8ededa30cb00cc1f51cc12c8", words: []uint32{0xD65F03C0, 0xD503201F}},
+	{addr: 0x2B666E6A4, sum: "0ccd411a49940b4907ebf7e898344c18249e8141f3766668e69b316f234ffc19", words: []uint32{0xB98A5108, 0x8B080008, 0xD503201F}},
+	{addr: 0x2B675D03C, sum: "30a4cfbd71e1295e9de30262d31a73729ef05b60be0e1f995c17bfe841db328d", words: []uint32{0xB98A5108, 0x8B080000, 0xD503201F}},
+	{addr: 0x2B675D04C, sum: "dbf84fc27104df11499083d5cab9e45e0da6ebeb4768f481ace61a7bea229f96", words: []uint32{0x52800000, 0xD65F03C0}},
+	// RealitySimulation's simulated headset, digitizer-to-gaze and
+	// digitizer-to-hand converters, pointer, placement and tracking.
+	{addr: 0x25F250AE4, sum: "6568438e8eece4365e147df5e56d4529e4bbeb49fa2baba9145b279084ed6968", words: []uint32{0x52800000}},
+	{addr: 0x25F250B44, sum: "f28386d59dbb578364587337e41d7164b9db371180265f0cf8fbdae2c555d563", words: []uint32{0x52800000}},
+	{addr: 0x25F1AF718, sum: "69d15241a7d75b5ef8bd850e56dfac47a7139c839973161e74efd785d1c2bce6", words: []uint32{0x52800000}},
+	{addr: 0x25F1AF8B0, sum: "9a78119cd8af1470f3221b5a63f30f9538f3ffc5fa8070dd97f31d42b71be3f9", words: []uint32{0x52800000}},
+	{addr: 0x25F17855C, sum: "db08609fc595dc6acfba75e2bb1c616a305594de5664cecad6d95d2829f08347", words: []uint32{0x52800000}},
+	{addr: 0x25F1E4540, sum: "baee52f3dcb0f4453a6a9cce822783fb5df301ecc604b1b97f9d440a32b87d36", words: []uint32{0x52800000}},
+	{addr: 0x25F1E4884, sum: "9e94266486469b545ef32b41e721f92740f0fe6dfaa2f7edb96a24db0dfd62a2", words: []uint32{0x52800000}},
+	{addr: 0x25F251CA8, sum: "5e0378017f6834e1d266c1ca195b3032f1f4df1e06245c7a3dec6df9dbc34637", words: []uint32{0x52800000}},
+	{addr: 0x25F26A338, sum: "1e31da8262d864f5bd6ec90b2f3d0a26de9ccb89e050dcbd49fd2e232df0909e", words: []uint32{0x52800000}},
+	{addr: 0x25F1FAA38, sum: "c85681e495f2c9f592fca4f88b1c32f77e19491bb10d07d2257cb47e5178bcd8", words: []uint32{0x52800000}},
+	{addr: 0x25F17D97C, sum: "122e8ab0cd4d2e28ecd619a8d0325f439f402887d6bc042a3445cc78479fb962", words: []uint32{0x52800000}},
+	{addr: 0x25F198D98, sum: "3c6769fb0e0ee6d5dd4ceb37921f32823f5f6661a02ebca549ee2425e41082dd", words: []uint32{0x52800000}},
+	{addr: 0x25F2618B8, sum: "984a678f8a651ade0963c6bd1020dd065757ba65fa14369a24e890c6dc2cab43", words: []uint32{0x52800000}},
+	{addr: 0x25F2618E8, sum: "05bf4a12bafc0953c50e4da5c14b2f7a6f03544a71acab8ff5d362d0ea54f468", words: []uint32{0x52800000}},
+	{addr: 0x25F1DDA34, sum: "826222abd630f7722827ed4fc96e41ef7f0137e4caa4800b04b95206ba3aca64", words: []uint32{0x52800000}},
+	{addr: 0x25F1E2CC4, sum: "417a5965559a67b36b1835824124c53fd3cd78381377070d8e51dd560daaab80", words: []uint32{0x52800000}},
+	{addr: 0x25F26D194, sum: "a91528ddb976ec9cd4931bd8208fa53372051681d3278649c077cd3b71ccaded", words: []uint32{0x52800000}},
+	{addr: 0x25F26D1A8, sum: "c2b399d8c53cbfcb56affd34e7ec37fe8f164feb01b3fcb655cb853471682355", words: []uint32{0x52800000}},
+	{addr: 0x25F2780F8, sum: "e0b0a24f1b0ae66ae962019a58f19d894979e07b0b40fb8863d169470a43e519", words: []uint32{0x52800000}},
+	{addr: 0x25F2789F0, sum: "c456e20eb2c5f8abad93a4b10fd78fdd15c23ec9813a467f8ad155048c83c898", words: []uint32{0x52800000}},
+	{addr: 0x25F25C1C4, sum: "8d35b3e080ae717046fb25614c0435ce2d37e0ff0e95e72107530ee11eb40024", words: []uint32{0x52800000}},
+	{addr: 0x25F207804, sum: "c228f47b03fb579ca19a3e6db88bd2343c51629361c2b97fe5638f93b8225c31", words: []uint32{0x52800000}},
+	{addr: 0x25F20A8D4, sum: "fecbf9c923c767728875eb546fd88662b06ab8b88cd6cbb3ea7e1a4b97b604a9", words: []uint32{0x52800000}},
+	{addr: 0x25F20C4A8, sum: "0abfe97e20b43917647b1e9a81ecdec1fb84246640077eb062cd365bf3fdf0d0", words: []uint32{0x52800000}},
+}
+
+// Offsets relative to wakeboardd, validated separately in vision.go.
+var visionDisplayPatches = []codePatch{
+	// V201 framebuffer compositor.
+	{addr: 0xBEE28, sum: "57f59729ec761b27934f79b4ec04d51eb969da15f15bd013a76daaab091ca91d", words: []uint32{0x52800040, 0xD65F03C0}},
+	// RgfxSharedEvent implementation of MTLSharedEvent.
+	{addr: 0xB8704, sum: "c82508a3d3a77a42ed4e99076c2da524dd3d7e48eceff2502d064747b2132e69", words: []uint32{0xAA1403E0, 0x9400574C, 0xAA0003F6, 0x1400000B}},
+	{addr: 0xB8798, sum: "6ed887985167b15ce87d0c50c5f2458d7ea4e59b092166211148bba3f7ce69f1", words: []uint32{0xF9400400, 0xD0000348, 0xF9405101, 0x14005B49, 0xD503201F, 0xD503201F}},
+	{addr: 0xB87B0, sum: "8fbdf4d554dcb0f6a5289f481c5f8ab9cc3a48d6ce9c9c0acbd6bcda902ecff1", words: []uint32{0xAA0103E2, 0xF9400400, 0xD0000348, 0xF9405501, 0x14005B42, 0xD503201F, 0xD503201F}},
+	// Monocular layer opacity and selection.
+	{addr: 0x47830, sum: "c454da75a8e3a8e3d58bab829d455ecd608c77c94c8f125464a0d2a9ff6397ba", words: []uint32{0x1E2E1000}},
+	{addr: 0x4F5D8, sum: "88a4402565d28731f595555b13acca71f700c72f80ddc1a67693e38f68ddaac1", words: []uint32{0x2A1A03E8, 0xD503201F, 0xD503201F}},
 }
 
 // The patches of the caches that have their own, by the UUID in the main file's header;
 // every other cache gets codePatches, which fail on a cache they were not made for.
 var patchesByCache = map[string][]codePatch{
+	visionCacheUUID: visionCodePatches,
 	// Apple TV and HomeView use the GPU. Only generic cache preparation applies.
 	"547d8c2fd4093c43925b559e06c4c148": nil, // HomeAccessory17,1 24V669
 	"ea61f97a47773ae1b13f1679d66c1aba": nil, // AppleTV14,1 24K312
 	"5d2c3c24243038ad87c8de1e45cab89c": watchCodePatches,
-	"c208f2eb29b03d9eba5645fd90e37b16": macCodePatches,
+	macCacheUUID:                       macCodePatches,
 	"fc6d6d5139133c879f9daff2afe3e936": duoCodePatches,
 }
 
@@ -1096,6 +1176,7 @@ var restoreForGPUByCache = map[string]bool{
 
 // selectCodePatches chooses the patches for the cache in dir, for the calls that follow.
 func selectCodePatches(dir string) {
+	macBluetoothAudio = 0
 	activePatches = nil // those for the iPhone's cache alone only once it is known to be that
 	for _, p := range codePatches {
 		if !p.phone {
@@ -1104,6 +1185,7 @@ func selectCodePatches(dir string) {
 	}
 	replaced.Lock()
 	replaced.uuid, replaced.words = "", map[uint64]uint32{}
+	replaced.pending = nil
 	replaced.Unlock()
 	f, err := os.Open(mainCacheFile(dir))
 	if err != nil {
@@ -1126,6 +1208,20 @@ func selectCodePatches(dir string) {
 	}
 	if p, ok := patchesByCache[id]; ok {
 		activePatches = p
+		if id == macCacheUUID {
+			const audio = "/System/Library/PrivateFrameworks/BluetoothAudio.framework/Versions/A/BluetoothAudio"
+			if addrs, err := imageAddresses(f.Name(), []string{audio}); err == nil && len(addrs) == 1 {
+				macBluetoothAudio = addrs[0]
+			}
+		}
+		if id == visionCacheUUID {
+			replaced.Lock()
+			replaced.pending = make(map[uint64]bool, len(p))
+			for _, site := range p {
+				replaced.pending[site.addr] = true
+			}
+			replaced.Unlock()
+		}
 		if restoreForGPUByCache[id] {
 			replaced.Lock()
 			replaced.uuid = id
@@ -1148,8 +1244,9 @@ const restoreFile = "idroid-restore"
 
 var replaced struct {
 	sync.Mutex
-	uuid  string // "" where the cache has no list of its own: nothing is kept
-	words map[uint64]uint32
+	uuid    string // "" where the cache has no list of its own: nothing is kept
+	words   map[uint64]uint32
+	pending map[uint64]bool // mandatory visionOS sites, including already applied ones
 }
 
 // saveReplaced adds what this run's patches replaced to dir's restoreFile. A word the file
@@ -1239,6 +1336,11 @@ func saveAppsRestore(dir string) error {
 // saveRestoreFiles writes both files for the cache in dir, after its patches were made: a
 // fresh preparation and a later run of the patches alone leave the same two.
 func saveRestoreFiles(dir string) error {
+	// A truncated set of subcaches can have a valid main UUID. Do not
+	// acknowledge the display and input update unless every site was found.
+	for addr := range replaced.pending { // all cache workers have joined
+		return fmt.Errorf("missing visionOS shared cache mapping at %#x", addr)
+	}
 	if err := saveCPUOverlay(dir); err != nil {
 		return err
 	}
@@ -1355,6 +1457,58 @@ func checkCPUCode(path string, p codePatch) error {
 	return fmt.Errorf("%s: unexpected CPU patch target at %#x", filepath.Base(path), p.addr)
 }
 
+// In BluetoothAudio the controller-error logger returns to a branch back to
+// dispatch_time(NOW, 1s). Only change the delay on that failure path. A minute
+// still permits rediscovery, without polling every second for a pruned daemon.
+// Identify the site by the logger's diagnostic, its caller and the retry edge,
+// not by an address from a different release of macOS.
+func macHFPDelay(text []byte, base uint64) (codePatch, bool) {
+	const diagnostic = "Error getting controller info to determine HFP support\x00"
+	at := bytes.Index(text, []byte(diagnostic))
+	if at < 0 || bytes.Count(text, []byte(diagnostic)) != 1 {
+		return codePatch{}, false
+	}
+	// movz/movk x1, nanoseconds. Round the longer delay down to a multiple of 65536 ns
+	// so it too fits the original two instructions.
+	second := []uint32{0x52800001 | (1_000_000_000&65535)<<5, 0x72a00001 | (1_000_000_000>>16)<<5}
+	minute := []uint32{0xd2a00001 | ((60_000_000_000>>16)&65535)<<5, 0xf2c00001 | (60_000_000_000>>32)<<5}
+	from, to := second, minute
+	if !macDisabledDaemons["com.apple.bluetoothd"] {
+		from, to = to, from
+	}
+	word := func(i int) uint32 { return le.Uint32(text[i:]) }
+	var result codePatch
+	for i := 0; i+16 <= at; i += 4 {
+		// mov x0, #0 (DISPATCH_TIME_NOW), delay in x1, bl dispatch_time
+		if word(i) != 0xd2800000 || word(i+12)>>26 != 0x25 {
+			continue
+		}
+		a, b := word(i+4), word(i+8)
+		if !(a == from[0] && b == from[1] || a == to[0] && b == to[1]) {
+			continue
+		}
+		for j := i + 16; j+8 <= min(i+1024, at); j += 4 {
+			if word(j)>>26 != 0x25 || word(j+4) != branch(base+uint64(j+4), base+uint64(i)) {
+				continue
+			}
+			logger := j + int(int32(word(j)<<6)>>4)
+			if logger < 0 || logger+28 > at {
+				continue
+			}
+			page, add := adrpAdd(base+uint64(logger+20), 3, base+uint64(at))
+			if word(logger+20) != page || word(logger+24) != add {
+				continue
+			}
+			if result.addr != 0 {
+				return codePatch{}, false
+			}
+			result = codePatch{addr: base + uint64(i+4), expect: from, words: to}
+		}
+	}
+	return result, result.addr != 0
+}
+
+var macBluetoothAudio uint64
 var activePatches = codePatches
 
 // applyCodePatches makes the code patches in b. The patches that are not made already
@@ -1373,8 +1527,18 @@ func applyCodePatches(b []byte) (int, error) {
 	}
 	var todo []located
 	done := 0
-	for i := range activePatches {
-		p := &activePatches[i]
+	patches := activePatches
+	for _, m := range maps {
+		if macBluetoothAudio == 0 || m.initp&4 == 0 || macBluetoothAudio < m.addr || macBluetoothAudio-m.addr >= m.size {
+			continue
+		}
+		start := m.foff + (macBluetoothAudio - m.addr)
+		if p, ok := macHFPDelay(b[start:min(start+65536, m.foff+m.size)], macBluetoothAudio); ok {
+			patches = append(slices.Clone(patches), p)
+		}
+	}
+	for i := range patches {
+		p := &patches[i]
 		if p.cpuSubcache != "" {
 			continue
 		}
@@ -1383,7 +1547,7 @@ func applyCodePatches(b []byte) (int, error) {
 				continue
 			}
 			off := m.foff + p.addr - m.addr
-			if uint64(len(b))-off < uint64(max(len(p.words), len(p.expect)))*4 {
+			if off > uint64(len(b)) || uint64(len(b))-off < uint64(max(len(p.words), len(p.expect)))*4 {
 				return 0, fmt.Errorf("patch at %#x is out of range", p.addr)
 			}
 			same := true
@@ -1402,6 +1566,9 @@ func applyCodePatches(b []byte) (int, error) {
 				todo = append(todo, located{p, off})
 			}
 			done++
+			replaced.Lock()
+			delete(replaced.pending, p.addr)
+			replaced.Unlock()
 			break
 		}
 	}
@@ -1662,12 +1829,40 @@ func patchCache(dir string) error {
 	return saveRestoreFiles(dir)
 }
 
+// syncCache flushes the cache files in dir, before a stamp says they were changed. The changes
+// are made in mapped pages, and the stamp is flushed as it is written: a phone that restarts on
+// its own soon after would keep the stamp and lose the changes, and no later boot would make
+// them again. Replaced in tests.
+var syncCache = func(dir string) error {
+	all, err := os.ReadDir(dir) // filepath.Glob hides a failed read
+	if err != nil {
+		return err
+	}
+	for _, e := range all {
+		if !cacheFileName.MatchString(e.Name()) {
+			continue
+		}
+		f, err := os.Open(filepath.Join(dir, e.Name()))
+		if err != nil {
+			return err
+		}
+		err = f.Sync()
+		if cerr := f.Close(); err == nil {
+			err = cerr
+		}
+		if err != nil {
+			return fmt.Errorf("flush %s: %w", e.Name(), err)
+		}
+	}
+	return nil
+}
+
 // A root prepared by an older fwprep gets the code patches added since, before a boot
 // (`fwprep job`): the cache's files are patched in place, as `cache -patch-only` does, once for
 // each version of the list (a patch already made is left). The Data volume is not touched.
 const (
 	watchCachePatchVersion = "2\n"        // 1: the empty face gallery; 2: appsRestoreFile
-	phoneCachePatchVersion = "phone-14\n" // 1: display gamut; 2: display query retry budget (also iPad); 3: ChronoServices PNG icons; 4: snapshots' gamut; 5: also iPad; 6: SpringBoard snapshot; 7: App Library search; 8: Clock and Calendar bases; 9: skip cameracaptured ISP shader prewarm; 10: AirPlay real-time PTP clock on host time; 11: HEVC streams past the rate control that needs Apple's encoder; 12: apps fill a screen of a size no iPhone has; 13: missing poster staging URL; 14: Vision subject masks on CPU
+	phoneCachePatchVersion = "phone-15\n" // 1: display gamut; 2: display query retry budget (also iPad); 3: ChronoServices PNG icons; 4: snapshots' gamut; 5: also iPad; 6: SpringBoard snapshot; 7: App Library search; 8: Clock and Calendar bases; 9: skip cameracaptured ISP shader prewarm; 10: AirPlay real-time PTP clock on host time; 11: HEVC streams past the rate control that needs Apple's encoder; 12: apps fill a screen of a size no iPhone has; 13: missing poster staging URL; 14: Vision subject masks on CPU; 15: H.264 export frame rate hint
 	duoCachePatchVersion   = "duo-9\n"    // 1: initial arm64e_x1; 2: 8-bit BGRA framebuffer; 3: pin SBHScreenType to Duo; 4: outer -80pt width; 5: empty outer side-rail; 6/9: width-match inner D77 (0x20) for guest/duofit adapter
 )
 
@@ -1676,12 +1871,18 @@ func refreshCachePatches(root string) error {
 		return nil // refreshMacCachePatches
 	}
 	version := phoneCachePatchVersion
+	dirs := []string{"private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld", iosCacheDir}
 	if isWatch(root) {
 		version = watchCachePatchVersion
+	} else if isVision(root) {
+		if err := checkVisionRoot(root); err != nil {
+			return err
+		}
+		version = "vision-4\n"
+		dirs = []string{iosCacheDir}
 	}
 	dir := ""
-	for _, rel := range []string{"private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld",
-		"System/Library/Caches/com.apple.dyld"} {
+	for _, rel := range dirs {
 		d := filepath.Join(root, rel)
 		if fileExists(mainCacheFile(d)) {
 			dir = d
@@ -1699,6 +1900,9 @@ func refreshCachePatches(root string) error {
 		return nil
 	}
 	if err := patchCache(dir); err != nil {
+		return err
+	}
+	if err := syncCache(dir); err != nil {
 		return err
 	}
 	if err := os.MkdirAll(filepath.Dir(stamp), 0o755); err != nil {
@@ -1790,6 +1994,9 @@ func refreshSoftPacga(root string, cores func() []coreCode) error {
 			return fmt.Errorf("%s: %w", filepath.Base(p), err)
 		}
 	}
+	if err := syncCache(dir); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(filepath.Dir(stamp), 0o755); err != nil {
 		return err
 	}
@@ -1827,8 +2034,10 @@ func imageAddresses(main string, names []string) ([]uint64, error) {
 }
 
 // mac-1: libmalloc fallback; mac-2: .resolve/33, umask perms, 8-bit FB, LaunchAgents prune;
-// mac-3: HW cursor (CAUseSWCursor=false); mac-4: admin group darwin; mac-5: native-size CoreUI symbols.
-const macCachePatchVersion = "mac-5\n"
+// mac-3: HW cursor (CAUseSWCursor=false); mac-4: admin group darwin; mac-5: native-size CoreUI symbols;
+// mac-6: opacity of vibrant text.
+// mac-7: back off BluetoothAudio HFP discovery.
+const macCachePatchVersion = "mac-7\n"
 
 // The index still points at the old, empty symbols after upgrading CoreUI.
 // Drop only the generated indexes before login. IconServices reuses the shared
@@ -2019,9 +2228,12 @@ func refreshMacCachePatches(root string) error {
 	if err := patchCache(dir); err != nil {
 		return err
 	}
-	// mac-4 already has the data repairs. The icon-only upgrade need not
+	if err := syncCache(dir); err != nil {
+		return err
+	}
+	// mac-4 already has the data repairs. The code-only upgrades after it need not
 	// rewrite preferences or rebuild the launchd directories a second time.
-	if string(previous) != "mac-4\n" {
+	if string(previous) != "mac-4\n" && string(previous) != "mac-5\n" && string(previous) != "mac-6\n" {
 		if err := repairMacOSData(root); err != nil {
 			return err
 		}
@@ -2038,6 +2250,12 @@ func refreshMacCachePatches(root string) error {
 			if !ready {
 				return nil // keep the old stamp so the retry state can be written next boot
 			}
+		}
+	case "mac-5\n":
+		// The indexes were invalidated by mac-5. Only retry a removal that failed then,
+		// as a boot without an upgrade does.
+		if _, err := refreshMacIconIndexes(root, false); err != nil {
+			fmt.Fprintf(os.Stderr, "fwprep: cannot retry macOS icon indexes: %v\n", err)
 		}
 	}
 	if err := os.MkdirAll(filepath.Dir(stamp), 0o755); err != nil {

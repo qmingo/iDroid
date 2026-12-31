@@ -32,6 +32,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <new>
+#include <thread>
+#include <vector>
 
 #include "../../kernel/commpage.h"
 #include "../../kernel/darwin.h"
@@ -1694,6 +1696,950 @@ bool test_bsdthread_create_setsched_and_policy_nice() {
   return true;
 }
 
+struct VoucherUpcallReport {
+  uint32_t step;
+  uint32_t kport;
+  uint64_t thread_key;
+  uint64_t flags;
+  uint64_t trap_v0;
+  uint32_t trap_err;
+};
+
+std::atomic<uint32_t> g_test_voucher{0};
+std::atomic<bool> g_wq_voucher_adopted{false};
+
+[[noreturn]] void wq_voucher_upcall(uint64_t, uint64_t kport, uint64_t, const uint64_t*,
+                                    uint64_t flags, uint64_t) {
+  using namespace idroid::gen;
+  uint64_t tp = 0;
+  asm volatile("mrs %0, tpidr_el0" : "=r"(tp));
+  const auto* th = reinterpret_cast<const idroid::ThreadHost*>(tp);
+  const uint64_t thk = __atomic_load_n(&th->thread_port_key, __ATOMIC_ACQUIRE);
+  if (!(flags & 0x00020000 /* WQ_FLAG_THREAD_REUSE */)) {
+    if (!g_wq_voucher_adopted.exchange(true, std::memory_order_acq_rel)) {
+      const uint32_t v = g_test_voucher.load(std::memory_order_acquire);
+      const DarwinTrapResult r =
+          guest_darwin_trap_checked(B_bsdthread_ctl, 0x100 /* SET_SELF */, 0, v, 0x02 /* VOUCHER */);
+      VoucherUpcallReport rep{1, static_cast<uint32_t>(kport), thk, flags, r.v0, r.err ? 1u : 0u};
+      linux_write(events[1], &rep, sizeof rep);
+      uint8_t go = 0;
+      linux_read(ctl_pipe[0], &go, 1);
+    }
+    guest_darwin_trap(B_workq_kernreturn, 0x004 /* WQOPS_THREAD_RETURN */);
+  }
+  VoucherUpcallReport rep{2, static_cast<uint32_t>(kport), thk, flags, 0, 0};
+  linux_write(events[1], &rep, sizeof rep);
+  for (;;) asm volatile("wfe");
+}
+
+bool test_workq_return_clears_voucher() {
+  using namespace idroid;
+  ThreadHost* th = thread_prepare();
+  ucontext_t uc{};
+  trap::Ctx ctx{&uc, th};
+  g_wq_voucher_adopted.store(false, std::memory_order_release);
+
+  const uint32_t v = ipc::kobject_port(mig::Kobj::kVoucher, 1001);
+  if (!v) return false;
+  g_test_voucher.store(v, std::memory_order_release);
+  threads::g_reg = {0, reinterpret_cast<uint64_t>(wq_voucher_upcall), 16384, 0, 16, 8};
+
+  uint64_t req[4] = {0x020 /* WQOPS_QUEUE_REQTHREADS */, 0, 1, 0x80000400ull};
+  if (threads::workq_kernreturn(ctx, req).err != 0) return false;
+
+  pollfd p{events[0], POLLIN, 0};
+  VoucherUpcallReport rep1{};
+  if (poll(&p, 1, 2000) != 1 || read(events[0], &rep1, sizeof rep1) != sizeof rep1) {
+    fprintf(stderr, "workq voucher: timed out waiting for upcall #1\n");
+    return false;
+  }
+  uint32_t persona = 0;
+  if (rep1.step != 1 || rep1.trap_err || !rep1.kport || !rep1.thread_key ||
+      !ipc::thread_voucher_persona_by_key(rep1.thread_key, &persona) || persona != 1001) {
+    fprintf(stderr, "workq voucher: upcall #1 adoption failed (step=%u err=%u persona=%u)\n",
+            rep1.step, rep1.trap_err, persona);
+    return false;
+  }
+  // Drop caller's voucher right so only the worker holds a reference to v, confirm readback
+  // via thread_get_voucher, then release the worker into WQOPS_THREAD_RETURN.
+  uint32_t got_v = 0;
+  uint64_t kdata = 0;
+  if (ipc::port_deallocate(v) != 0 ||
+      ipc::thread_get_voucher(rep1.kport, &got_v) != 0 || !got_v ||
+      ipc::kobject_of(got_v, &kdata) != mig::Kobj::kVoucher || kdata != 1001 ||
+      ipc::port_deallocate(got_v) != 0) {
+    fprintf(stderr, "workq voucher: thread_get_voucher readback failed\n");
+    return false;
+  }
+
+  const uint8_t go = 1;
+  if (write(ctl_pipe[1], &go, 1) != 1) return false;
+
+  // Wait for WQOPS_THREAD_RETURN to clear the adopted voucher before requesting reuse.
+  bool cleared = false;
+  for (int i = 0; i < 2000; ++i) {
+    if (!ipc::thread_voucher_persona_by_key(rep1.thread_key, &persona)) {
+      cleared = true;
+      break;
+    }
+    usleep(1000);
+  }
+  if (!cleared) {
+    fprintf(stderr, "workq voucher: WQOPS_THREAD_RETURN did not clear adopted voucher\n");
+    return false;
+  }
+
+  // Request a worker until the same worker thread returns on a WQ_FLAG_THREAD_REUSE upcall.
+  usleep(2000);
+  bool saw_reuse = false;
+  for (int tries = 0; tries < 64 && !saw_reuse; ++tries) {
+    if (threads::workq_kernreturn(ctx, req).err != 0) return false;
+    int pr = poll(&p, 1, 50);
+    if (pr < 0) return false;
+    if (pr == 0) continue;
+    VoucherUpcallReport rep2{};
+    if (read(events[0], &rep2, sizeof rep2) != sizeof rep2) return false;
+    if (rep2.step == 2 && rep2.thread_key == rep1.thread_key &&
+        (rep2.flags & 0x00020000u) != 0) {
+      got_v = 1;
+      if (ipc::thread_voucher_persona_by_key(rep2.thread_key, &persona) ||
+          ipc::thread_get_voucher(rep2.kport, &got_v) != 0 || got_v != 0) {
+        fprintf(stderr, "workq voucher: reused worker retained voucher (got_v=%#x)\n", got_v);
+        return false;
+      }
+      saw_reuse = true;
+    }
+  }
+  if (!saw_reuse) {
+    fprintf(stderr, "workq voucher: reused upcall on original worker never observed\n");
+    return false;
+  }
+  return true;
+}
+
+[[noreturn]] void pthread_dropped_name_voucher_upcall(uint64_t, uint64_t port, uint64_t, uint64_t,
+                                                      uint64_t, uint64_t) {
+  using namespace idroid::gen;
+  uint64_t tp = 0;
+  asm volatile("mrs %0, tpidr_el0" : "=r"(tp));
+  const auto* th = reinterpret_cast<const idroid::ThreadHost*>(tp);
+  const uint64_t thk = __atomic_load_n(&th->thread_port_key, __ATOMIC_ACQUIRE);
+  const uint64_t task = guest_darwin_trap(-static_cast<int64_t>(M_task_self_trap));
+  // Drop the thread's original send-right name before adopting a voucher via its stable key.
+  guest_darwin_trap(-static_cast<int64_t>(M__kernelrpc_mach_port_deallocate_trap), task, port);
+  const uint32_t v = g_test_voucher.load(std::memory_order_acquire);
+  const DarwinTrapResult r =
+      guest_darwin_trap_checked(B_bsdthread_ctl, 0x100 /* SET_SELF */, 0, v, 0x02 /* VOUCHER */);
+  VoucherUpcallReport rep{1, static_cast<uint32_t>(port), thk, 0, r.v0, r.err ? 1u : 0u};
+  linux_write(events[1], &rep, sizeof rep);
+  uint8_t go = 0;
+  linux_read(ctl_pipe[0], &go, 1);
+  // Pass the now-dropped original name as a[2], as libpthread's cached TSD slot would.
+  guest_darwin_trap(B_bsdthread_terminate, 0, 0, port, 0);
+  for (;;) asm volatile("wfe");
+}
+
+bool test_bsdthread_terminate_dropped_name_voucher() {
+  using namespace idroid;
+  ThreadHost* th = thread_prepare();
+  ucontext_t uc{};
+  trap::Ctx ctx{&uc, th};
+
+  uint32_t tasks_before = 0, threads_before = 0;
+  ipc::processor_set_counts(tasks_before, threads_before);
+  const uint32_t v = ipc::kobject_port(mig::Kobj::kVoucher, 2002);
+  if (!v) return false;
+  g_test_voucher.store(v, std::memory_order_release);
+  threads::g_reg = {reinterpret_cast<uint64_t>(pthread_dropped_name_voucher_upcall), 0, 16384, 0,
+                    16, 8};
+
+  uint64_t mem = 0x170000000ull;
+  if (vm::map_anon(&mem, vm::kPage * 2, 0, 1 /* ANYWHERE */, 3) != 0) {
+    fprintf(stderr, "dropped-name terminate: vm::map_anon failed\n");
+    return false;
+  }
+  memset(reinterpret_cast<void*>(mem), 0, vm::kPage * 2);
+  uint64_t args[5] = {
+      0, 0, mem + vm::kPage, mem + vm::kPage, 0x01000000u,
+  };
+  if (auto r = threads::bsdthread_create(ctx, args); r.err != 0) {
+    fprintf(stderr, "dropped-name terminate: bsdthread_create failed err=%d\n", r.err);
+    return false;
+  }
+
+  pollfd p{events[0], POLLIN, 0};
+  VoucherUpcallReport rep{};
+  if (poll(&p, 1, 2000) != 1 || read(events[0], &rep, sizeof rep) != sizeof rep) {
+    fprintf(stderr, "dropped-name terminate: timed out waiting for child thread\n");
+    return false;
+  }
+  uint32_t persona = 0;
+  if (rep.step != 1 || rep.trap_err || !rep.kport || !rep.thread_key ||
+      ipc::kobject_key(rep.kport, mig::Kobj::kThread) != 0 ||
+      ipc::port_deallocate(v) != 0 ||
+      !ipc::thread_voucher_persona_by_key(rep.thread_key, &persona) || persona != 2002) {
+    fprintf(stderr,
+            "dropped-name terminate: child did not retain voucher after dropping original name\n");
+    return false;
+  }
+  uint32_t tmp_th = ipc::kobject_copyout_send(rep.thread_key, mig::Kobj::kThread);
+  uint32_t got_v = 0;
+  uint64_t kdata = 0;
+  if (!tmp_th || ipc::thread_get_voucher(tmp_th, &got_v) != 0 || !got_v ||
+      ipc::kobject_of(got_v, &kdata) != mig::Kobj::kVoucher || kdata != 2002 ||
+      ipc::port_deallocate(got_v) != 0 || ipc::port_deallocate(tmp_th) != 0) {
+    fprintf(stderr, "dropped-name terminate: retained voucher readback failed\n");
+    return false;
+  }
+
+  const uint8_t go = 1;
+  if (write(ctl_pipe[1], &go, 1) != 1) return false;
+
+  bool dead = false;
+  for (int i = 0; i < 2000; ++i) {
+    uint32_t alive = ipc::kobject_copyout_send(rep.thread_key, mig::Kobj::kThread);
+    if (!alive) {
+      dead = true;
+      break;
+    }
+    ipc::port_deallocate(alive);
+    usleep(1000);
+  }
+  uint32_t tasks_after = 0, threads_after = 0;
+  ipc::processor_set_counts(tasks_after, threads_after);
+  if (!dead || ipc::thread_voucher_persona_by_key(rep.thread_key, &persona) ||
+      threads_after != threads_before) {
+    fprintf(stderr,
+            "dropped-name terminate: bsdthread_terminate did not destroy thread port or release "
+            "retained voucher (dead=%d threads=%u/%u)\n",
+            dead, threads_after, threads_before);
+    return false;
+  }
+  return true;
+}
+
+[[noreturn]] void startup_suspend_upcall(uint64_t x0) {
+  linux_write(events[1], &x0, sizeof x0);
+  for (;;) asm volatile("wfe");
+}
+
+bool wait_thread_waiting(uint32_t port) {
+  using namespace idroid;
+  for (int i = 0; i < 2000; ++i) {
+    uint32_t info[10] = {};
+    uint32_t cnt = 10;
+    if (thread_info_port(port, 3 /* THREAD_BASIC_INFO */, info, &cnt) == 0 && info[6] == 3 /* TH_STATE_WAITING */)
+      return true;
+    usleep(1000);
+  }
+  return false;
+}
+
+bool test_unentered_worker_suspend_and_get_state() {
+  using namespace idroid;
+  ThreadHost* th = thread_prepare();
+  ucontext_t uc{};
+  trap::Ctx ctx{&uc, th};
+  threads::g_reg = {0, reinterpret_cast<uint64_t>(startup_suspend_upcall), 16384, 0, 16, 8};
+
+  // Request a kevent worker with no deliverable events: wq_start_regs() returns false and the
+  // brand-new worker parks in park_until_request() before ever entering guest code.
+  threads::kevent_request(false);
+
+  uint32_t worker_port = 0;
+  for (int i = 0; i < 2000; ++i) {
+    LiveThread list[8]{};
+    uint32_t n = live_threads(list, 8);
+    for (uint32_t j = 0; j < n; ++j) {
+      if (list[j].port && list[j].port != th->thread_port) {
+        worker_port = list[j].port;
+        break;
+      }
+    }
+    if (worker_port) break;
+    usleep(1000);
+  }
+  if (!worker_port || !wait_thread_waiting(worker_port)) {
+    fprintf(stderr, "unentered worker: did not reach waiting state (port=%#x)\n", worker_port);
+    return false;
+  }
+
+  struct timespec t0{}, t1{};
+  clock_gettime(CLOCK_MONOTONIC, &t0);
+  int sr = thread_suspend_port(worker_port);
+  clock_gettime(CLOCK_MONOTONIC, &t1);
+  const int64_t elapsed_ms = (t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000;
+  if (sr != 0 || elapsed_ms >= 500) {
+    fprintf(stderr, "unentered worker: thread_suspend_port failed rc=%d elapsed=%lldms\n", sr,
+            static_cast<long long>(elapsed_ms));
+    return false;
+  }
+
+  uint32_t st[68] = {};
+  uint32_t cnt = 68;
+  uint64_t pc = 0, sp = 0;
+  if (thread_get_state_port(worker_port, 6 /* ARM_THREAD_STATE64 */, st, &cnt) != 0 || cnt != 68) {
+    fprintf(stderr, "unentered worker: ARM_THREAD_STATE64 failed cnt=%u\n", cnt);
+    return false;
+  }
+  memcpy(&sp, &st[62], sizeof sp);
+  memcpy(&pc, &st[64], sizeof pc);
+  if (pc != threads::g_reg.wqthread || sp == 0) {
+    fprintf(stderr, "unentered worker: unexpected state pc=%#llx sp=%#llx\n",
+            static_cast<unsigned long long>(pc), static_cast<unsigned long long>(sp));
+    return false;
+  }
+
+  uint32_t neon[132] = {};
+  uint32_t ncnt = 132;
+  if (thread_get_state_port(worker_port, 17 /* ARM_NEON_STATE64 */, neon, &ncnt) != 0 || ncnt != 132) {
+    fprintf(stderr, "unentered worker: ARM_NEON_STATE64 failed cnt=%u\n", ncnt);
+    return false;
+  }
+
+  // Wake the parked worker with real work while still suspended: thread_startup_leave() must
+  // hold it out of guest code until thread_resume_port() runs.
+  uint64_t req[4] = {0x020 /* WQOPS_QUEUE_REQTHREADS */, 0, 1, 0x80000400ull};
+  if (threads::workq_kernreturn(ctx, req).err != 0) return false;
+  pollfd p{events[0], POLLIN, 0};
+  if (poll(&p, 1, 50) != 0) {
+    fprintf(stderr, "unentered worker: ran guest upcall while suspended\n");
+    return false;
+  }
+
+  if (thread_resume_port(worker_port) != 0) {
+    fprintf(stderr, "unentered worker: thread_resume_port failed\n");
+    return false;
+  }
+  uint64_t got = 0;
+  if (poll(&p, 1, 2000) != 1 || read(events[0], &got, sizeof got) != sizeof got || got == 0) {
+    fprintf(stderr, "unentered worker: did not run guest upcall after resume\n");
+    return false;
+  }
+  return true;
+}
+
+bool test_suspended_pthread_get_state_before_resume() {
+  using namespace idroid;
+  thread_prepare();
+  threads::g_reg = {reinterpret_cast<uint64_t>(startup_suspend_upcall), 0, 16384, 0, 16, 8};
+
+  uint64_t mem = 0x170000000ull;
+  if (vm::map_anon(&mem, vm::kPage * 2, 0, 1 /* ANYWHERE */, 3) != 0) return false;
+  memset(reinterpret_cast<void*>(mem), 0, vm::kPage * 2);
+
+  uint32_t port = ipc::kobject_port(mig::Kobj::kThread, 0);
+  if (!port) return false;
+  threads::GuestRegs r{};
+  r.pc = reinterpret_cast<uint64_t>(startup_suspend_upcall);
+  r.sp = mem + vm::kPage;
+  r.x[0] = 0x1234ull;
+  r.x18 = mem + vm::kPage + 16;
+  if (threads::spawn(r, port, /*suspended=*/true) != 0) return false;
+
+  uint32_t st[68] = {};
+  uint32_t cnt = 68;
+  uint64_t x0 = 0, sp = 0, pc = 0;
+  if (thread_get_state_port(port, 6 /* ARM_THREAD_STATE64 */, st, &cnt) != 0 || cnt != 68) {
+    fprintf(stderr, "suspended pthread: ARM_THREAD_STATE64 failed\n");
+    return false;
+  }
+  memcpy(&x0, &st[0], sizeof x0);
+  memcpy(&sp, &st[62], sizeof sp);
+  memcpy(&pc, &st[64], sizeof pc);
+  if (x0 != r.x[0] || sp != r.sp || pc != r.pc) {
+    fprintf(stderr, "suspended pthread: unexpected regs x0=%#llx sp=%#llx pc=%#llx\n",
+            static_cast<unsigned long long>(x0), static_cast<unsigned long long>(sp),
+            static_cast<unsigned long long>(pc));
+    return false;
+  }
+  uint32_t neon[132] = {};
+  uint32_t ncnt = 132;
+  if (thread_get_state_port(port, 17 /* ARM_NEON_STATE64 */, neon, &ncnt) != 0 || ncnt != 132) {
+    fprintf(stderr, "suspended pthread: ARM_NEON_STATE64 failed\n");
+    return false;
+  }
+
+  pollfd p{events[0], POLLIN, 0};
+  if (thread_suspend_port(port) != 0 || thread_resume_port(port) != 0 || poll(&p, 1, 50) != 0) {
+    fprintf(stderr, "suspended pthread: nested suspend/resume misbehaved\n");
+    return false;
+  }
+  if (thread_resume_port(port) != 0) return false;
+  uint64_t got = 0;
+  if (poll(&p, 1, 2000) != 1 || read(events[0], &got, sizeof got) != sizeof got || got != r.x[0]) {
+    fprintf(stderr, "suspended pthread: did not enter guest after resume (got=%#llx)\n",
+            static_cast<unsigned long long>(got));
+    return false;
+  }
+  return true;
+}
+
+// A thread created suspended is so from the moment it can be found. Another thread's suspend and
+// resume around the rest of its start do not count as the resume that starts it.
+bool test_suspended_pthread_found_during_startup() {
+  using namespace idroid;
+  thread_prepare();
+  threads::g_reg = {reinterpret_cast<uint64_t>(startup_suspend_upcall), 0, 16384, 0, 16, 8};
+  uint64_t mem = 0x170000000ull;
+  if (vm::map_anon(&mem, vm::kPage * 2, 0, 1 /* ANYWHERE */, 3) != 0) return false;
+  memset(reinterpret_cast<void*>(mem), 0, vm::kPage * 2);
+  static uint32_t port;
+  port = ipc::kobject_port(mig::Kobj::kThread, 0);
+  if (!port) return false;
+
+  // The thread logs a line as soon as its port is published: a full pipe holds it there.
+  int log[2];
+  const int was = dup(kLogFd);
+  if (pipe2(log, O_NONBLOCK) != 0) return false;
+  char fill[4096] = {};
+  while (write(log[1], fill, sizeof fill) > 0) {}
+  while (write(log[1], fill, 1) > 0) {}
+  fcntl(log[1], F_SETFL, 0);
+  const uint32_t mask = g_log_mask;
+  dup2(log[1], kLogFd);
+  g_log_mask = static_cast<uint32_t>(Log::kTrap);
+
+  static std::atomic<int> spawned{-1}, resumed{-1};
+  std::thread creator([mem] {
+    threads::GuestRegs r{};
+    r.pc = reinterpret_cast<uint64_t>(startup_suspend_upcall);
+    r.sp = mem + vm::kPage;
+    r.x[0] = 0x1234ull;
+    r.x18 = mem + vm::kPage + 16;
+    spawned = threads::spawn(r, port, /*suspended=*/true);
+  });
+  ThreadHost* th = nullptr;
+  for (int i = 0; i < 5000 && !th; ++i) {
+    usleep(1000);
+    thread_with_port(port, [](ThreadHost* found, void* p) { *static_cast<ThreadHost**>(p) = found; }, &th);
+  }
+  uint32_t info[10] = {}, n = 10;
+  const bool early = th && spawned.load() == -1 && thread_info_port(port, 3 /* THREAD_BASIC_INFO */, info, &n) == 0;
+  const bool suspended = th && thread_suspend_port(port) == 0;
+  // The resume finds what is there now; if it means to start the thread, it waits for this lock.
+  if (th) __atomic_store_n(&th->startup_lock, 1, __ATOMIC_SEQ_CST);
+  std::thread peer([] { resumed = thread_resume_port(port); });
+  usleep(200000);
+  was < 0 ? close(kLogFd) : dup2(was, kLogFd);
+  g_log_mask = mask;
+  while (read(log[0], fill, sizeof fill) > 0) {}
+  creator.join();
+  if (th) __atomic_store_n(&th->startup_lock, 0, __ATOMIC_SEQ_CST);
+  peer.join();
+  close(log[0]);
+  close(log[1]);
+  if (was >= 0) close(was);
+  const int unstarted = th ? __atomic_load_n(&th->unstarted, __ATOMIC_SEQ_CST) : -1;
+  pollfd p{events[0], POLLIN, 0};
+  const bool held = poll(&p, 1, 50) == 0;
+  if (!early || info[8] != 1 || !suspended || spawned.load() != 0 || resumed.load() != 0 || unstarted != 1 || !held) {
+    fprintf(stderr,
+            "suspended pthread found during its start: early=%d count=%u suspended=%d spawn=%d resume=%d "
+            "unstarted=%d held=%d\n",
+            early, info[8], suspended, spawned.load(), resumed.load(), unstarted, held);
+    return false;
+  }
+  uint64_t got = 0;
+  if (thread_resume_port(port) != 0 || __atomic_load_n(&th->unstarted, __ATOMIC_SEQ_CST) != 0 ||
+      thread_resume_port(port) != 5 || poll(&p, 1, 2000) != 1 || read(events[0], &got, sizeof got) != sizeof got ||
+      got != 0x1234ull) {
+    fprintf(stderr, "suspended pthread found during its start: the creator's resume does not start it\n");
+    return false;
+  }
+  return true;
+}
+
+// thread_suspend and thread_terminate send their signal again every 2 ms. A thread that cannot
+// take one meanwhile (here: it blocks them) finds them all at once, and they must fit its stack.
+template <int (*kStop)(uint32_t)>
+bool test_stop_signal_burst() {
+  using namespace idroid;
+  thread_prepare();
+  install_signal_handlers();
+  static std::atomic<uint32_t> port;
+  static std::atomic<int> step;
+  std::thread t([] {
+    ThreadHost* th = thread_prepare();
+    sigset_t held;
+    sigemptyset(&held);
+    sigaddset(&held, kSuspendSignal);
+    sigaddset(&held, kTerminateSignal);
+    pthread_sigmask(SIG_BLOCK, &held, nullptr);
+    const uint32_t name = ipc::kobject_port(mig::Kobj::kThread, 0);
+    __atomic_store_n(&th->thread_port_key, ipc::kobject_key(name, mig::Kobj::kThread), __ATOMIC_RELEASE);
+    __atomic_store_n(&th->thread_port, name, __ATOMIC_RELEASE);
+    port = name;
+    while (step.load() == 0) usleep(1000);
+    pthread_sigmask(SIG_UNBLOCK, &held, nullptr);
+    step = 2;
+    // As in a system call: here thread_suspend finds it standing.
+    th->in_call = &th->fast_uc;
+    __atomic_store_n(&th->call_state, 1, __ATOMIC_SEQ_CST);
+    for (;;) pause();
+  });
+  t.detach();
+  while (!port.load()) usleep(1000);
+  // thread_suspend waits for as long as it takes, thread_terminate gives up after a second.
+  constexpr bool kSuspend = kStop == thread_suspend_port;
+  static std::atomic<bool> answered;
+  std::thread late;
+  if (kSuspend)
+    late = std::thread([] {
+      usleep(1200000);
+      step = 1;
+      for (int i = 0; i < 1000 && !answered.load(); ++i) usleep(10000);
+      if (answered.load()) return;
+      fprintf(stderr, "stop signal burst: thread_suspend does not return, step=%d\n", step.load());
+      _exit(1);
+    });
+  const int rc = kStop(port.load());
+  answered = true;
+  if (kSuspend) late.join();
+  else step = 1;
+  for (int i = 0; i < 500 && step.load() != 2; ++i) usleep(10000);
+  if (rc != (kSuspend ? 0 : 5) || step.load() != 2) {
+    fprintf(stderr, "stop signal burst: rc=%d step=%d\n", rc, step.load());
+    return false;
+  }
+  return true;
+}
+
+bool test_task_hold_startup_suspend_and_get_state() {
+  using namespace idroid;
+  thread_prepare();
+
+  uint64_t mem = 0x170000000ull;
+  if (vm::map_anon(&mem, vm::kPage * 2, 0, 1 /* ANYWHERE */, 3) != 0) return false;
+  memset(reinterpret_cast<void*>(mem), 0, vm::kPage * 2);
+
+  __atomic_store_n(&g_task_hold->held, 1, __ATOMIC_RELEASE);
+  uint32_t port = ipc::kobject_port(mig::Kobj::kThread, 0);
+  if (!port) return false;
+  threads::GuestState gs{};
+  gs.x[0] = 0x5678ull;
+  gs.sp = mem + vm::kPage;
+  gs.pc = reinterpret_cast<uint64_t>(startup_suspend_upcall);
+  if (threads::spawn_state(gs, port) != 0) return false;
+
+  if (!wait_thread_waiting(port)) {
+    fprintf(stderr, "task_hold startup: child did not block in wait_task_hold\n");
+    return false;
+  }
+  if (thread_suspend_port(port) != 0) {
+    fprintf(stderr, "task_hold startup: thread_suspend_port failed while blocked in wait_task_hold\n");
+    return false;
+  }
+  uint32_t st[68] = {};
+  uint32_t cnt = 68;
+  uint64_t x0 = 0, sp = 0, pc = 0;
+  if (thread_get_state_port(port, 6 /* ARM_THREAD_STATE64 */, st, &cnt) != 0 || cnt != 68) {
+    fprintf(stderr, "task_hold startup: ARM_THREAD_STATE64 failed\n");
+    return false;
+  }
+  memcpy(&x0, &st[0], sizeof x0);
+  memcpy(&sp, &st[62], sizeof sp);
+  memcpy(&pc, &st[64], sizeof pc);
+  if (x0 != gs.x[0] || sp != gs.sp || pc != gs.pc) {
+    fprintf(stderr, "task_hold startup: unexpected regs x0=%#llx sp=%#llx pc=%#llx\n",
+            static_cast<unsigned long long>(x0), static_cast<unsigned long long>(sp),
+            static_cast<unsigned long long>(pc));
+    return false;
+  }
+
+  // Release task_hold: thread must remain parked because suspend_count == 1.
+  __atomic_store_n(&g_task_hold->held, 0, __ATOMIC_RELEASE);
+  g_task_hold->seq.fetch_add(1, std::memory_order_release);
+  shm::futex_wake_all(&g_task_hold->seq);
+
+  pollfd p{events[0], POLLIN, 0};
+  if (poll(&p, 1, 50) != 0) {
+    fprintf(stderr, "task_hold startup: entered guest before thread_resume_port\n");
+    return false;
+  }
+  if (thread_resume_port(port) != 0) return false;
+  uint64_t got = 0;
+  if (poll(&p, 1, 2000) != 1 || read(events[0], &got, sizeof got) != sizeof got || got != gs.x[0]) {
+    fprintf(stderr, "task_hold startup: did not enter guest after resume (got=%#llx)\n",
+            static_cast<unsigned long long>(got));
+    return false;
+  }
+  return true;
+}
+
+bool test_ulock_unfair_fast_paths() {
+  using namespace idroid;
+  using namespace idroid::gen;
+  constexpr uint32_t kUnfairNoErrno = 2u | 0x01000000u;  // UL_UNFAIR_LOCK | ULF_NO_ERRNO
+  uint64_t page = 0x170040000ull;
+  if (vm::map_anon(&page, vm::kPage, 0, 1 /* ANYWHERE */, 3) != 0) return false;
+
+  // A holder that is a thread, as a lock with a waiter has it. A wait looks for it after a second.
+  const uint32_t held = ipc::kobject_port(mig::Kobj::kThread, 0) & ~1u;
+
+  // Find two distinct 4-byte aligned addresses in the same page that collide on the 64-stripe hash.
+  auto stripe_of = [](uint64_t a) { return (static_cast<uint32_t>(a >> 2) * 0x9e3779b1u) >> 26; };
+  uint64_t a1 = page;
+  uint64_t a2 = 0;
+  for (uint64_t off = 4; off < vm::kPage; off += 4) {
+    if (stripe_of(page + off) == stripe_of(a1)) {
+      a2 = page + off;
+      break;
+    }
+  }
+  if (!a2) {
+    fprintf(stderr, "ulock test: failed to find colliding stripe address\n");
+    return false;
+  }
+
+  auto* w1 = reinterpret_cast<std::atomic<uint32_t>*>(a1);
+  auto* w2 = reinterpret_cast<std::atomic<uint32_t>*>(a2);
+  w1->store(0, std::memory_order_relaxed);
+  w2->store(0, std::memory_order_relaxed);
+
+  // 1. Wake with zero waiters returns -ENOENT via the lock-free fast path.
+  ucontext_t uc{};
+  trap::Ctx ctx{&uc, thread_prepare()};
+  uint64_t wake_args[9] = {kUnfairNoErrno, a1, 0, 0, 0, 0, 0, 0, 0};
+  trap::Sys wr = trap::bsd(ctx, B_ulock_wake, wake_args);
+  if (wr.err != 0 || static_cast<int64_t>(wr.v0) != -darwin::ENOENT_) {
+    fprintf(stderr, "ulock test: empty wake expected -ENOENT, got err=%d v0=%lld\n",
+            wr.err, static_cast<long long>(wr.v0));
+    return false;
+  }
+
+  // 2. Wait mismatch with zero waiters returns 0 immediately.
+  w1->store(7, std::memory_order_relaxed);
+  uint64_t wait_args[9] = {kUnfairNoErrno, a1, 5, 0, 0, 0, 0, 0, 0};
+  trap::Sys r = trap::bsd(ctx, B_ulock_wait2, wait_args);
+  if (r.err != 0 || r.v0 != 0) {
+    fprintf(stderr, "ulock test: mismatch wait expected 0, got err=%d v0=%llu\n",
+            r.err, static_cast<unsigned long long>(r.v0));
+    return false;
+  }
+
+  // 3. Exact per-address count on stripe collision: a thread blocked on a1 must report
+  //    left=1 for a1 mismatch and exact left=0 for colliding address a2 mismatch.
+  w1->store(held, std::memory_order_release);
+  w2->store(0x203u, std::memory_order_release);
+  std::atomic<bool> t1_started{false};
+  std::atomic<int64_t> t1_ret{-999};
+  std::thread t1([&] {
+    ucontext_t tuc{};
+    trap::Ctx tctx{&tuc, thread_prepare()};
+    t1_started.store(true, std::memory_order_release);
+    uint64_t a[9] = {kUnfairNoErrno, a1, held, 0, 0, 0, 0, 0, 0};
+    trap::Sys tr = trap::bsd(tctx, B_ulock_wait2, a);
+    t1_ret.store(tr.err ? -1000 - tr.err : static_cast<int64_t>(tr.v0), std::memory_order_release);
+  });
+  while (!t1_started.load(std::memory_order_acquire)) usleep(100);
+  // Wait briefly for t1 to register in the stripe waiter table and sleep in futex.
+  uint64_t left_a1 = 0;
+  for (int i = 0; i < 200; ++i) {
+    uint64_t a[9] = {kUnfairNoErrno, a1, 0x999u, 0, 0, 0, 0, 0, 0};
+    trap::Sys mr = trap::bsd(ctx, B_ulock_wait2, a);
+    if (mr.err == 0 && mr.v0 == 1) { left_a1 = mr.v0; break; }
+    usleep(1000);
+  }
+  uint64_t a2_args[9] = {kUnfairNoErrno, a2, 0x999u, 0, 0, 0, 0, 0, 0};
+  trap::Sys m2 = trap::bsd(ctx, B_ulock_wait2, a2_args);
+  // Unlock a1 and wake t1. If t1 was still between ulock_waiter_enter and FUTEX_WAIT
+  // when we stored 0, ulock_wake may legitimately return -ENOENT while t1 still finishes
+  // via the re-check mismatch path with return value 0.
+  w1->store(0, std::memory_order_release);
+  trap::Sys wk = trap::bsd(ctx, B_ulock_wake, wake_args);
+  t1.join();
+  const bool wake_ok = wk.err == 0 && (wk.v0 == 0 || static_cast<int64_t>(wk.v0) == -darwin::ENOENT_);
+  if (left_a1 != 1 || m2.err != 0 || m2.v0 != 0 || !wake_ok || t1_ret.load() != 0) {
+    fprintf(stderr, "ulock test: stripe exactness failed left_a1=%llu m2=(%d,%llu) wk=(%d,%lld) t1=%lld\n",
+            static_cast<unsigned long long>(left_a1), m2.err, static_cast<unsigned long long>(m2.v0),
+            wk.err, static_cast<long long>(wk.v0), static_cast<long long>(t1_ret.load()));
+    return false;
+  }
+
+  // 4. Contended unfair-lock Dekker stress (2 threads x 2000 lock/unlock cycles, zero lost wakes).
+  w1->store(0, std::memory_order_release);
+  std::atomic<uint32_t> counter{0};
+  auto run_lock_worker = [&](uint32_t self_tid) {
+    ucontext_t wuc{};
+    trap::Ctx wctx{&wuc, thread_prepare()};
+    for (int iter = 0; iter < 2000; ++iter) {
+      uint32_t waiters_mask = 0;
+      uint32_t cur = 0;
+      while (true) {
+        uint32_t want = self_tid & ~waiters_mask;
+        uint32_t expected = 0;
+        if (w1->compare_exchange_strong(expected, want, std::memory_order_acquire, std::memory_order_relaxed))
+          break;
+        cur = expected;
+        uint32_t next = cur & ~1u;
+        if (cur != next && !w1->compare_exchange_strong(cur, next, std::memory_order_relaxed))
+          continue;
+        uint64_t wa[9] = {kUnfairNoErrno, a1, next, 5000000000ull, 0, 0, 0, 0, 0};
+        trap::Sys tr = trap::bsd(wctx, B_ulock_wait2, wa);
+        if (tr.err != 0 || static_cast<int64_t>(tr.v0) < 0) {
+          fprintf(stderr, "ulock stress: wait2 failed/timed out err=%d v0=%lld\n",
+                  tr.err, static_cast<long long>(tr.v0));
+          _exit(2);
+        }
+        if (tr.v0 > 0) waiters_mask = 1u;
+      }
+      counter.fetch_add(1, std::memory_order_relaxed);
+      uint32_t prev = w1->exchange(0, std::memory_order_release);
+      if ((prev & 1u) == 0) {
+        uint64_t ka[9] = {kUnfairNoErrno, a1, 0, 0, 0, 0, 0, 0, 0};
+        trap::bsd(wctx, B_ulock_wake, ka);
+      }
+    }
+  };
+  std::thread s1(run_lock_worker, 0x103u);
+  std::thread s2(run_lock_worker, 0x203u);
+  s1.join();
+  s2.join();
+  if (counter.load() != 4000) {
+    fprintf(stderr, "ulock stress: expected counter=4000, got %u\n", counter.load());
+    return false;
+  }
+
+  // 5. Stripe exhaustion overflow: fill all 16 slots of one stripe with 16 distinct colliding
+  //    addresses, then sleep two threads on a 17th colliding address and verify exact remaining
+  //    waiter counts (first awakened returns 1, second returns 0).
+  uint64_t ov_region = 0x170080000ull;
+  constexpr size_t kOvBytes = vm::kPage * 4;
+  if (vm::map_anon(&ov_region, kOvBytes, 0, 1 /* ANYWHERE */, 3) != 0) return false;
+  std::vector<uint64_t> colliding;
+  const uint32_t target_stripe = stripe_of(ov_region);
+  for (uint64_t off = 0; off < kOvBytes && colliding.size() < 17; off += 4) {
+    if (stripe_of(ov_region + off) == target_stripe) colliding.push_back(ov_region + off);
+  }
+  if (colliding.size() < 17) {
+    fprintf(stderr, "ulock overflow test: found only %zu colliding addresses\n", colliding.size());
+    return false;
+  }
+  for (uint64_t a : colliding)
+    reinterpret_cast<std::atomic<uint32_t>*>(a)->store(held, std::memory_order_release);
+
+  std::vector<std::thread> fillers;
+  fillers.reserve(16);
+  for (size_t i = 0; i < 16; ++i) {
+    uint64_t addr = colliding[i];
+    fillers.emplace_back([addr, held] {
+      ucontext_t fuc{};
+      trap::Ctx fctx{&fuc, thread_prepare()};
+      uint64_t wa[9] = {kUnfairNoErrno, addr, held, 0, 0, 0, 0, 0, 0};
+      trap::bsd(fctx, B_ulock_wait2, wa);
+    });
+  }
+  // Wait until all 16 stripe slots are registered.
+  for (size_t i = 0; i < 16; ++i) {
+    bool seen = false;
+    for (int tries = 0; tries < 200; ++tries) {
+      uint64_t ma[9] = {kUnfairNoErrno, colliding[i], 0x999u, 0, 0, 0, 0, 0, 0};
+      trap::Sys mr = trap::bsd(ctx, B_ulock_wait2, ma);
+      if (mr.err == 0 && mr.v0 == 1) { seen = true; break; }
+      usleep(1000);
+    }
+    if (!seen) {
+      fprintf(stderr, "ulock overflow test: filler %zu did not register\n", i);
+      return false;
+    }
+  }
+
+  // Launch 2 threads on the 17th (overflow) address.
+  uint64_t ov_addr = colliding[16];
+  std::atomic<int64_t> ov_ret[2]{{-999}, {-999}};
+  std::thread ov_t0([&] {
+    ucontext_t ouc{};
+    trap::Ctx octx{&ouc, thread_prepare()};
+    uint64_t wa[9] = {kUnfairNoErrno, ov_addr, held, 0, 0, 0, 0, 0, 0};
+    trap::Sys tr = trap::bsd(octx, B_ulock_wait2, wa);
+    ov_ret[0].store(tr.err ? -1000 - tr.err : static_cast<int64_t>(tr.v0), std::memory_order_release);
+  });
+  std::thread ov_t1([&] {
+    ucontext_t ouc{};
+    trap::Ctx octx{&ouc, thread_prepare()};
+    uint64_t wa[9] = {kUnfairNoErrno, ov_addr, held, 0, 0, 0, 0, 0, 0};
+    trap::Sys tr = trap::bsd(octx, B_ulock_wait2, wa);
+    ov_ret[1].store(tr.err ? -1000 - tr.err : static_cast<int64_t>(tr.v0), std::memory_order_release);
+  });
+  bool ov_both = false;
+  for (int tries = 0; tries < 200; ++tries) {
+    uint64_t ma[9] = {kUnfairNoErrno, ov_addr, 0x999u, 0, 0, 0, 0, 0, 0};
+    trap::Sys mr = trap::bsd(ctx, B_ulock_wait2, ma);
+    if (mr.err == 0 && mr.v0 == 2) { ov_both = true; break; }
+    usleep(1000);
+  }
+  // Give both overflow threads a moment to enter FUTEX_WAIT, then wake one at a time while
+  // keeping *ov_addr unchanged so FUTEX_WAKE(1) wakes strictly one sleeper per call.
+  usleep(10000);
+  uint64_t ov_wake[9] = {kUnfairNoErrno, ov_addr, 0, 0, 0, 0, 0, 0, 0};
+  for (int tries = 0; tries < 50; ++tries) {
+    trap::Sys r1 = trap::bsd(ctx, B_ulock_wake, ov_wake);
+    if (r1.err == 0 && r1.v0 == 0) break;
+    usleep(1000);
+  }
+  // Wait until the first overflow thread has exited ulock_wait2 (leaving exactly 1 waiter).
+  uint64_t ov_after_first = 99;
+  for (int tries = 0; tries < 200; ++tries) {
+    uint64_t ma[9] = {kUnfairNoErrno, ov_addr, 0x999u, 0, 0, 0, 0, 0, 0};
+    trap::Sys mr = trap::bsd(ctx, B_ulock_wait2, ma);
+    if (mr.err == 0 && mr.v0 == 1) { ov_after_first = mr.v0; break; }
+    usleep(1000);
+  }
+  for (int tries = 0; tries < 50; ++tries) {
+    trap::Sys r2 = trap::bsd(ctx, B_ulock_wake, ov_wake);
+    if (r2.err == 0 && r2.v0 == 0) break;
+    usleep(1000);
+  }
+  ov_t0.join();
+  ov_t1.join();
+
+  // Release all 16 stripe fillers.
+  for (size_t i = 0; i < 16; ++i) {
+    reinterpret_cast<std::atomic<uint32_t>*>(colliding[i])->store(0, std::memory_order_release);
+    uint64_t fw[9] = {kUnfairNoErrno, colliding[i], 0, 0, 0, 0, 0, 0, 0};
+    trap::bsd(ctx, B_ulock_wake, fw);
+  }
+  for (auto& f : fillers) f.join();
+
+  const int64_t r0 = ov_ret[0].load(), r1 = ov_ret[1].load();
+  const bool ov_ok = ov_both && ov_after_first == 1 && ((r0 == 1 && r1 == 0) || (r0 == 0 && r1 == 1));
+  if (!ov_ok) {
+    fprintf(stderr, "ulock overflow test failed: both=%d after_first=%llu r0=%lld r1=%lld\n",
+            ov_both ? 1 : 0, static_cast<unsigned long long>(ov_after_first),
+            static_cast<long long>(r0), static_cast<long long>(r1));
+    return false;
+  }
+  // 6. A word that names no thread: the wait ends with EOWNERDEAD, as XNU's does. One that names a
+  //    thread goes on waiting past the look, until it is woken.
+  w1->store(0xcb84597eu, std::memory_order_release);
+  uint64_t dead_args[9] = {kUnfairNoErrno, a1, 0xcb84597eu, 0, 0, 0, 0, 0, 0};
+  trap::Sys dead = trap::bsd(ctx, B_ulock_wait2, dead_args);
+  if (dead.err != 0 || static_cast<int64_t>(dead.v0) != -darwin::EOWNERDEAD_) {
+    fprintf(stderr, "ulock test: a lock held by no thread expected -EOWNERDEAD, got err=%d v0=%lld\n", dead.err,
+            static_cast<long long>(dead.v0));
+    return false;
+  }
+  w1->store(held, std::memory_order_release);
+  std::atomic<int64_t> long_ret{-999};
+  std::thread waiter([&] {
+    ucontext_t luc{};
+    trap::Ctx lctx{&luc, thread_prepare()};
+    uint64_t wa[9] = {kUnfairNoErrno, a1, held, 0, 0, 0, 0, 0, 0};
+    trap::Sys tr = trap::bsd(lctx, B_ulock_wait2, wa);
+    long_ret.store(tr.err ? -1000 - tr.err : static_cast<int64_t>(tr.v0), std::memory_order_release);
+  });
+  usleep(1500000);
+  const int64_t before_wake = long_ret.load(std::memory_order_acquire);
+  w1->store(0, std::memory_order_release);
+  trap::bsd(ctx, B_ulock_wake, wake_args);
+  waiter.join();
+  if (before_wake != -999 || long_ret.load() != 0) {
+    fprintf(stderr, "ulock test: a long wait on a held lock ended with %lld before its wake, %lld after\n",
+            static_cast<long long>(before_wake), static_cast<long long>(long_ret.load()));
+    return false;
+  }
+  return true;
+}
+
+// A holder that drops the right to its own port and asks for it again gets another name for it. Its
+// locks have the one its TSD still holds, so a wait on one goes on past the look.
+bool test_ulock_renamed_holder() {
+  using namespace idroid;
+  using namespace idroid::gen;
+  constexpr uint32_t kUnfairNoErrno = 2u | 0x01000000u;  // UL_UNFAIR_LOCK | ULF_NO_ERRNO
+  threads::g_reg = {0, 0, 16384, 0, 16, 8};
+  // First, so that the threads made here start with the pointer keys off, as this one's are now: one
+  // that signed a return address before its thread_prepare turned them off cannot return to it.
+  ucontext_t uc{};
+  trap::Ctx ctx{&uc, thread_prepare()};
+  uint64_t page = 0x170040000ull;
+  if (vm::map_anon(&page, vm::kPage, 0, 1 /* ANYWHERE */, 3) != 0) return false;
+  auto* const word = reinterpret_cast<uint32_t*>(page);
+  auto* const tsd = reinterpret_cast<uint32_t*>(page + 64);  // the thread's name at 8
+  uint32_t first = 0, second = 0;
+  std::atomic<bool> named{false}, done{false};
+  std::thread holder([&] {
+    ucontext_t huc{};
+    trap::Ctx hctx{&huc, thread_prepare()};
+    first = ipc::kobject_port(mig::Kobj::kThread, 0);
+    __atomic_store_n(&hctx.th->thread_port_key, ipc::kobject_key(first, mig::Kobj::kThread), __ATOMIC_RELEASE);
+    __atomic_store_n(&hctx.th->thread_port, first, __ATOMIC_RELEASE);
+    tsd[2] = first;
+    __atomic_store_n(&hctx.th->tsd, reinterpret_cast<uint64_t>(tsd), __ATOMIC_RELEASE);
+    ipc::port_deallocate(first);
+    // A name of another port's in between, so that the thread's port does not get its old one again.
+    ipc::kobject_port(mig::Kobj::kThread, 0);
+    second = static_cast<uint32_t>(trap::mach(hctx, M_thread_self_trap, nullptr));
+    *word = first & ~1u;
+    named.store(true, std::memory_order_release);
+    while (!done.load(std::memory_order_acquire)) usleep(1000);
+  });
+  while (!named.load(std::memory_order_acquire)) usleep(1000);
+  const bool renamed = second && second != first && !ipc::kobject_key(first, mig::Kobj::kThread);
+  std::atomic<int64_t> ret{-999};
+  std::thread waiter([&] {
+    ucontext_t wuc{};
+    trap::Ctx wctx{&wuc, thread_prepare()};
+    uint64_t wa[9] = {kUnfairNoErrno, page, first & ~1u, 0, 0, 0, 0, 0, 0};
+    trap::Sys tr = trap::bsd(wctx, B_ulock_wait2, wa);
+    ret.store(tr.err ? -1000 - tr.err : static_cast<int64_t>(tr.v0), std::memory_order_release);
+  });
+  usleep(1500000);
+  const int64_t before_wake = ret.load(std::memory_order_acquire);
+  __atomic_store_n(word, 0, __ATOMIC_RELEASE);
+  uint64_t wake[4] = {kUnfairNoErrno, page, 0, 0};
+  trap::bsd(ctx, B_ulock_wake, wake);
+  waiter.join();
+  done.store(true, std::memory_order_release);
+  holder.join();
+  if (!renamed || before_wake != -999 || ret.load() != 0) {
+    fprintf(stderr, "ulock test: a renamed holder (%#x, now %#x): the wait ended with %lld before its wake, %lld after\n",
+            first, second, static_cast<long long>(before_wake), static_cast<long long>(ret.load()));
+    return false;
+  }
+  return true;
+}
+
+// A thread whose TSD pointer leads out of the program's memory holds nothing by what is there: the wait
+// on a lock that no thread holds ends, though the name in the lock's word is found there.
+bool test_ulock_name_outside_guest() {
+  using namespace idroid;
+  using namespace idroid::gen;
+  constexpr uint32_t kUnfairNoErrno = 2u | 0x01000000u;  // UL_UNFAIR_LOCK | ULF_NO_ERRNO
+  constexpr uint32_t kName = 0xcb84597fu, kWord = kName & ~1u;  // no thread's
+  static uint32_t outside[4] = {0, 0, kName, 0};  // the thread's name at 8
+  threads::g_reg = {0, 0, 16384, 0, 16, 8};
+  ucontext_t uc{};
+  trap::Ctx ctx{&uc, thread_prepare()};
+  uint64_t page = 0x170040000ull;
+  if (vm::map_anon(&page, vm::kPage, 0, 1 /* ANYWHERE */, 3) != 0) return false;
+  auto* const word = reinterpret_cast<uint32_t*>(page);
+  *word = kWord;
+  __atomic_store_n(&ctx.th->tsd, reinterpret_cast<uint64_t>(outside), __ATOMIC_RELEASE);
+  std::atomic<int64_t> ret{-999};
+  std::thread waiter([&] {
+    ucontext_t wuc{};
+    trap::Ctx wctx{&wuc, thread_prepare()};
+    uint64_t wa[9] = {kUnfairNoErrno, page, kWord, 0, 0, 0, 0, 0, 0};
+    trap::Sys tr = trap::bsd(wctx, B_ulock_wait2, wa);
+    ret.store(tr.err ? -1000 - tr.err : static_cast<int64_t>(tr.v0), std::memory_order_release);
+  });
+  for (int i = 0; i < 5000 && ret.load(std::memory_order_acquire) == -999; ++i) usleep(1000);
+  const int64_t ended = ret.load(std::memory_order_acquire);
+  // One that goes on waiting is let go, so that this fails and does not hang.
+  __atomic_store_n(word, 0, __ATOMIC_RELEASE);
+  uint64_t wake[9] = {kUnfairNoErrno, page, 0, 0, 0, 0, 0, 0, 0};
+  trap::bsd(ctx, B_ulock_wake, wake);
+  waiter.join();
+  if (vm::in_guest(reinterpret_cast<uint64_t>(outside)) || ended != -darwin::EOWNERDEAD_) {
+    fprintf(stderr, "ulock test: a name outside the program's memory: the wait ended with %lld\n",
+            static_cast<long long>(ended));
+    return false;
+  }
+  return true;
+}
+
 }  // namespace
 
 int main() {
@@ -1719,6 +2665,17 @@ int main() {
   if (!run_in_fork(test_helper_thread_niceness)) return 1;
   if (!run_in_fork(test_workq_override_qos_separation)) return 1;
   if (!run_in_fork(test_bsdthread_create_setsched_and_policy_nice)) return 1;
+  if (!run_in_fork(test_workq_return_clears_voucher)) return 1;
+  if (!run_in_fork(test_bsdthread_terminate_dropped_name_voucher)) return 1;
+  if (!run_in_fork(test_unentered_worker_suspend_and_get_state)) return 1;
+  if (!run_in_fork(test_suspended_pthread_get_state_before_resume)) return 1;
+  if (!run_in_fork(test_suspended_pthread_found_during_startup)) return 1;
+  if (!run_in_fork(test_task_hold_startup_suspend_and_get_state)) return 1;
+  if (!run_in_fork(test_ulock_unfair_fast_paths)) return 1;
+  if (!run_in_fork(test_ulock_renamed_holder)) return 1;
+  if (!run_in_fork(test_ulock_name_outside_guest)) return 1;
+  if (!run_in_fork(test_stop_signal_burst<idroid::thread_suspend_port>)) return 1;
+  if (!run_in_fork(test_stop_signal_burst<idroid::thread_terminate_port>)) return 1;
   threads::g_reg = {0, reinterpret_cast<uint64_t>(manager), 16384, 0, 16, 8};
   if (!delivered(1)) return 1;
   auto child = proc::fork();

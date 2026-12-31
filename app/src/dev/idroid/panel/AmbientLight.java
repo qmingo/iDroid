@@ -24,62 +24,118 @@ final class AmbientLight implements SensorEventListener {
     // reports every 100 ms; its on-change twin can stay silent for minutes while the light moves.
     private static final String[] CCT_TYPES = {"xiaomi.sensor.front_cct_strm", "xiaomi.sensor.front_cct"};
 
-    private final SensorManager manager;
-    private final PanelLink link;
+    interface Sink {
+        void sensor(long nanos, int sensor, float x, float y, float z);
+    }
+
+    interface SensorPort {
+        boolean register(SensorEventListener listener, Sensor sensor, int periodUs, Handler handler);
+        void unregister(SensorEventListener listener);
+    }
+
+    private final SensorPort sensors;
+    private final Sink sink;
     private final Handler handler;
     private final Sensor lux, cct;
     private int micros;  // what it is on at; 0: off (guarded by this)
-    private float lastLux = -1, lastKelvin = DAYLIGHT_K;  // on `handler`
+    private float lastLux = -1, lastKelvin = DAYLIGHT_K;  // guarded by this
 
     AmbientLight(SensorManager manager, PanelLink link, Handler handler) {
-        this.manager = manager;
-        this.link = link;
-        this.handler = handler;
-        lux = manager.getDefaultSensor(Sensor.TYPE_LIGHT);
-        Sensor colour = null;
-        for (String type : CCT_TYPES) {
-            for (Sensor s : manager.getSensorList(Sensor.TYPE_ALL)) {
-                if (type.equals(s.getStringType()) && !s.isWakeUpSensor()) {
-                    colour = s;
-                    break;
-                }
+        this(manager, link::sensor, handler);
+    }
+
+    AmbientLight(SensorManager manager, Sink sink, Handler handler) {
+        this(new SensorPort() {
+            @Override
+            public boolean register(SensorEventListener listener, Sensor sensor, int periodUs, Handler target) {
+                return manager.registerListener(listener, sensor, periodUs, target);
             }
-            if (colour != null) break;
-        }
-        cct = colour;
+
+            @Override
+            public void unregister(SensorEventListener listener) {
+                manager.unregisterListener(listener);
+            }
+        }, findLux(manager), findCct(manager), sink, handler);
         Log.i(TAG, "light " + (lux != null ? lux.getName() : "none") + ", colour "
                 + (cct != null ? cct.getName() + " (" + cct.getStringType() + ")" : "none"));
     }
 
-    /** iOS wants a sample every `us` microseconds; 0: none. */
+    AmbientLight(SensorPort sensors, Sensor lux, Sensor cct, Sink sink, Handler handler) {
+        this.sensors = sensors;
+        this.lux = lux;
+        this.cct = cct;
+        this.sink = sink;
+        this.handler = handler;
+    }
+
+    private static Sensor findLux(SensorManager manager) {
+        return manager.getDefaultSensor(Sensor.TYPE_LIGHT);
+    }
+
+    private static Sensor findCct(SensorManager manager) {
+        for (String type : CCT_TYPES) {
+            for (Sensor s : manager.getSensorList(Sensor.TYPE_ALL)) {
+                if (type.equals(s.getStringType()) && !s.isWakeUpSensor()) {
+                    return s;
+                }
+            }
+        }
+        return null;
+    }
+
+    /** iOS wants a sample every `us` microseconds; 0 (or negative): none. */
     synchronized void rate(int us) {
-        if (lux == null || micros == us) return;
-        if (micros != 0) manager.unregisterListener(this);
-        micros = us;
-        if (us == 0) return;
-        int at = Math.max(us, FASTEST_US);
-        manager.registerListener(this, lux, at, handler);
-        if (cct != null) manager.registerListener(this, cct, at, handler);
+        if (lux == null) return;
+        int next = us <= 0 ? 0 : us;
+        if (micros == next) return;
+        if (micros != 0) sensors.unregister(this);
+        if (next == 0) {
+            resetState();
+            return;
+        }
+        int at = Math.max(next, FASTEST_US);
+        if (!sensors.register(this, lux, at, handler)) {
+            Log.w(TAG, "light sensor registration declined");
+            resetState();
+            return;
+        }
+        micros = next;
+        if (cct != null) sensors.register(this, cct, at, handler);
     }
 
     synchronized void off() {
-        manager.unregisterListener(this);
+        sensors.unregister(this);
+        resetState();
+    }
+
+    private void resetState() {
         micros = 0;
+        lastLux = -1;
+        lastKelvin = DAYLIGHT_K;
     }
 
     @Override
     public void onSensorChanged(SensorEvent e) {
-        if (e.sensor == cct) {
+        if (e == null || e.values == null || e.values.length == 0) return;
+        float[] xyz = updateSample(cct != null && e.sensor == cct, e.values[0]);
+        if (xyz == null) return;
+        long nanos = e.timestamp - (SystemClock.elapsedRealtimeNanos() - System.nanoTime());
+        sink.sensor(nanos, MotionSensors.AMBIENT_LIGHT, xyz[0], xyz[1], xyz[2]);
+    }
+
+    synchronized float[] updateSample(boolean isCct, float value) {
+        if (micros == 0) return null;
+        if (isCct) {
             // Xiaomi's front sensor: the temperature in kelvin first (then its raw channels).
-            if (e.values[0] >= 1000 && e.values[0] <= 25000) lastKelvin = e.values[0];
-            if (lastLux < 0) return;
+            if (value >= 1000 && value <= 25000) lastKelvin = value;
+            if (lastLux < 0) return null;
         } else {
-            lastLux = Math.max(0, e.values[0]);
+            if (!Float.isFinite(value)) return null;
+            lastLux = Math.max(0, value);
         }
         float[] xy = chromaticity(lastKelvin);
         float y = lastLux;
-        long nanos = e.timestamp - (SystemClock.elapsedRealtimeNanos() - System.nanoTime());
-        link.sensor(nanos, MotionSensors.AMBIENT_LIGHT, xy[0] / xy[1] * y, y, (1 - xy[0] - xy[1]) / xy[1] * y);
+        return new float[] {xy[0] / xy[1] * y, y, (1 - xy[0] - xy[1]) / xy[1] * y};
     }
 
     @Override

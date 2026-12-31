@@ -41,9 +41,10 @@ final class CellularLink {
     private static final String KEY = "cellular-status";  // the "panel" preferences' key
     private static final int SIMS = 2;
     private static final long SETTLE_MS = 200;
-    private static final int STATUS_NONE = 0, STATUS_NO_SERVICE = 2, STATUS_CONNECTED = 5;
 
     private static CellularLink running;
+    /** The latest window to want the SIM cards (stopFor): one closing after it must not stop them. */
+    private static java.lang.ref.WeakReference<Context> owner;
 
     private final Context app;
     private final Handler main = new Handler(Looper.getMainLooper());
@@ -54,6 +55,7 @@ final class CellularLink {
     private boolean networkRegistered;
     private boolean subscriptionsRegistered;
     private List<Sim> sims;      // null: not read yet
+    private Network defaultNetwork;
     private boolean mobileData;  // Android's Internet connection is a SIM card's
 
     private final SubscriptionManager.OnSubscriptionsChangedListener subscriptionListener =
@@ -66,12 +68,17 @@ final class CellularLink {
     private final ConnectivityManager.NetworkCallback networkCallback = new ConnectivityManager.NetworkCallback() {
         @Override
         public void onCapabilitiesChanged(Network network, NetworkCapabilities capabilities) {
+            if (running != CellularLink.this) return;
+            defaultNetwork = network;
             mobileData = capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR);
             changed();
         }
 
         @Override
         public void onLost(Network network) {
+            if (running != CellularLink.this) return;
+            if (defaultNetwork != null && !defaultNetwork.equals(network)) return;
+            defaultNetwork = null;
             mobileData = false;
             changed();
         }
@@ -119,10 +126,9 @@ final class CellularLink {
         }
 
         int status() {
-            // The service state is about calls: a SIM card for data only has none, but a network.
-            if (service.getState() == ServiceState.STATE_IN_SERVICE || type != 0) return STATUS_CONNECTED;
-            // Airplane mode, or this SIM card's radio is off.
-            return service.getState() == ServiceState.STATE_POWER_OFF ? STATUS_NONE : STATUS_NO_SERVICE;
+            int state = service.getState();
+            return CellularMapping.status(state == ServiceState.STATE_POWER_OFF,
+                    state == ServiceState.STATE_IN_SERVICE, type);
         }
     }
 
@@ -175,7 +181,14 @@ final class CellularLink {
     }
 
     static void start(Context c) {
-        if (running != null || !optedIn(c)) return;
+        if (!optedIn(c)) {
+            // Not for this window's system (an iPad or Mac switched to from the iPhone, whose
+            // window may still be listening: DesktopWindow.openAs), nor turned on.
+            stop();
+            return;
+        }
+        owner = new java.lang.ref.WeakReference<>(c);
+        if (running != null) return;
         if (!granted(c)) {
             clear(c);  // the permission was taken back
             return;
@@ -196,8 +209,19 @@ final class CellularLink {
         }
     }
 
+    /**
+     * At a window's onStop: stops listening unless a newer window wants the SIM cards (a system
+     * switched to in a desktop window opens before the old window stops: DesktopWindow.openAs).
+     */
+    static void stopFor(Context c) {
+        Context o = owner == null ? null : owner.get();
+        if (o != null && o != c) return;
+        stop();
+    }
+
     /** Stops listening. iOS keeps what it has, for when iDroid is in front again. */
     static void stop() {
+        owner = null;
         CellularLink link = running;
         if (link == null) return;
         running = null;
@@ -212,6 +236,8 @@ final class CellularLink {
             try { link.subscriptions.removeOnSubscriptionsChangedListener(link.subscriptionListener); }
             catch (RuntimeException ignored) { }
         }
+        link.defaultNetwork = null;
+        link.mobileData = false;
         link.drop(link.sims);
         link.sims = null;
     }
@@ -276,7 +302,7 @@ final class CellularLink {
         for (Sim sim : sims) {
             if (sim.service == null) return;  // not all known yet
             int status = sim.status();
-            if (status == STATUS_NONE) continue;
+            if (status == CellularMapping.STATUS_NONE) continue;
             b.put((byte) status).put((byte) sim.bars).put((byte) (sim.id == data ? sim.type : 0));
             b.put(CellularMapping.carrier(sim.carrier));
         }

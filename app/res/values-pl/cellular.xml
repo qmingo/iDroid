@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="cellular_status">Sygnał komórkowy</string>
+    <string name="cellular_status_detail">Pokazuje zasięg, operatora i typ sieci tego telefonu na pasku stanu iOS. Tylko do wyświetlania.</string>
+    <string name="cellular_status_denied">Przyznaj iDroidowi uprawnienie Telefon w ustawieniach Androida, następnie wróć tutaj i włącz Sygnał komórkowy.</string>
+</resources>

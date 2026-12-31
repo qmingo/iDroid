@@ -11,8 +11,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/attr.h>
+#include <sys/clonefile.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/sysctl.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -36,6 +38,43 @@ static int compare_flags(int fd, struct cas_flags* flags) {
     }                                                                        \
   } while (0)
 
+// An APFS volume role query and a private output request observed in the
+// guest. A failed lookup must leave the entire caller buffer unchanged.
+static void control_targets(const char* dir) {
+  char missing[1024];
+  snprintf(missing, sizeof missing, "%s/absent", dir);
+  uint64_t value = UINT64_MAX;
+  const unsigned role = 0x40024a6cu, query = 0x40084a4au;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+  CHECK(syscall(SYS_ffsctl, -1, query, &value, 0) == -1 && errno == EBADF);
+  CHECK(syscall(SYS_ffsctl, -1, role, &value, 0) == -1 && errno == EBADF);
+  CHECK(syscall(SYS_fsctl, missing, query, &value, 0) == -1 && errno == ENOENT);
+  CHECK(syscall(SYS_fsctl, missing, role, &value, 0) == -1 && errno == ENOENT);
+  snprintf(missing, sizeof missing, "%s/roots/", dir);
+  CHECK(syscall(SYS_fsctl, missing, role, &value, 0) == -1 && errno == ENOTDIR);
+  CHECK(syscall(SYS_fsctl, missing, query, &value, 0) == -1 && errno == ENOTDIR);
+  CHECK(value == UINT64_MAX);
+  uint16_t by_path = 0, by_fd = 0;
+  CHECK(!syscall(SYS_fsctl, dir, role, &by_path, 0));
+  CHECK(!syscall(SYS_ffsctl, g_dir, role, &by_fd, 0));
+  CHECK(by_path && by_path == by_fd);
+
+  // The compatibility reply needs no spare fd. Exhaust only the child's
+  // table, as in csreplace, and retain the original directory descriptor.
+  pid_t child = fork();
+  CHECK(child >= 0);
+  if (!child) {
+    while (dup(g_dir) >= 0) {}
+    if (errno != EMFILE) _exit(1);
+    if (syscall(SYS_ffsctl, g_dir, query, &value, 0) || value) _exit(2);
+    _exit(0);
+  }
+  int status;
+  CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+#pragma clang diagnostic pop
+}
+
 // setattrlistat of `common` on `name` in the test's directory: 0 or the errno.
 static int set_at(const char* name, attrgroup_t common, void* buf, size_t size, uint32_t options) {
   struct attrlist al = {0};
@@ -52,9 +91,57 @@ static uint32_t document_id(int fd) {
   return info.document;
 }
 
-// Replacing the contents of a Mac document keeps the history at the saved
+// A write-only host inode can still appear in a directory listing. Asking
+// for its document ID must not stop the listing when no flags are stored.
+static void write_only_document(void) {
+  mode_t mask = umask(0444);
+  int fd = openat(g_dir, "write-only", O_CREAT | O_EXCL | O_WRONLY, 0600);
+  umask(mask);
+  CHECK(fd >= 0);
+  int dir = openat(g_dir, ".", O_DIRECTORY | O_RDONLY);
+  CHECK(dir >= 0);
+  struct attrlist al = {.bitmapcount = ATTR_BIT_MAP_COUNT,
+                        .commonattr = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_NAME | ATTR_CMN_DOCUMENT_ID};
+  struct { uint32_t len; attribute_set_t returned; attrreference_t name; uint32_t doc; char extra[256]; } item;
+  CHECK(getattrlistbulk(dir, &al, &item, sizeof item, 0) == 1);
+  CHECK((item.returned.commonattr & ATTR_CMN_DOCUMENT_ID) && !item.doc);
+  CHECK(getattrlistbulk(dir, &al, &item, sizeof item, 0) == 0);
+  CHECK(!document_id(fd));
+  CHECK(!close(dir) && !close(fd) && !unlinkat(g_dir, "write-only", 0));
+}
+
+static void track_document(void) {
+  int fd = openat(g_dir, "tracked", O_CREAT | O_EXCL | O_RDWR, 0600);
+  CHECK(fd >= 0 && !document_id(fd));
+  struct cas_flags cas = {0, UF_TRACKED, 0};
+  CHECK(!compare_flags(fd, &cas) && !cas.actual);
+  uint32_t first = document_id(fd);
+  CHECK(first && !fchflags(fd, UF_TRACKED | UF_HIDDEN) && document_id(fd) == first);
+  // A short buffer must not make an occupied directory appear empty.
+  struct attrlist al = {.bitmapcount = ATTR_BIT_MAP_COUNT,
+                        .commonattr = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_NAME | ATTR_CMN_DOCUMENT_ID};
+  struct { uint32_t len; attribute_set_t returned; attrreference_t name; uint32_t doc; char extra[256]; } item;
+  CHECK(getattrlistbulk(g_dir, &al, &item, 8, 0) == -1 && errno == ERANGE);
+  CHECK(getattrlistbulk(g_dir, &al, &item, sizeof item, 0) == 1);
+  CHECK((item.returned.commonattr & ATTR_CMN_DOCUMENT_ID) && item.doc == first);
+  CHECK(getattrlistbulk(g_dir, &al, &item, sizeof item, 0) == 0);
+  CHECK(getattrlistbulk(fd, &al, &item, sizeof item, 0) == -1 && errno == ENOTDIR);
+  CHECK(!fclonefileat(fd, g_dir, "copy", 0));
+  int copy = openat(g_dir, "copy", O_RDONLY);
+  CHECK(copy >= 0 && !document_id(copy));
+  CHECK(!fchflags(copy, UF_TRACKED));
+  uint32_t second = document_id(copy);
+  CHECK(second && second != first);
+  CHECK(!fchflags(fd, 0) && !document_id(fd));
+  CHECK(!fchflags(fd, UF_TRACKED) && document_id(fd) && document_id(fd) != first);
+  close(copy);
+  close(fd);
+  CHECK(!unlinkat(g_dir, "tracked", 0) && !unlinkat(g_dir, "copy", 0));
+}
+
+// Replacing the contents of a tracked document keeps the history at the saved
 // name. The descriptors stay open so we can also check the old inode.
-static void mac_safe_save(void) {
+static void safe_save(void) {
   int a = openat(g_dir, "doc", O_CREAT | O_EXCL | O_RDWR, 0600);
   int b = openat(g_dir, "temp", O_CREAT | O_EXCL | O_RDWR, 0600);
   CHECK(a >= 0 && b >= 0 && !fchflags(a, UF_TRACKED) && !fchflags(b, UF_HIDDEN));
@@ -76,7 +163,7 @@ static void mac_safe_save(void) {
 
 // A safe save swaps two single-link files. The saved name must keep its
 // ID throughout, with the owner and mode of the inode at that name.
-static void mac_lookup_race(const char* dir) {
+static void lookup_race(const char* dir) {
   int a = openat(g_dir, "first", O_CREAT | O_EXCL | O_RDWR, 0600);
   int b = openat(g_dir, "second", O_CREAT | O_EXCL | O_RDWR, 0600);
   CHECK(a >= 0 && b >= 0 && !fchflags(a, UF_TRACKED));
@@ -162,9 +249,28 @@ int main(void) {
   CHECK(chmod(dir, 0777) == 0);
   g_dir = open(dir, O_RDONLY | O_DIRECTORY);
   CHECK(g_dir >= 0);
-  if (access("/System/Volumes/Data", F_OK) == 0) {
-    mac_safe_save();
-    mac_lookup_race(dir);
+  char machine[64];
+  size_t len = sizeof machine;
+  CHECK(!sysctlbyname("hw.machine", machine, &len, NULL, 0));
+  int ios = !strncmp(machine, "iPhone", 6) || !strncmp(machine, "iPad", 4);
+  if (access("/System/Volumes/Data", F_OK) == 0 || ios) {
+    // The test directory is on the Data volume, which assigns and keeps document IDs; the
+    // sealed system volume has none, and says so.
+    struct attrlist caps = {.bitmapcount = ATTR_BIT_MAP_COUNT,
+                            .volattr = ATTR_VOL_INFO | ATTR_VOL_CAPABILITIES};
+    struct {
+      uint32_t len;
+      vol_capabilities_attr_t volume;
+    } info;
+    CHECK(fgetattrlist(g_dir, &caps, &info, sizeof info, 0) == 0 && info.len == sizeof info);
+    CHECK(info.volume.valid[VOL_CAPABILITIES_FORMAT] & VOL_CAP_FMT_DOCUMENT_ID);
+    CHECK(info.volume.capabilities[VOL_CAPABILITIES_FORMAT] & VOL_CAP_FMT_DOCUMENT_ID);
+    CHECK(getattrlist("/", &caps, &info, sizeof info, 0) == 0 && info.len == sizeof info);
+    CHECK(!(info.volume.capabilities[VOL_CAPABILITIES_FORMAT] & VOL_CAP_FMT_DOCUMENT_ID));
+    write_only_document();
+    track_document();
+    safe_save();
+    lookup_race(dir);
   }
   struct stat st;
 
@@ -225,6 +331,7 @@ int main(void) {
   word = SF_ARCHIVED | UF_HIDDEN;
   CHECK(set_at("roots", ATTR_CMN_FLAGS, &word, 4, 0) == 0);
   CHECK(fstat(fd, &st) == 0 && st.st_flags == (SF_ARCHIVED | UF_HIDDEN));
+  control_targets(dir);
   // A stale comparison returns the current flags, leaving the file alone.
   struct cas_flags cas = {0, UF_HIDDEN, 0};
   CHECK(compare_flags(fd, &cas) == 0 && cas.actual == word);

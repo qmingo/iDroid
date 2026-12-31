@@ -78,6 +78,7 @@ uint64_t mach_msg2(Ctx& c, const uint64_t* a) {
     const uint64_t bad_vector = !(options & 1) ? MACH_RCV_INVALID_ARGUMENTS
                                 : n            ? ipc::MACH_SEND_INVALID_DATA
                                                : ipc::MACH_SEND_MSG_TOO_SMALL;
+    if (n == 0) return bad_vector;
     uint64_t v0[3];
     if (!copy_in(v0, a[0], 24)) return bad_vector;
     m.buf = v0[0];
@@ -86,8 +87,10 @@ uint64_t mach_msg2(Ctx& c, const uint64_t* a) {
     if (n > 1) {
       uint64_t v1[3];
       if (!copy_in(v1, a[0] + 24, 24)) return bad_vector;
-      aux_rcv = v1[1] ? v1[1] : v1[0];
-      if (static_cast<uint32_t>(v1[2] >> 32) < 8) aux_rcv = 0;
+      if ((options & 2) && nrcv > 1) {
+        aux_rcv = v1[1] ? v1[1] : v1[0];
+        if (static_cast<uint32_t>(v1[2] >> 32) < 8) aux_rcv = 0;
+      }
     }
     if (v0[1]) {
       // A separate receive address: send from data, receive there.
@@ -360,10 +363,14 @@ uint64_t mach(Ctx& c, int n, const uint64_t* a) {
       return KERN_SUCCESS;
     }
     case M_task_for_pid: {
-      // (target_tport, pid, mach_port_name_t* t): launchd watches its jobs through these
+      // (target_tport, pid, mach_port_name_t* t): launchd watches its jobs through these.
+      // A task port acts as the task, so it is the task's own to take, and another task's only
+      // for the superuser, as the MIG calls that work on a task already ask (mig.cpp).
       int32_t pid = static_cast<int32_t>(a[1]);
       int t = proc::task_of_pid(pid);
-      uint32_t name = t >= 0 ? ipc::task_port_name(t, pid) : 0;
+      uint32_t name = 0;
+      if (t >= 0 && (t == ipc::current_task() || proc::cred().euid == 0))
+        name = ipc::task_port_name(t, pid);
       // As XNU, a failed write is ignored.
       put<uint32_t>(a[2], name);
       return name ? KERN_SUCCESS : KERN_FAILURE;

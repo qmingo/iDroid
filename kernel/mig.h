@@ -12,7 +12,7 @@
 
 namespace idroid::mig {
 
-enum class Kobj : uint8_t { kNone, kTask, kHost, kHostPriv, kThread, kClock, kSemaphore, kIoMain, kMemEntry, kIoObject, kIoIterator, kIoConnect, kFileport, kIoSurface, kVoucher, kWorkInterval, kIoInterest, kEventlink, kTaskIdentityToken, kAuditSession, kTaskInfo, kProcessorSet, kTaskName, kCount };
+enum class Kobj : uint8_t { kNone, kTask, kHost, kHostPriv, kThread, kClock, kSemaphore, kIoMain, kMemEntry, kIoObject, kIoIterator, kIoConnect, kFileport, kIoSurface, kVoucher, kWorkInterval, kIoInterest, kEventlink, kTaskIdentityToken, kAuditSession, kTaskInfo, kProcessorSet, kTaskName, kKcdata, kCount };
 inline constexpr int kKobjCount = static_cast<int>(Kobj::kCount);
 
 // Identifies a port name as a kernel object of this process (0: not one).
@@ -29,6 +29,7 @@ struct Request {
   uint32_t data_size = 0;
   uint32_t nports = 0;
   uint32_t ports[8] = {};
+  uint8_t port_disps[8] = {};
 };
 
 // Locates the inline data and the port descriptors of a request.
@@ -74,6 +75,8 @@ struct ReplySpec {
 uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_t cap,
                uint32_t* out_size, uint64_t* reply_notifier);
 
+// The system-wide limit on a process's memory, in bytes.
+uint64_t task_limit_bytes();
 // Remaining per-process Jetsam budget in bytes (shared by TASK_VM_INFO.limit_bytes_remaining
 // and BSD syscall 534 memorystatus_available_memory / os_proc_available_memory).
 uint64_t self_limit_bytes_remaining();

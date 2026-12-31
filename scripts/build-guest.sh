@@ -17,18 +17,19 @@ for src in tests/guest/*.c tests/guest/*.m; do
   name=$(basename "${src%.*}")
   extra=
   case "$name" in
+    avcpreset) extra="-framework AVFoundation -framework CoreMedia" ;;
     bootfixes) extra="-lobjc" ;;
     network) extra="-framework Network" ;;
     motionattitude) extra="-framework UIKit -framework CoreMotion -framework CoreLocation" ;;
     surfaceport) extra="-framework CoreFoundation -framework IOSurface" ;;
     postersnapshot) extra="-framework UIKit -framework QuartzCore -framework CoreGraphics" ;;
     metalxr|metalmoon) extra="$metal_flags" ;;
-    metaldev|metalpvrtc) extra="-framework Metal" ;;
+    metaldev|metalevent|metalheap) extra="-framework Metal" ;;
     metalrecord) extra="-framework Metal -framework IOSurface -framework CoreVideo" ;;
     tone) extra="-framework AVFAudio" ;;
     surfacetiles) extra="-framework IOSurface" ;;
     atxwrite) extra="-framework CoreGraphics -framework ImageIO -framework IOSurface" ;;
-    metaltri|metalsurf|metalblur|metalfetch|metalroute|metalphoto)
+    metaltri|metalsurf|metalblur|metalfetch|metalroute|metalphoto|metalpvrtc)
       # Their shaders (metaltri's), compiled here and carried in the binary.
       extra="$metal_flags" ;;
   esac

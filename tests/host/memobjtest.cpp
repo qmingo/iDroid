@@ -18,6 +18,7 @@
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 #include <ucontext.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -46,6 +47,7 @@
 // filesystem or a noexec mount. All mappings use the kernel's real VM code.
 static thread_local bool noexec;
 static thread_local int fail_reservations;
+static thread_local int fail_replacement;  // the nth mapping of a file over a page from now, 0 for none
 #ifdef IDROID_MEMOBJ_REAL_VM
 extern "C" void* __real_mmap(void*, size_t, int, int, int, off_t);
 extern "C" void* __wrap_mmap(void* at, size_t len, int prot, int flags, int fd, off_t off) {
@@ -53,7 +55,31 @@ extern "C" void* __wrap_mmap(void* at, size_t len, int prot, int flags, int fd, 
     errno = EPERM;
     return MAP_FAILED;
   }
+  if (fail_replacement && fd >= 0 && (flags & MAP_FIXED) && !--fail_replacement) {
+    errno = ENOMEM;
+    return MAP_FAILED;
+  }
   return __real_mmap(at, len, prot, flags, fd, off);
+}
+// A page make_shareable begins to hold read-only just before memobj's next process_vm_readv, and
+// lets go of when vm::write_held waits for it.
+static uint64_t g_hold_next = 0, g_held_page = 0;
+extern "C" ssize_t __real_process_vm_readv(pid_t, const iovec*, unsigned long, const iovec*, unsigned long, unsigned long);
+extern "C" ssize_t __wrap_process_vm_readv(pid_t pid, const iovec* to, unsigned long to_count, const iovec* from,
+                                           unsigned long from_count, unsigned long flags) {
+  if (g_hold_next && reinterpret_cast<uint64_t>(to->iov_base) == g_hold_next) {
+    g_held_page = g_hold_next;
+    g_hold_next = 0;
+    mprotect(reinterpret_cast<void*>(g_held_page), 4096, PROT_READ);
+  }
+  return __real_process_vm_readv(pid, to, to_count, from, from_count, flags);
+}
+extern "C" bool __real__ZN6idroid2vm10write_heldEm(uint64_t);
+extern "C" bool __wrap__ZN6idroid2vm10write_heldEm(uint64_t addr) {
+  if (!g_held_page || addr - g_held_page >= 4096) return __real__ZN6idroid2vm10write_heldEm(addr);
+  mprotect(reinterpret_cast<void*>(g_held_page), 4096, PROT_READ | PROT_WRITE);
+  g_held_page = 0;
+  return true;
 }
 extern "C" int __real_fallocate(int, int, off_t, off_t);
 extern "C" int __wrap_fallocate(int fd, int mode, off_t off, off_t len) {
@@ -97,6 +123,25 @@ void forget(uint64_t addr, uint64_t) { forgotten.store(addr, std::memory_order_r
 void forget_all() {}
 void reset_after_fork() {}
 }  // namespace isa_compat
+
+namespace gpu {
+static bool (*g_prepare_write_hook)(uint64_t, uint64_t) = nullptr;
+static bool (*g_is_watched_writable_hook)(uint64_t, uint64_t) = nullptr;
+static void (*g_on_protect_hook)(uint64_t, uint64_t, int) = nullptr;
+static void (*g_on_unmap_hook)(uint64_t, uint64_t) = nullptr;
+bool prepare_write(uint64_t addr, uint64_t len) {
+  return g_prepare_write_hook ? g_prepare_write_hook(addr, len) : false;
+}
+bool is_watched_writable(uint64_t lo, uint64_t hi) {
+  return g_is_watched_writable_hook ? g_is_watched_writable_hook(lo, hi) : false;
+}
+void on_protect(uint64_t addr, uint64_t len, int new_prot) {
+  if (g_on_protect_hook) g_on_protect_hook(addr, len, new_prot);
+}
+void on_unmap(uint64_t addr, uint64_t len) {
+  if (g_on_unmap_hook) g_on_unmap_hook(addr, len);
+}
+}  // namespace gpu
 namespace path {
 static char g_shm_dir[256];
 const char* shm_dir() { return g_shm_dir; }
@@ -218,6 +263,7 @@ int map_prepared(uint64_t* addr, uint64_t len, uint64_t mask, uint32_t flags, in
   return kr;
 }
 void note_ro_cache_write(uint64_t, uint64_t) {}
+void note_cache_data_change(uint64_t, uint64_t) {}
 void release(uint64_t addr, uint64_t len) {
   len = round_up(len);
   memobj::on_unmap(addr, len);
@@ -496,6 +542,31 @@ static void test_remap_storage() {
   vm::release(local, len);
   vm::release(live, len);
 }
+
+#ifdef IDROID_MEMOBJ_REAL_VM
+// An entry over the shared cache's data that fails with some of it mapped over: an exec must not
+// take that data for the cache's own.
+static void test_cache_data_replaced() {
+  uint64_t at = 0;
+  check(!vm::map_anon(&at, 2 * vm::kPage, 0, 1, PROT_READ | PROT_WRITE), "cache data: two pages");
+  check(!vm::protect(at + vm::kPage, vm::kPage, PROT_READ | PROT_EXEC), "cache data: of two protections");
+  const vm::Range data[] = {{at, at + 2 * vm::kPage}};
+  vm::set_cache_data(data, 1);
+  uint64_t len = 2 * vm::kPage;
+  uint32_t port = 0;
+  fail_replacement = 2;
+  const int kr = memobj::make_entry(&len, at, PROT_READ, 0, &port);
+  if (kr == 2) {  // KERN_PROTECTION_FAILURE: this host maps no file executable, and nothing changed
+    check(vm::cache_data_plain(0), "cache data: a refused entry is no change");
+  } else {
+    check(kr && !fail_replacement, "cache data: the second page cannot be mapped over");
+    check(!vm::cache_data_plain(0), "cache data: the first one counts as a change");
+  }
+  fail_replacement = 0;
+  vm::set_cache_data(nullptr, 0);
+  vm::release(at, 2 * vm::kPage);
+}
+#endif
 
 int main() {
   const char* base = getenv("TMPDIR");
@@ -1111,6 +1182,10 @@ int main() {
     ipc::port_deallocate(full_port);
   }
 
+#ifdef IDROID_MEMOBJ_REAL_VM
+  test_cache_data_replaced();
+#endif
+
   // 11. Mutable (copy=false) and snapshot (copy=true) PROT_EXEC memory entries:
   //     - make_entry preserves PROT_EXEC on the live source code page while connecting it to
   //       the shared backing when permitted by the host;
@@ -1562,6 +1637,15 @@ int main() {
       fatal("mmap cow_ro vm_copy buffers failed");
     memset(reinterpret_cast<void*>(src), 0x42, len);
     check(memobj::vm_copy(src, len, dst1) == 0, "first CoW vm_copy succeeds");
+    {
+      // A pool page that is writable already is worth another try, but no mapping changed.
+      gpu::g_prepare_write_hook = [](uint64_t, uint64_t) { return true; };
+      const uint64_t gen = memobj::g_maps_gen.load(std::memory_order_acquire);
+      check(memobj::prepare_write(dst2, len), "a writable pool page is worth another try");
+      check(memobj::g_maps_gen.load(std::memory_order_acquire) == gen,
+            "a writable pool page keeps the maps snapshots");
+      gpu::g_prepare_write_hook = nullptr;
+    }
     uint64_t entry_size = len, first_id = 0;
     uint32_t first_port = 0;
     if (memobj::make_entry(&entry_size, dst1, PROT_READ | 0x200000u, 0, &first_port) ||
@@ -2957,6 +3041,83 @@ int main() {
     check(ok && held == vm::kPage && wrong == 0, "MADV_ZERO of shared anonymous memory gives its pages back");
     if (twice != MAP_FAILED) munmap(twice, kLen);
     if (m != MAP_FAILED) munmap(m, kLen);
+  }
+
+  // Large aligned mach_vm_copy into a watch-protected GPU Shared mapping restores writability
+  // before classify_copy_target instead of failing with KERN_PROTECTION_FAILURE.
+  {
+    constexpr uint64_t kSrc = 0x400a00000ull, kDst = 0x400b00000ull;
+    constexpr size_t kLen = 128 * 1024;
+    void* src_m = mmap(reinterpret_cast<void*>(kSrc), kLen, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    void* dst_m = mmap(reinterpret_cast<void*>(kDst), kLen, PROT_READ | PROT_WRITE,
+                       MAP_SHARED | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    check(src_m == reinterpret_cast<void*>(kSrc) && dst_m == reinterpret_cast<void*>(kDst),
+          "alloc buffers for watched vm_copy test");
+    vm::mark(kSrc, kLen, true);
+    vm::mark(kDst, kLen, true);
+    memset(src_m, 0x3c, kLen);
+    memset(dst_m, 0x00, kLen);
+    // Simulate GPU Shared pool write-protection on the destination mapping.
+    check(mprotect(dst_m, kLen, PROT_READ) == 0, "mprotect(PROT_READ) on simulated GPU pool dst");
+    memobj::bump_maps_gen();
+    static uint64_t watched_lo = 0, watched_hi = 0;
+    static std::atomic<int> prepare_hits{0};
+    watched_lo = kDst;
+    watched_hi = kDst + kLen;
+    prepare_hits.store(0, std::memory_order_relaxed);
+    gpu::g_prepare_write_hook = [](uint64_t addr, uint64_t len) -> bool {
+      if (addr + len <= watched_lo || addr >= watched_hi) return false;
+      prepare_hits.fetch_add(1, std::memory_order_relaxed);
+      return mprotect(reinterpret_cast<void*>(watched_lo), watched_hi - watched_lo,
+                      PROT_READ | PROT_WRITE) == 0;
+    };
+    const int kr = memobj::vm_copy(kSrc, kLen, kDst);
+    gpu::g_prepare_write_hook = nullptr;
+    const bool bytes_ok = memcmp(src_m, dst_m, kLen) == 0;
+    check(kr == 0 && bytes_ok && prepare_hits.load(std::memory_order_relaxed) >= 1,
+          "large aligned vm_copy into watch-protected Shared mapping prepares write and succeeds");
+    // Also verify concurrent reprotection between initial prepare_write and classify_copy_target:
+    // on call 1 (vm_copy's pre-classify prepare_write), simulate a concurrent Doorbell reprotecting
+    // dst back to PROT_READ; classify_copy_target must still accept via gpu::is_watched_writable,
+    // and copy_bytes' prepare_write (call 2) restores RW so the copy succeeds!
+    check(mprotect(dst_m, kLen, PROT_READ) == 0, "re-protect dst for concurrent vm_copy test");
+    memset(src_m, 0x7a, kLen);
+    memobj::bump_maps_gen();
+    prepare_hits.store(0, std::memory_order_relaxed);
+    gpu::g_is_watched_writable_hook = [](uint64_t lo, uint64_t hi) -> bool {
+      return lo >= watched_lo && hi <= watched_hi;
+    };
+    gpu::g_prepare_write_hook = [](uint64_t addr, uint64_t len) -> bool {
+      if (addr + len <= watched_lo || addr >= watched_hi) return false;
+      const int hit = prepare_hits.fetch_add(1, std::memory_order_relaxed) + 1;
+      if (hit == 1) {
+        // Simulate concurrent Doorbell immediately re-protecting dst to PROT_READ.
+        return mprotect(reinterpret_cast<void*>(watched_lo), watched_hi - watched_lo, PROT_READ) == 0;
+      }
+      return mprotect(reinterpret_cast<void*>(watched_lo), watched_hi - watched_lo,
+                      PROT_READ | PROT_WRITE) == 0;
+    };
+    const int kr2 = memobj::vm_copy(kSrc, kLen, kDst);
+    const int lprot = memobj::logical_prot(kDst, PROT_READ);
+    gpu::g_prepare_write_hook = nullptr;
+    gpu::g_is_watched_writable_hook = nullptr;
+    check(kr2 == 0 && memcmp(src_m, dst_m, kLen) == 0 && prepare_hits.load() >= 2 &&
+              (lprot & PROT_WRITE) != 0,
+          "concurrent reprotection between prepare_write and classify_copy_target still succeeds");
+#ifdef IDROID_MEMOBJ_REAL_VM  // with the calls it wraps
+    // make_shareable holds the first page while a later one is a pool page that is writable
+    // already, for which prepare_write says yes each time: the copy must still wait for the first.
+    memset(dst_m, 0, kLen);
+    gpu::g_prepare_write_hook = [](uint64_t, uint64_t) { return true; };
+    g_hold_next = kDst;
+    const int kr3 = memobj::vm_copy(kSrc, 8192, kDst);
+    gpu::g_prepare_write_hook = nullptr;
+    check(!g_hold_next && !g_held_page && kr3 == 0 && memcmp(src_m, dst_m, 8192) == 0,
+          "a copy waits for a held page before a writable pool page");
+#endif
+    vm::release(kDst, kLen);
+    vm::release(kSrc, kLen);
   }
 
   cleanup_dir(path::g_shm_dir);

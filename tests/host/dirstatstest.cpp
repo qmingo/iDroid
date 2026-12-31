@@ -58,6 +58,8 @@ bool copy_out(uint64_t dst, const void* src, size_t n) {
   memcpy(reinterpret_cast<void*>(dst), src, n);
   return true;
 }
+int clone_tree(char (&src)[path::kMax], char (&dst)[path::kMax], bool own);
+int clone_tree(char (&src)[path::kMax], char (&dst)[path::kMax], bool own, bool copy_acl);
 }  // namespace idroid::trap
 
 using namespace idroid;
@@ -99,6 +101,64 @@ static Sys call_ffsctl(int fd, uint32_t req, void* data, uint64_t opts = 0) {
 
 // getattrlist refuses a result buffer outside the guest's addresses, where the stack is.
 static uint8_t* guest_buf;
+
+// Count only the final component. A document ID query must pin and stat the
+// replacement if the name changes after the walk.
+static const char *watched, *replacement;
+static int lookups;
+extern "C" int __real_stat(const char*, struct stat*);
+extern "C" int __real_lstat(const char*, struct stat*);
+extern "C" int __wrap_stat(const char* name, struct stat* st) {
+  if (watched && !strcmp(watched, name)) ++lookups;
+  return __real_stat(name, st);
+}
+extern "C" int __wrap_lstat(const char* name, struct stat* st) {
+  int r = __real_lstat(name, st);
+  if (watched && !strcmp(watched, name)) {
+    ++lookups;
+    if (!r && replacement && rename(replacement, name)) fatal("replace during lookup: %s", strerror(errno));
+  }
+  return r;
+}
+
+static void test_getattrlist() {
+  const bool saved = darwin::g_macos_ssv;
+  darwin::g_macos_ssv = true;
+  const char* name = "/private/var/outside/attrs";
+  const std::string file = std::string(path::root()) + name;
+  const std::string next = file + "-next";
+  check(write_file(file, 11) && write_file(next, 33), "prepare getattrlist files");
+  // ATTR_CMN_OBJTYPE, ATTR_CMN_FULLPATH and ATTR_FILE_TOTALSIZE.
+  uint32_t al[6] = {5, 0x8000008, 0, 0, 2, 0};
+  uint32_t type;
+  uint64_t size;
+  auto get = [&](const char* path, uint64_t flags = 0) {
+    lookups = 0;
+    memset(guest_buf, 0, 128);
+    Sys r = getattrlist_path(path, reinterpret_cast<uint64_t>(al), reinterpret_cast<uint64_t>(guest_buf), 128, flags);
+    memcpy(&type, guest_buf + 4, 4);
+    memcpy(&size, guest_buf + 16, 8);
+    return r.err;
+  };
+  watched = file.c_str();
+  check(!get(name) && type == 1 && size == 11 && lookups == 1,
+        "getattrlist uses the final lstat once");
+  check(write_file(file, 22) && !get("/private/var/app/escape/attrs") && size == 22 && lookups == 1 &&
+            !memcmp(guest_buf + 24, name, strlen(name) + 1),
+        "getattrlist returns the resolved guest path and fresh size with one lookup");
+  check(!get("/private/var/app/escape", 1) && type == 5 && !get("/private/var/app/escape/", 1) && type == 2,
+        "FSOPT_NOFOLLOW reports the link unless a slash requires its directory");
+  check(get("/private/var/app/escape/attrs", 0x800) == darwin::ELOOP_ &&
+            get("/private/var/app/escape/", 0x800) == darwin::ELOOP_,
+        "FSOPT_NOFOLLOW_ANY forbids traversal even for a trailing slash");
+  check(get("/private/var/app/escape/attrs/") == darwin::ENOTDIR_ && get("/absent") == darwin::ENOENT_,
+        "getattrlist preserves directory and missing-file errors");
+  al[1] = 0x8100000;  // ATTR_CMN_DOCUMENT_ID instead of ATTR_CMN_OBJTYPE
+  replacement = next.c_str();
+  check(!get(name) && size == 33, "document ID uses the pinned file's size");
+  replacement = watched = nullptr;
+  darwin::g_macos_ssv = saved;
+}
 
 static bool query_vol_spaceused(const char* guest_path, uint64_t* used_out) {
   uint32_t al[6] = {5 /*ATTR_BIT_MAP_COUNT*/, 0, 0x80000000u /*ATTR_VOL_INFO*/ | 0x800000u /*ATTR_VOL_SPACEUSED*/, 0, 0, 0};
@@ -168,6 +228,50 @@ int main() {
 
   path::set_root(root);
 
+  // realpath asks about each component before descending through it. A later
+  // walk can reuse a sealed directory but must return the same packed bytes.
+  {
+    darwin::g_macos_ssv = true;
+    mk("/System");
+    std::string lib = mk("/System/Library");
+    mk("/System/Library/Caches");
+    check(symlink("Library", (std::string(root) + "/System/alias").c_str()) == 0, "create system link");
+    uint32_t attrs[] = {5, 0x2b, 0, 0, 0, 0};  // NAME, DEVID, OBJTYPE, OBJID
+    auto query = [&](const char* name) {
+      memset(guest_buf, 0xaa, 64);
+      return getattrlist_path(name, reinterpret_cast<uint64_t>(attrs),
+                              reinterpret_cast<uint64_t>(guest_buf), 64, 1 /* FSOPT_NOFOLLOW */).err;
+    };
+    check(!query("/System/Library"), "cold directory identity");
+    uint8_t cold[64];
+    memcpy(cold, guest_buf, sizeof cold);
+    char host[path::kMax];
+    struct stat st{};
+    check(!path::resolve("/System/alias/Caches", true, host) && !stat(lib.c_str(), &st) &&
+              path::cached_sealed_directory_inode("/System/Library") == st.st_ino,
+          "the walk records the resolved sealed directory");
+    check(!query("/System/Library") && !memcmp(cold, guest_buf, sizeof cold),
+          "warm and cold directory attributes agree including padding");
+    attrs[1] |= 0x20000;  // ACCESSMASK needs the real permissions too.
+    check(!query("/System/Library"), "warm directory with additional attributes");
+    uint32_t mode;
+    memcpy(&mode, guest_buf + 28, sizeof mode);
+    check(mode == (st.st_mode & 0177777), "directory mode comes from stat");
+    attrs[1] = 0x2b;
+    check(!path::cached_sealed_directory_inode("/System/Library/Caches") &&
+              !path::cached_sealed_directory_inode("/System/alias") && !query("/System/alias"),
+          "writable directories and symlinks have no sealed directory identity");
+    uint32_t type;
+    memcpy(&type, guest_buf + 16, sizeof type);
+    check(type == 5 /* VLNK */, "no-follow reports the link itself");
+    check(query("/System/Library/absent") == darwin::ENOENT_, "missing leaf still fails");
+    path::invalidate_sys_cache();
+    check(!path::cached_sealed_directory_inode("/System/Library"), "invalidation drops directory identity");
+    darwin::g_macos_ssv = false;
+    check(!path::resolve("/System/Library", true, host) &&
+              !path::cached_sealed_directory_inode("/System/Library"), "iOS directories stay mutable");
+  }
+
   // 1. VOL_CAP_FMT_CLONE_MAPPING is advertised in ATTR_VOL_CAPABILITIES.
   uint32_t fmt_caps = 0;
   check(query_vol_caps("/private/var", &fmt_caps) && (fmt_caps & 0x04000000u) != 0,
@@ -177,6 +281,7 @@ int main() {
   //    and does not follow symlinks to outside trees.
   check(write_file(outside + "/big.bin", 2 * 1024 * 1024), "create outside file");
   check(symlink("/private/var/outside", (app + "/escape").c_str()) == 0, "create symlink to outside dir");
+  test_getattrlist();
 
   std::string deep = app;
   constexpr int kDepth = 70;
@@ -293,6 +398,109 @@ int main() {
             query_vol_spaceused("/private/var/hardware/sub", &hw_child) &&
             hw_alloc > 0 && hw_root >= hw_alloc && hw_root == hw_child,
         "ATTR_VOL_SPACEUSED on /private/var/hardware and descendant agree");
+
+  // 8. Syscall-level ACL round-trip (fsetattrlist_fd / getattrlist_path / clone_tree).
+  {
+    std::string acl_host = std::string(root) + "/private/var/acl-src";
+    check(write_file(acl_host, 16), "create file for ACL syscall checks");
+    int afd = open(acl_host.c_str(), O_RDWR);
+    check(afd >= 0, "open file for ACL syscall checks");
+    auto set_acl_fd = [&](int fd, const void* filesec, size_t len) -> Sys {
+      uint32_t al[6] = {5, 0x400000u /*ATTR_CMN_EXTENDED_SECURITY*/, 0, 0, 0, 0};
+      uint8_t buf[8 + darwin::kAclMaxSize] = {};
+      int32_t ref_off = 8;
+      uint32_t ref_len = static_cast<uint32_t>(len);
+      memcpy(buf, &ref_off, 4);
+      memcpy(buf + 4, &ref_len, 4);
+      if (len) memcpy(buf + 8, filesec, len);
+      return fsetattrlist_fd(fd, reinterpret_cast<uint64_t>(al), reinterpret_cast<uint64_t>(buf), 8 + len, 0);
+    };
+    auto get_acl_path = [&](const char* guest_path, uint8_t* out, uint32_t* out_len) -> bool {
+      uint32_t al[6] = {5, 0x400000u /*ATTR_CMN_EXTENDED_SECURITY*/, 0, 0, 0, 0};
+      const uint32_t cap = 12 + darwin::kAclMaxSize;
+      memset(guest_buf, 0, cap);
+      Sys res = getattrlist_path(guest_path, reinterpret_cast<uint64_t>(al),
+                                 reinterpret_cast<uint64_t>(guest_buf), cap, 0);
+      if (res.err != 0) return false;
+      int32_t ref_off = 0;
+      uint32_t ref_len = 0;
+      memcpy(&ref_off, guest_buf + 4, 4);
+      memcpy(&ref_len, guest_buf + 8, 4);
+      if (ref_len > darwin::kAclMaxSize || 4 + ref_off < 0 ||
+          static_cast<uint32_t>(4 + ref_off) + ref_len > cap)
+        return false;
+      if (ref_len) memcpy(out, guest_buf + 4 + ref_off, ref_len);
+      *out_len = ref_len;
+      return true;
+    };
+    const uint32_t magic = darwin::kFilesecMagic, one = 1, zero = 0, no_acl = darwin::kFilesecNoAcl;
+    uint8_t populated[darwin::kFilesecHeader + darwin::kAclEntrySize] = {};
+    memcpy(populated, &magic, 4);
+    memcpy(populated + 36, &one, 4);
+    populated[darwin::kFilesecHeader + 16] = 1;  // KAUTH_ACE_PERMIT
+    uint8_t empty_acl[darwin::kFilesecHeader] = {};
+    memcpy(empty_acl, &magic, 4);
+    memcpy(empty_acl + 36, &zero, 4);
+    uint8_t remove_acl[darwin::kFilesecHeader] = {};
+    memcpy(remove_acl, &magic, 4);
+    memcpy(remove_acl + 36, &no_acl, 4);
+    uint8_t got[darwin::kAclMaxSize] = {};
+    uint32_t got_len = 999;
+
+    check(set_acl_fd(afd, populated, sizeof populated).err == 0 &&
+              get_acl_path("/private/var/acl-src", got, &got_len) &&
+              got_len == sizeof populated && memcmp(got, populated, sizeof populated) == 0,
+          "fsetattrlist/getattrlist round-trip populated ACL");
+
+    char src[path::kMax], dst_plain[path::kMax], dst_acl[path::kMax];
+    snprintf(src, sizeof src, "%s", acl_host.c_str());
+    snprintf(dst_plain, sizeof dst_plain, "%s/private/var/acl-clone-plain", root);
+    snprintf(dst_acl, sizeof dst_acl, "%s/private/var/acl-clone-acl", root);
+    got_len = 999;
+    check(clone_tree(src, dst_plain, true) == 0 &&
+              get_acl_path("/private/var/acl-clone-plain", got, &got_len) && got_len == 0,
+          "clone_tree without CLONE_ACL does not copy ACL");
+    got_len = 999;
+    memset(got, 0, sizeof got);
+    check(clone_tree(src, dst_acl, true, true) == 0 &&
+              get_acl_path("/private/var/acl-clone-acl", got, &got_len) &&
+              got_len == sizeof populated && memcmp(got, populated, sizeof populated) == 0,
+          "clone_tree with CLONE_ACL copies ACL");
+
+    std::string acl_dir_host = std::string(root) + "/private/var/acl-dir";
+    check(mkdir(acl_dir_host.c_str(), 0755) == 0, "create dir for ACL clone checks");
+    int adfd = open(acl_dir_host.c_str(), O_RDONLY | O_DIRECTORY);
+    check(adfd >= 0 && set_acl_fd(adfd, populated, sizeof populated).err == 0,
+          "set ACL on directory for clone checks");
+    if (adfd >= 0) close(adfd);
+    char dsrc[path::kMax], ddst_plain[path::kMax], ddst_acl[path::kMax];
+    snprintf(dsrc, sizeof dsrc, "%s", acl_dir_host.c_str());
+    snprintf(ddst_plain, sizeof ddst_plain, "%s/private/var/acl-dir-plain", root);
+    snprintf(ddst_acl, sizeof ddst_acl, "%s/private/var/acl-dir-acl", root);
+    got_len = 999;
+    check(clone_tree(dsrc, ddst_plain, true) == 0 &&
+              get_acl_path("/private/var/acl-dir-plain", got, &got_len) && got_len == 0,
+          "clone_tree on dir without CLONE_ACL does not copy ACL");
+    got_len = 999;
+    memset(got, 0, sizeof got);
+    check(clone_tree(dsrc, ddst_acl, true, true) == 0 &&
+              get_acl_path("/private/var/acl-dir-acl", got, &got_len) &&
+              got_len == sizeof populated && memcmp(got, populated, sizeof populated) == 0,
+          "clone_tree on dir with CLONE_ACL copies ACL");
+
+    got_len = 999;
+    memset(got, 0, sizeof got);
+    check(set_acl_fd(afd, empty_acl, sizeof empty_acl).err == 0 &&
+              get_acl_path("/private/var/acl-src", got, &got_len) &&
+              got_len == sizeof empty_acl && memcmp(got, empty_acl, sizeof empty_acl) == 0,
+          "fsetattrlist preserves zero-entry ACL separately from kFilesecNoAcl");
+
+    got_len = 999;
+    check(set_acl_fd(afd, remove_acl, sizeof remove_acl).err == 0 &&
+              get_acl_path("/private/var/acl-src", got, &got_len) && got_len == 0,
+          "fsetattrlist with kFilesecNoAcl removes stored ACL");
+    if (afd >= 0) close(afd);
+  }
 
   std::string rm = std::string("rm -rf ") + root;
   if (system(rm.c_str()) != 0) {}

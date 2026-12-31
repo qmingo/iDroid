@@ -299,11 +299,14 @@ idroid_signal_entry:
     mov x29, sp
     mov x9, sp
     and x9, x9, #~(0x40000 - 1)         // ThreadHost at the 256 KiB-aligned stack base
-    ldr x10, [x9, #TH_MAGIC]
+    mov x3, xzr                         // 1 iff interrupted TPIDR_EL0 == ThreadHost*
+    ldr x12, [x9, #TH_MAGIC]
     movz x11, #0x4944
     movk x11, #0x524f, lsl #16
-    cmp x10, x11
+    cmp x12, x11
     b.ne 1f
+    cmp x10, x9
+    cset x3, eq
     ldr x18, [x9, #TH_X18]
     ldr x10, [x9, #TH_TPIDR]
     msr tpidr_el0, x10
@@ -499,5 +502,46 @@ idroid_guest_word_recover:
     clrex
     mov w0, #-1
     ret
+
+// Zero-window cancelable Linux syscall helper, in its own section so host tests linking
+// entry.S with --gc-sections do not pull it in unless referenced.
+// long idroid_cancel_syscall(const uint32_t* cancel_flags, long num,
+//                            long a0, long a1, long a2, long a3, long a4, long a5)
+// Checks (flags & (UT_NOTCANCELPT|UT_CANCELDISABLE|UT_CANCEL|UT_CANCELED)) == UT_CANCEL
+// ((flags & 0x3c) == 0x08) immediately before `svc #0`. Any kCancelSignal delivered while
+// PC is in [idroid_cancel_syscall_lo, idroid_cancel_syscall_hi) redirects PC to
+// idroid_cancel_syscall_eintr (-EINTR), closing the lost-wakeup window before kernel entry.
+    .section .text.cancel_syscall,"ax",@progbits
+    .p2align 2
+    .globl idroid_cancel_syscall
+    .globl idroid_cancel_syscall_lo
+    .globl idroid_cancel_syscall_hi
+    .globl idroid_cancel_syscall_eintr
+    .type idroid_cancel_syscall, %function
+idroid_cancel_syscall:
+    mov  x9, x0
+    mov  x8, x1
+    mov  x0, x2
+    mov  x1, x3
+    mov  x2, x4
+    mov  x3, x5
+    mov  x4, x6
+    mov  x5, x7
+    cbz  x9, .Lcs_plain
+idroid_cancel_syscall_lo:
+    ldar w10, [x9]
+    and  w10, w10, #0x3c
+    cmp  w10, #0x08
+    b.eq idroid_cancel_syscall_eintr
+    svc  #0
+idroid_cancel_syscall_hi:
+    ret
+.Lcs_plain:
+    svc  #0
+    ret
+idroid_cancel_syscall_eintr:
+    mov  x0, #-4                // -EINTR
+    ret
+    .size idroid_cancel_syscall, .-idroid_cancel_syscall
 
     .section .note.GNU-stack,"",%progbits

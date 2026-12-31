@@ -166,8 +166,10 @@ func TestCameraUltraWide(t *testing.T) {
 		}
 		return b
 	}
-	lens := cameraLens{Width: 4080, Height: 3060}
-	three := map[string]cameraLens{"Back Camera": lens, "Front Camera": lens, ultraWideCamera: lens}
+	lens := cameraLens{Width: 4080, Height: 3060, OpticalZoomMax: 3.2}
+	ultra := lens
+	ultra.OpticalZoomMax = 4.8
+	three := map[string]cameraLens{"Back Camera": lens, "Front Camera": lens, ultraWideCamera: ultra}
 	out, err := configureCameraProfile(profile("Back Camera", "Back Dual Wide Camera", "Back Ultra Wide Camera", "Front Camera"), three, false)
 	if err != nil {
 		t.Fatal(err)
@@ -178,10 +180,26 @@ func TestCameraUltraWide(t *testing.T) {
 	}
 	streams := map[string]uint64{}
 	for _, d := range got.AVCaptureDevices {
-		streams[d["uniqueName"].(string)] = d["iDroidStream"].(uint64)
+		name := d["uniqueName"].(string)
+		streams[name] = d["iDroidStream"].(uint64)
+		expected := map[string]any{"Back Camera": 3.2, ultraWideCamera: 4.8}
+		if got := d["iDroidOpticalZoomMax"]; got != expected[name] {
+			t.Errorf("%s optical limit = %v, want %v", name, got, expected[name])
+		}
 	}
 	if len(streams) != 3 || streams["Back Camera"] != 5 || streams["Back Ultra Wide Camera"] != 6 || streams["Front Camera"] != 7 {
 		t.Fatalf("streams = %v", streams)
+	}
+	legacy, err := configureCameraProfile(out, map[string]cameraLens{
+		"Back Camera": {Width: 4080, Height: 3060},
+	}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var old struct{ AVCaptureDevices []map[string]any }
+	if _, err := plist.Unmarshal(legacy, &old); err != nil || len(old.AVCaptureDevices) != 1 ||
+		old.AVCaptureDevices[0]["iDroidOpticalZoomMax"] != nil {
+		t.Fatalf("legacy inventory left optical control enabled: %v", err)
 	}
 	// A profile without an ultra wide device keeps the other two.
 	if out, err = configureCameraProfile(profile("Back Camera", "Front Camera"), three, false); err != nil {
@@ -225,13 +243,21 @@ func TestCameraUltraWideWithoutPresets(t *testing.T) {
 		}
 		return got.AVCaptureDevices
 	}
-	got := build(device("Back Camera", true), device("Back Ultra Wide Camera", false), device("Front Camera", true))
+	ultra := device(ultraWideCamera, false)
+	ultra["geometricDistortionCorrection"] = true
+	ultra["GeometricDistortionCorrectionExpandsImageDimensions"] = true
+	got := build(device("Back Camera", true), ultra, device("Front Camera", true))
 	if len(got) != 3 {
 		t.Fatalf("%d devices, want 3", len(got))
 	}
 	for _, d := range got {
-		if d["uniqueName"] != "Back Ultra Wide Camera" {
+		if d["uniqueName"] != ultraWideCamera {
 			continue
+		}
+		for _, key := range []string{"geometricDistortionCorrection", "GeometricDistortionCorrectionExpandsImageDimensions"} {
+			if _, ok := d[key]; ok {
+				t.Errorf("Camera2 ultra wide still advertises %s", key)
+			}
 		}
 		presets := d["MultiStream"].(map[string]any)["AVCaptureSessionPresets"].(map[string]any)
 		if _, ok := presets["Photo"]; !ok || len(presets) != 3 {
@@ -527,5 +553,84 @@ func TestCameraBackARKitFormats(t *testing.T) {
 		if _, exists := backFmts[k]; exists {
 			t.Fatalf("640x480 unexpectedly got %s: %#v", k, backFmts[k])
 		}
+	}
+
+	// Case 5: 60 fps capable back camera exposes 60 fps on video formats/High60 while keeping
+	// photo and ARKit formats at 30 fps; a 30 fps front camera stays capped at 30 fps.
+	src60 := func() []byte {
+		back := map[string]any{
+			"uniqueName": "Back Camera",
+			"MultiStream": map[string]any{
+				"AVCaptureSessionPresets": map[string]any{
+					"Common":                          map[string]any{},
+					"AVCaptureSessionPresetPhoto":     map[string]any{},
+					"AVCaptureSessionPresetHigh":      map[string]any{},
+					"AVCaptureSessionPresetHigh60":    map[string]any{},
+					"AVCaptureSessionPreset1920x1080": map[string]any{},
+					"AVCaptureSessionPreset3840x2160": map[string]any{},
+				},
+			},
+		}
+		front := map[string]any{
+			"uniqueName": "Front Camera",
+			"MultiStream": map[string]any{
+				"AVCaptureSessionPresets": map[string]any{
+					"Common":                          map[string]any{},
+					"AVCaptureSessionPresetPhoto":     map[string]any{},
+					"AVCaptureSessionPresetHigh60":    map[string]any{},
+					"AVCaptureSessionPreset1920x1080": map[string]any{},
+				},
+			},
+		}
+		b, err := plist.Marshal(map[string]any{"AVCaptureDevices": []any{back, front}}, plist.BinaryFormat)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}()
+	out, err = configureCameraProfile(
+		src60,
+		map[string]cameraLens{
+			"Back Camera":  {Width: 4096, Height: 3072, MaxFrameRate: 60},
+			"Front Camera": {Width: 3264, Height: 2448, MaxFrameRate: 30},
+		},
+		false,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	devs, _ = decode(out)
+	backMS := devs["Back Camera"]["MultiStream"].(map[string]any)
+	backStream := backMS["FigCaptureStreamFormats"].(map[string]any)["4096x3072"].(map[string]any)
+	if backStream["MaxFrameRate"] != uint64(60) {
+		t.Fatalf("Back FigCaptureStreamFormats MaxFrameRate = %#v, want 60", backStream["MaxFrameRate"])
+	}
+	backFmts = backMS["AVCaptureDeviceFormats"].(map[string]any)
+	for _, k := range []string{"720p30", "1920x1080", "3840x2160"} {
+		if backFmts[k].(map[string]any)["MaxFrameRateOverride"] != uint64(60) {
+			t.Fatalf("Back format %s MaxFrameRateOverride = %#v, want 60", k, backFmts[k])
+		}
+	}
+	if backFmts["4096x3072"].(map[string]any)["MaxFrameRateOverride"] != uint64(30) {
+		t.Fatalf("Back photo format should stay 30 fps: %#v", backFmts["4096x3072"])
+	}
+	checkARKitFmt(t, backFmts, "1920x1440", 1920, 1440, "4096x3072")
+	backPresets := backMS["AVCaptureSessionPresets"].(map[string]any)
+	if backPresets["AVCaptureSessionPresetHigh60"].(map[string]any)["MaxFrameRate"] != uint64(60) {
+		t.Fatalf("High60 preset MaxFrameRate = %#v, want 60", backPresets["AVCaptureSessionPresetHigh60"])
+	}
+	if backPresets["AVCaptureSessionPreset1920x1080"].(map[string]any)["MaxFrameRate"] != uint64(30) {
+		t.Fatalf("1080p default preset should stay 30 fps: %#v", backPresets["AVCaptureSessionPreset1920x1080"])
+	}
+	if backPresets["AVCaptureSessionPreset3840x2160"].(map[string]any)["MaxFrameRate"] != uint64(30) {
+		t.Fatalf("4K default preset should stay 30 fps: %#v", backPresets["AVCaptureSessionPreset3840x2160"])
+	}
+	frontMS := devs["Front Camera"]["MultiStream"].(map[string]any)
+	frontStream := frontMS["FigCaptureStreamFormats"].(map[string]any)["3264x2448"].(map[string]any)
+	if frontStream["MaxFrameRate"] != uint64(30) {
+		t.Fatalf("Front FigCaptureStreamFormats MaxFrameRate = %#v, want 30", frontStream["MaxFrameRate"])
+	}
+	if frontMS["AVCaptureSessionPresets"].(map[string]any)["AVCaptureSessionPresetHigh60"].(map[string]any)["MaxFrameRate"] != uint64(30) {
+		t.Fatalf("Front High60 preset should stay 30 fps when lens max is 30")
 	}
 }

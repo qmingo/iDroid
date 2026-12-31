@@ -542,8 +542,9 @@ void test_frame_thread_names() {
   check(!GpuPerf::is_frame_thread("reims-vgpu.grap"), "not the shader compile pool");
   check(GpuPerf::is_frame_thread("m2v-submit") && GpuPerf::is_frame_thread("m2v-complete"),
         "the submissions and their completions");
-  check(GpuPerf::is_frame_thread("gpu-service") && GpuPerf::is_frame_thread("display-link"),
-        "the host's service thread and the display relay's");
+  check(GpuPerf::is_frame_thread("gpu-service") && GpuPerf::is_frame_thread("display-link") &&
+            GpuPerf::is_frame_thread("display-panvk"),
+        "the host's service thread, the display relay's, and PanVK's AHB fence thread");
   for (const char* comm : {"rvg-control", "rvg-refresh", "rvg-ring0-0", "rvg-surfaces-0",
                            "rvg-views-0", "rvg-views-12\n", "rvg-into-pages-", "rvg-into-pages-\n",
                            "reims-vgpu.rt-h", "reims-vgpu.rt-h\n", "reims-vgpu.page",
@@ -1224,8 +1225,8 @@ void test_managed_affinity_recycled_tids_and_client_rename() {
 void test_compile_thread_deprioritized() {
   Fake fake;
   g = &fake;
-  // Two-prime-core SoC (e.g. SM8750: 6x 3.53 GHz + 2x 4.47 GHz): no P-core pinning, but frame
-  // threads still get nice -8 and compile workers get nice +4 without pinning.
+  // Two-prime-core SoC (e.g. SM8750: 6x 3.53 GHz + 2x 4.47 GHz): no P-core pinning, frame
+  // threads still get nice -8, and compile workers stay at kCompileNice (0) without pinning.
   fake.policies = {{3532800, {0, 1, 2, 3, 4, 5}}, {4473600, {6, 7}}};
   fake.allowed = {0, 1, 2, 3, 4, 5, 6, 7};
   fake.threads = {{201, "m2v-submit"}, {202, "rvg-compile-0"}, {203, "rvg-compile-5"},
@@ -1236,12 +1237,13 @@ void test_compile_thread_deprioritized() {
   fake.now = std::chrono::steady_clock::time_point(std::chrono::seconds(30));
   perf.apply_placement();
   check(fake.pins.empty(), "neither frame nor compile threads are pinned on 2-prime SoC");
+  check(GpuPerf::kCompileNice == 0, "on-demand compile workers stay at normal nice 0");
   check(fake.nices == std::vector<std::pair<int32_t, int>>({
                           {201, -8},
                           {202, GpuPerf::kCompileNice},
                           {203, GpuPerf::kCompileNice},
                       }),
-        "rvg-compile-* get nice +4, frame threads get nice -8, ambiguous reims-vgpu.grap and age timers stay untouched");
+        "rvg-compile-* get normal priority (0), frame threads get nice -8, ambiguous reims-vgpu.grap and age timers stay untouched");
   // Next scan does not re-apply nice to unchanged compile threads, and a worker initially seen as
   // ambiguous reims-vgpu.grap gets render priority once renamed to rvg-lane-0.
   fake.threads[3].comm = "rvg-lane-0";

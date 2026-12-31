@@ -39,7 +39,11 @@ ExtensionTable g_exts;
 ExtensionTable g_grants;
 bool g_bypass_entitlement = false;
 bool g_container_manager_entitlement = false;
+RootlessInstall g_rootless_install;  // this process's; a spawned one starts with its parent's
 char g_exe_path[path::kMax] = {};
+// The bundle this process's executable is in (/private/var/containers/Bundle/Application/<ID>),
+// set at exec: another app's bundle is not this process's to write.
+char g_self_bundle[kMaxPathLen] = {};
 
 bool fill_random_key(uint8_t out[kKeyLen]) {
   size_t got = 0;
@@ -92,19 +96,25 @@ bool current_self_container(char* out, size_t cap) {
   return proc::self_container(out, cap);
 }
 
-bool evaluate_guest_path_denied(const char* guest_path, bool need_write) {
-  if (should_deny_macos_sip_write(d::g_macos_ssv, guest_path, need_write)) return true;
+// Whether System Integrity Protection's paths are closed to this process.
+bool sip_guards_self() { return d::g_macos_ssv && !g_rootless_install.may_write; }
+
+bool evaluate_guest_path_denied(const char* guest_path, bool need_write,
+                                bool test_existence = false) {
+  if (should_deny_macos_sip_write(sip_guards_self(), guest_path, need_write)) return true;
   if (!g_shared || !g_shared->ready) return false;
   const uint32_t euid = proc::cred().euid;
   if (euid == 0 || g_bypass_entitlement) return false;
-  if (!is_potentially_protected_path(guest_path)) return false;
+  if (!is_potentially_protected_path(guest_path, test_existence)) return false;
   if (!proc::has_container()) return false;
 
   char self_container[kMaxPathLen];
   if (!current_self_container(self_container, sizeof self_container)) return false;
 
   char norm[kMaxSubjectLen];
-  if (!target_requires_extension(self_container, guest_path, norm, sizeof norm)) return false;
+  if (!target_requires_extension(self_container, guest_path, norm, sizeof norm, test_existence,
+                                 g_self_bundle))
+    return false;
 
   std::lock_guard<std::mutex> lock(g_ext_mu);
   if (g_exts.allows(norm, need_write)) return false;
@@ -144,13 +154,23 @@ void on_exec(const char* canonical_exe_path) {
   }
   g_bypass_entitlement = false;
   g_container_manager_entitlement = false;
+  if (d::g_macos_ssv) {
+    char yes[8];
+    const bool sealed = d::is_macos_sealed_guest_path(canonical_exe_path);
+    g_rootless_install = g_rootless_install.after_exec(
+        sealed,
+        sealed && trap::entitlement(canonical_exe_path, "com.apple.rootless.install", yes, sizeof yes),
+        sealed && trap::entitlement(canonical_exe_path, "com.apple.rootless.install.heritable", yes, sizeof yes));
+  }
   g_exe_path[0] = '\0';
+  g_self_bundle[0] = '\0';
   if (!canonical_exe_path || !canonical_exe_path[0]) {
     proc::set_sandbox_bypass(false);
     return;
   }
 
   snprintf(g_exe_path, sizeof g_exe_path, "%s", canonical_exe_path);
+  extract_app_bundle_root(canonical_exe_path, g_self_bundle, sizeof g_self_bundle);
   load_exception_grants(canonical_exe_path, "com.apple.security.temporary-exception.files.absolute-path.read-only",
                         Access::kReadOnly);
   load_exception_grants(canonical_exe_path, "com.apple.security.temporary-exception.files.absolute-path.read-write",
@@ -186,14 +206,14 @@ bool profile_vault_denied(const char* host_path, int fd) {
 bool host_path_denied(const char* host_path, bool need_write) {
   const char* guest = guest_path_from_host(host_path);
   if (!guest) return false;
-  if (should_deny_macos_sip_write(d::g_macos_ssv, guest, need_write)) return true;
+  if (should_deny_macos_sip_write(sip_guards_self(), guest, need_write)) return true;
   if (!g_shared || !g_shared->ready) return false;
   return evaluate_guest_path_denied(guest, need_write);
 }
 
 bool guest_path_denied(const char* guest_path, bool need_write) {
   if (!guest_path || guest_path[0] != '/') return false;
-  if (should_deny_macos_sip_write(d::g_macos_ssv, guest_path, need_write)) return true;
+  if (should_deny_macos_sip_write(sip_guards_self(), guest_path, need_write)) return true;
   if (!g_shared || !g_shared->ready) return false;
   return evaluate_guest_path_denied(guest_path, need_write);
 }
@@ -208,18 +228,21 @@ bool fd_denied(int fd, bool need_write) {
   return host_path_denied(buf, true);
 }
 
-CheckResult check_path_for_pid(int32_t target_pid, const char* guest_path, bool need_write) {
+CheckResult check_path_for_pid(int32_t target_pid, const char* guest_path, bool need_write,
+                               bool test_existence) {
   if (!guest_path || guest_path[0] != '/') return CheckResult::kAllow;
   // Sealed System paths are enforced as EROFS by is_read_only_host_path()/is_read_only_fd();
   // SIP-protected Data paths are enforced as EPERM by evaluate_guest_path_denied()/fd_denied().
+  const bool self = target_pid == 0 || target_pid == proc::self_pid();
   const bool macos_write_denied =
-      should_deny_macos_sip_write(d::g_macos_ssv, guest_path, need_write) ||
+      should_deny_macos_sip_write(self ? sip_guards_self() : d::g_macos_ssv, guest_path, need_write) ||
       (d::g_macos_ssv && need_write && d::is_macos_sealed_guest_path(guest_path));
-  if (target_pid == 0 || target_pid == proc::self_pid()) {
+  if (self) {
     if (macos_write_denied) return CheckResult::kDeny;
     if (!g_shared || !g_shared->ready) return CheckResult::kAllow;
-    return evaluate_guest_path_denied(guest_path, need_write) ? CheckResult::kDeny
-                                                              : CheckResult::kAllow;
+    return evaluate_guest_path_denied(guest_path, need_write, test_existence)
+               ? CheckResult::kDeny
+               : CheckResult::kAllow;
   }
   proc::Cred cred{};
   if (!proc::cred_of_pid(target_pid, &cred)) return CheckResult::kNoSuchProcess;
@@ -233,7 +256,15 @@ CheckResult check_path_for_pid(int32_t target_pid, const char* guest_path, bool 
   }
 
   char norm[kMaxSubjectLen];
-  if (!target_requires_extension(target_container, guest_path, norm, sizeof norm)) {
+  char target_bundle[kMaxPathLen] = {};
+  {
+    char image[path::kMax];
+    proc::ExecImage img;
+    if (proc::image_of(target_pid, image, sizeof image, &img))
+      extract_app_bundle_root(image, target_bundle, sizeof target_bundle);
+  }
+  if (!target_requires_extension(target_container, guest_path, norm, sizeof norm,
+                                 test_existence, target_bundle)) {
     return CheckResult::kAllow;
   }
 

@@ -2,6 +2,9 @@
 
 #include "mig.h"
 
+#include "statusmem.h"
+
+#include <cerrno>
 #include <cstdio>
 #include <fcntl.h>
 #include <sched.h>
@@ -25,6 +28,7 @@
 #include "vm.h"
 #include "threads.h"
 #include "ipc.h"
+#include "kcdata.h"
 #include "proc.h"
 #include "memobj.h"
 #include "iokit.h"
@@ -446,23 +450,46 @@ uint64_t host_page_size() {
   return cached;
 }
 
+// The self-query cache behind read_task_mem, at namespace scope so a fork can reset it. Self
+// queries cache RSS, peak and the split for 50 ms keyed by host PID, so a guest polling its own
+// footprint does not open procfs every time. One sample at a time: the counters are published
+// and read under s_cache_lock, so a reply never mixes one sample's resident set with another
+// sample's split. A thread that cannot take the lock reads procfs instead, or leaves the cache
+// as it was; both are correct, only slower.
+std::atomic<pid_t> s_cached_pid{0};
+std::atomic<uint64_t> s_last_ms{0};
+std::atomic<uint64_t> s_rss{0};
+std::atomic<uint64_t> s_rss_peak{0};
+std::atomic<uint64_t> s_anon{0};
+std::atomic<uint64_t> s_file{0};
+std::atomic<uint64_t> s_swap{0};
+std::atomic<unsigned> s_split{0};  // which of RssAnon, RssFile, VmSwap were reported
+std::atomic_flag s_cache_lock;
+
+// A child that forked while a thread held the cache lock inherits the flag set and not the
+// thread that would have cleared it: every later query would fail to take it and read procfs
+// for the rest of its life. after_fork() clears it here and drops the parent's PID with it, so
+// the child's first sample is its own.
+void reset_task_mem_cache() {
+  s_cache_lock.clear(std::memory_order_release);
+  s_cached_pid.store(0, std::memory_order_relaxed);
+  s_last_ms.store(0, std::memory_order_relaxed);
+}
+
 // Stack-only /proc/<pid>/status reader for RSS and peak RSS (VmHWM), paired with
 // vm::mapped_bytes() for guest virtual_size (excluding vm::reserve_all()'s PROT_NONE
-// reservation). Self queries cache RSS/peak for 50 ms keyed by host PID (reset on fork).
-void read_task_mem(int32_t hpid, uint64_t* vsize_out, uint64_t* rss_out, uint64_t* rss_peak_out) {
-  static std::atomic<pid_t> s_cached_pid{0};
-  static std::atomic<uint64_t> s_last_ms{0};
-  static std::atomic<uint64_t> s_rss{0};
-  static std::atomic<uint64_t> s_rss_peak{0};
+// reservation).
+void read_task_mem(int32_t hpid, uint64_t* vsize_out, uint64_t* rss_out, uint64_t* rss_peak_out,
+                   statusmem::Counts* counts_out = nullptr) {
   const pid_t self_pid = hpid <= 0 ? getpid() : 0;
   uint64_t now_ms = 0;
   if (hpid <= 0) {
     timespec ts{};
     clock_gettime(CLOCK_MONOTONIC_COARSE, &ts);
     now_ms = static_cast<uint64_t>(ts.tv_sec) * 1000ull + static_cast<uint64_t>(ts.tv_nsec) / 1000000ull;
-    if (s_cached_pid.load(std::memory_order_relaxed) == self_pid) {
+    if (!s_cache_lock.test_and_set(std::memory_order_acquire)) {
       uint64_t prev = s_last_ms.load(std::memory_order_relaxed);
-      if (prev && now_ms - prev < 50) {
+      if (s_cached_pid.load(std::memory_order_relaxed) == self_pid && prev && now_ms - prev < 50) {
         uint64_t rss = s_rss.load(std::memory_order_relaxed);
         uint64_t peak = s_rss_peak.load(std::memory_order_relaxed);
         uint64_t vsize = vm::mapped_bytes();
@@ -470,34 +497,48 @@ void read_task_mem(int32_t hpid, uint64_t* vsize_out, uint64_t* rss_out, uint64_
         *vsize_out = vsize;
         *rss_out = rss;
         *rss_peak_out = peak;
+        if (counts_out) {
+          const unsigned split = s_split.load(std::memory_order_relaxed);
+          statusmem::Counts c;
+          c.resident = rss;
+          c.peak = peak;
+          c.anon = s_anon.load(std::memory_order_relaxed);
+          c.file = s_file.load(std::memory_order_relaxed);
+          c.swap = s_swap.load(std::memory_order_relaxed);
+          c.have_anon = (split & 1u) != 0;
+          c.have_file = (split & 2u) != 0;
+          c.have_swap = (split & 4u) != 0;
+          *counts_out = c;
+        }
+        s_cache_lock.clear(std::memory_order_release);
         return;
       }
+      s_cache_lock.clear(std::memory_order_release);
     }
   }
   uint64_t host_vsize = 0, rss = 0, hwm = 0;
+  statusmem::Counts counts;
   char path[48];
   if (hpid > 0) path::format_proc_pid(path, sizeof path, hpid, "/status");
   else memcpy(path, "/proc/self/status", 18);
   int fd = open(path, O_RDONLY | O_CLOEXEC);
   if (fd >= 0) {
-    char buf[2048];
-    ssize_t n = read(fd, buf, sizeof buf - 1);
-    close(fd);
-    if (n > 0) {
-      buf[n] = '\0';
-      auto parse_kb = [&](const char* key) -> uint64_t {
-        const char* p = strstr(buf, key);
-        if (!p) return 0;
-        p += strlen(key);
-        while (*p == ' ' || *p == '\t') ++p;
-        uint64_t kb = 0;
-        while (*p >= '0' && *p <= '9') kb = kb * 10 + static_cast<uint64_t>(*p++ - '0');
-        return kb * 1024ull;
-      };
-      host_vsize = parse_kb("\nVmSize:");
-      hwm = parse_kb("\nVmHWM:");
-      rss = parse_kb("\nVmRSS:");
+    // RssAnon, RssFile and VmSwap come after VmRSS, so the whole body is read, not its first
+    // page.
+    char buf[4096];
+    size_t used = 0;
+    while (used < sizeof buf - 1) {
+      ssize_t n = read(fd, buf + used, sizeof buf - 1 - used);
+      if (n < 0 && errno == EINTR) continue;
+      if (n <= 0) break;
+      used += static_cast<size_t>(n);
     }
+    close(fd);
+    buf[used] = '\0';
+    counts = statusmem::read(buf);
+    host_vsize = counts.vsize;
+    hwm = counts.peak;
+    rss = counts.resident;
   }
   if (!rss) {
     if (hpid > 0) path::format_proc_pid(path, sizeof path, hpid, "/statm");
@@ -525,26 +566,42 @@ void read_task_mem(int32_t hpid, uint64_t* vsize_out, uint64_t* rss_out, uint64_
     }
   }
   uint64_t peak = hwm > rss ? hwm : rss;
+  // A body that could not be read, or an RSS that only statm could recover, leaves no split:
+  // the resident set is then taken as the task's own pages, as it was before there was a
+  // split to report.
+  counts.resident = rss;
+  counts.peak = peak;
   uint64_t vsize = 0;
   if (hpid <= 0) {
-    if (s_cached_pid.exchange(self_pid, std::memory_order_relaxed) != self_pid) {
-      s_rss_peak.store(peak, std::memory_order_relaxed);
-    } else {
-      uint64_t prev_peak = s_rss_peak.load(std::memory_order_relaxed);
-      while (peak > prev_peak &&
-             !s_rss_peak.compare_exchange_weak(prev_peak, peak, std::memory_order_relaxed)) {}
-      if (prev_peak > peak) peak = prev_peak;
+    if (!s_cache_lock.test_and_set(std::memory_order_acquire)) {
+      if (s_cached_pid.load(std::memory_order_relaxed) != self_pid) {
+        s_rss_peak.store(peak, std::memory_order_relaxed);
+      } else {
+        uint64_t prev_peak = s_rss_peak.load(std::memory_order_relaxed);
+        while (peak > prev_peak &&
+               !s_rss_peak.compare_exchange_weak(prev_peak, peak, std::memory_order_relaxed)) {}
+        if (prev_peak > peak) peak = prev_peak;
+      }
+      s_cached_pid.store(self_pid, std::memory_order_relaxed);
+      s_rss.store(rss, std::memory_order_relaxed);
+      s_anon.store(counts.anon, std::memory_order_relaxed);
+      s_file.store(counts.file, std::memory_order_relaxed);
+      s_swap.store(counts.swap, std::memory_order_relaxed);
+      s_split.store((counts.have_anon ? 1u : 0u) | (counts.have_file ? 2u : 0u) |
+                        (counts.have_swap ? 4u : 0u),
+                    std::memory_order_relaxed);
+      s_last_ms.store(now_ms, std::memory_order_relaxed);
+      s_cache_lock.clear(std::memory_order_release);
     }
-    s_rss.store(rss, std::memory_order_relaxed);
-    s_last_ms.store(now_ms, std::memory_order_relaxed);
     vsize = vm::mapped_bytes();
     if (vsize < rss) vsize = rss;
   } else {
     // Exclude the PROT_NONE guest reservation from remote host VmSize.
-    const uint64_t reserved = vm::guest_hi() - vm::kGuestLo;
+    const uint64_t reserved = vm::guest_hi() - vm::reserved_lo();
     vsize = host_vsize > reserved ? host_vsize - reserved : rss;
     if (vsize < rss) vsize = rss;
   }
+  if (counts_out) *counts_out = counts;
   *vsize_out = vsize;
   *rss_out = rss;
   *rss_peak_out = peak;
@@ -627,8 +684,8 @@ uint32_t host_info(int32_t flavor, int32_t* out, uint32_t cap) {
       memcpy(out, v, 8);
       return 2;
     }
-    case 5: {  // HOST_PRIORITY_INFO
-      int32_t v[8] = {31, 47, 31, 0, 4, 63, 80, 127};
+    case 5: {  // HOST_PRIORITY_INFO: kernel, system, server, user, depress, idle, min, max
+      int32_t v[8] = {80, 80, 64, 31, 0, 0, 0, 79};
       uint32_t n = cap < 8 ? cap : 8;
       memcpy(out, v, n * 4);
       return n;
@@ -654,10 +711,46 @@ uint32_t host_info(int32_t flavor, int32_t* out, uint32_t cap) {
   }
 }
 
+// host_statistics[64] flavors other than the VM ones. Their numbers overlap host_info's
+// (host_info.h): 1 and 3 are the load averages and CPU ticks here, basic and scheduling info there.
+// 0: `cap` is too small for the flavor.
+uint32_t host_statistics(int32_t flavor, int32_t* out, uint32_t cap) {
+  switch (flavor) {
+    case 1: {  // HOST_LOAD_INFO: avenrun[3], mach_factor[3], in thousandths (LOAD_SCALE)
+      if (cap < 6) return 0;
+      struct sysinfo si{};
+      sysinfo(&si);
+      const int64_t cpus = ncpu();
+      for (int i = 0; i < 3; ++i) {
+        const int64_t load = static_cast<int64_t>(si.loads[i]) * 1000 >> SI_LOAD_SHIFT;
+        out[i] = static_cast<int32_t>(load);
+        // The CPUs left idle, or each runnable thread's share once there are none.
+        out[3 + i] = static_cast<int32_t>(load <= cpus * 1000 ? cpus * 1000 - load
+                                                             : cpus * 1000 * 1000 / (load + 1000));
+      }
+      return 6;
+    }
+    case 3: {  // HOST_CPU_LOAD_INFO: user, system, idle, nice ticks of all CPUs
+      if (cap < 4) return 0;
+      const int cpus = ncpu();
+      std::vector<uint32_t> ticks(cpus * 4, 0);
+      processor_load(ticks.data(), cpus);
+      uint32_t sum[4] = {};
+      for (int i = 0; i < cpus * 4; ++i) sum[i % 4] += ticks[i];
+      memcpy(out, sum, sizeof sum);
+      return 4;
+    }
+    default: {
+      uint32_t n = cap > 64 ? 64 : cap;
+      memset(out, 0, n * 4);
+      ILOG(kMissing, "host_statistics flavor %d: zeroes", flavor);
+      return n;
+    }
+  }
+}
+
 uint64_t limit_bytes_remaining_for_rss(uint64_t rss) {
-  uint64_t total = memsize();
-  uint64_t limit = total / 2;
-  if (limit < (1536ull << 20)) limit = 1536ull << 20;
+  const uint64_t limit = task_limit_bytes();
   uint64_t remaining = limit > rss ? limit - rss : 0;
   const auto pressure = proc::memory_pressure();
   if (pressure.incomplete || pressure.level < 25) {
@@ -665,6 +758,21 @@ uint64_t limit_bytes_remaining_for_rss(uint64_t rss) {
     if (proc::host_mem_available_bytes(&host_avail) && host_avail < remaining) remaining = host_avail;
   }
   return remaining;
+}
+
+// The reservation is inherited, but the target executable can have a different
+// __PAGEZERO from the querying process. Use the normal floor until it is mapped.
+uint64_t task_min_address(int32_t pid) {
+  if (vm::reserved_lo() == vm::kGuestLo) return vm::kGuestLo;
+  if (pid <= 0 || pid == proc::self_pid()) return vm::guest_lo();
+  proc::ExecImage image;
+  if (!proc::image_of(pid, nullptr, 0, &image) || !image.min_address) return vm::kGuestLo;
+  return image.min_address;
+}
+
+bool task_range_in_guest(int32_t pid, uint64_t addr, uint64_t size) {
+  if (addr >= vm::kGuestLo) return vm::range_in_guest(addr, size);
+  return vm::range_in_guest_from(addr, size, task_min_address(pid));
 }
 
 uint32_t task_info(int32_t pid, int32_t flavor, int32_t* out, uint32_t cap) {
@@ -749,8 +857,12 @@ uint32_t task_info(int32_t pid, int32_t flavor, int32_t* out, uint32_t cap) {
     }
     case 14:  // TASK_SCHED_INFO (obsolete in XNU osfmk/kern/task.c -> KERN_INVALID_ARGUMENT)
       return 0;
-    case 19:  // TASK_EXTMOD_INFO (16-byte uuid + vm_extmod_statistics_data_t 6 * int64_t = 16 words)
-      return cap < 16 ? 0 : 16;
+    case 19: {  // TASK_EXTMOD_INFO: task_uuid followed by six 64-bit counters
+      proc::ExecImage image;
+      if (cap < 16 || !proc::image_of(pid, nullptr, 0, &image)) return 0;
+      memcpy(out, image.uuid, sizeof image.uuid);
+      return 16;
+    }
     case 15: {  // TASK_AUDIT_TOKEN: auid euid egid ruid rgid pid asid pidversion
       if (cap < 8) return 0;
       proc::Cred cr{};
@@ -802,7 +914,8 @@ uint32_t task_info(int32_t pid, int32_t flavor, int32_t* out, uint32_t cap) {
     case 22: case 23: {  // TASK_VM_INFO[_PURGEABLE] (osfmk/mach/task_info.h, 93 words / 372 bytes, pack(4))
       int32_t hpid = (pid > 0 && pid != proc::self_pid()) ? proc::host_pid_of(pid) : 0;
       uint64_t vsize = 0, rss = 0, rss_peak = 0;
-      read_task_mem(hpid, &vsize, &rss, &rss_peak);
+      statusmem::Counts mem{};
+      read_task_mem(hpid, &vsize, &rss, &rss_peak, &mem);
       uint64_t remaining = limit_bytes_remaining_for_rss(rss);
       uint8_t raw[372] = {};
       auto put64 = [&](size_t off, uint64_t val) { memcpy(raw + off, &val, 8); };
@@ -812,12 +925,22 @@ uint32_t task_info(int32_t pid, int32_t flavor, int32_t* out, uint32_t cap) {
       put32(12, vm::kPage);       // page_size
       put64(16, rss);             // resident_size
       put64(24, rss_peak);        // resident_size_peak
-      put64(48, rss);             // internal
-      put64(56, rss_peak);        // internal_peak
-      put64(144, rss);            // phys_footprint
-      put64(152, vm::kGuestLo);   // min_address
+      // VmRSS is the whole resident set, the shared file pages in it too: the dyld cache is
+      // resident in every process. Darwin reports those as external and counts only the
+      // task's own pages, resident or swapped, as its footprint. Each peak is kept at or above
+      // its own value: only the resident peak is tracked, so the split's peaks carry the value
+      // it is at now.
+      const uint64_t internal = statusmem::internal_bytes(mem);
+      const uint64_t external = statusmem::external_bytes(mem);
+      const uint64_t footprint = statusmem::footprint_bytes(mem);
+      put64(48, internal);                                      // internal
+      put64(56, statusmem::peak_at_least(rss_peak, internal));  // internal_peak
+      put64(64, external);                                      // external
+      put64(72, statusmem::peak_at_least(0, external));         // external_peak
+      put64(144, footprint);                                    // phys_footprint
+      put64(152, task_min_address(pid));  // min_address
       put64(160, vm::guest_hi()); // max_address
-      put64(168, rss_peak);       // ledger_phys_footprint_peak
+      put64(168, statusmem::peak_at_least(rss_peak, footprint));  // ledger_phys_footprint_peak
       put64(336, remaining);      // limit_bytes_remaining
       uint32_t n = cap < 93 ? cap : 93;
       memcpy(out, raw, n * 4);
@@ -864,6 +987,8 @@ uint32_t resident_pages(uint64_t lo, uint64_t hi, uint64_t scan_limit) {
 
 }  // namespace
 
+uint64_t task_limit_bytes() { return std::max<uint64_t>(memsize() / 2, 1536ull << 20); }
+
 uint64_t self_limit_bytes_remaining() {
   uint64_t vsize = 0, rss = 0, rss_peak = 0;
   read_task_mem(0, &vsize, &rss, &rss_peak);
@@ -884,7 +1009,11 @@ bool parse(Request& rq) {
       if (end - p < 12) return false;
       uint8_t type = p[11];
       if (type == 0 /*port*/) {
-        if (rq.nports < 8) memcpy(&rq.ports[rq.nports++], p, 4);
+        if (rq.nports < 8) {
+          memcpy(&rq.ports[rq.nports], p, 4);
+          rq.port_disps[rq.nports] = p[10];
+          ++rq.nports;
+        }
         p += 12;
       } else {
         if (end - p < 16) return false;
@@ -914,6 +1043,15 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
                  : -1;
     }
     return -1;
+  };
+  // The task a routine acts on, and nothing else: the port's own task, or the task a task_info
+  // port names. A port that is no task port still carries a number in kobj_data (an eventlink
+  // end carries 0, a memory entry or fileport its own id), so a routine that read that field
+  // raw acted on whichever task happened to have that slot.
+  auto require_task = [&]() -> int {
+    const int t = resolve_task();
+    if (t < 0) n = r.simple(KERN_INVALID_ARGUMENT);
+    return t;
   };
   if ((kind == Kobj::kTaskInfo && rq.id != gen::MIG_task_info_from_user &&
        rq.id != gen::MIG_mach_port_space_basic_info && rq.id != gen::MIG_mach_vm_region_recurse &&
@@ -1022,10 +1160,12 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
                  (rq.id == gen::MIG_host_statistics_from_user && flavor == 4)) {
         n = r.simple(KERN_INVALID_ARGUMENT);
         return 0;
-      } else {
+      } else if (rq.id == gen::MIG_host_info) {
         got = host_info(flavor, buf, cnt);
+      } else {
+        got = host_statistics(flavor, buf, cnt);
       }
-      if (!got && rq.id != gen::MIG_host_info && (flavor == 2 || flavor == 4)) {
+      if (!got && rq.id != gen::MIG_host_info && flavor >= 1 && flavor <= 4) {
         n = r.simple(KERN_FAILURE);
         return 0;
       }
@@ -1047,7 +1187,12 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
     }
     case gen::MIG_host_get_clock_service: {
       uint32_t name = ipc::kClockName, disp = MACH_MSG_TYPE_COPY_SEND;
-      n = r.ports(&name, &disp, 1);
+      int32_t id = arg<int32_t>(rq, 0);
+      if (id == 1 /* CALENDAR_CLOCK */) {
+        name = ipc::calendar_clock_port();
+        disp = MACH_MSG_TYPE_MOVE_SEND;
+      }
+      n = id == 0 || id == 1 ? r.ports(&name, &disp, 1) : r.simple(KERN_INVALID_ARGUMENT);
       return 0;
     }
     case gen::MIG_host_get_special_port_from_user: {
@@ -1062,19 +1207,23 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
     }
     case gen::MIG_task_get_special_port_from_user: {
       // A send right is inserted into the caller's space and moved into the reply.
+      const int target_task = require_task();
+      if (target_task < 0) return 0;
       uint32_t name = 0, disp = MACH_MSG_TYPE_MOVE_SEND;
-      int kr = ipc::special_port_get(static_cast<int>(rq.kobj_data), arg<int32_t>(rq, 0), &name);
-      ILOG(kTrap, "  task_get_special_port task %llu which %d -> kr %d name %#x",
-           (unsigned long long)rq.kobj_data, arg<int32_t>(rq, 0), kr, name);
+      int kr = ipc::special_port_get(target_task, arg<int32_t>(rq, 0), &name);
+      ILOG(kTrap, "  task_get_special_port task %d which %d -> kr %d name %#x", target_task,
+           arg<int32_t>(rq, 0), kr, name);
       n = kr ? r.simple(kr) : r.ports(&name, &disp, 1);
       return 0;
     }
     case gen::MIG_task_set_special_port_from_user: {
       // (which, special_port: port descriptor, COPY_SEND)
+      const int target_task = require_task();
+      if (target_task < 0) return 0;
       uint32_t name = rq.nports ? rq.ports[0] : 0;
-      ILOG(kLoad, "task_set_special_port task %llu which %d name %#x", (unsigned long long)rq.kobj_data,
+      ILOG(kLoad, "task_set_special_port task %d which %d name %#x", target_task,
            arg<int32_t>(rq, 0), name);
-      n = r.simple(ipc::special_port_set(static_cast<int>(rq.kobj_data), arg<int32_t>(rq, 0), name));
+      n = r.simple(ipc::special_port_set(target_task, arg<int32_t>(rq, 0), name));
       return 0;
     }
     case gen::MIG_task_threads_from_user: {
@@ -1288,8 +1437,10 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       return 0;
     case gen::MIG_mach_ports_lookup: {
       // _kernelrpc_mach_ports_lookup3 (same id): three port descriptors
+      const int target_task = require_task();
+      if (target_task < 0) return 0;
       uint32_t names[3] = {0, 0, 0}, disp[3] = {MACH_MSG_TYPE_MOVE_SEND, MACH_MSG_TYPE_MOVE_SEND, MACH_MSG_TYPE_MOVE_SEND};
-      for (int k = 0; k < 3; ++k) ipc::registered_get(static_cast<int>(rq.kobj_data), k, &names[k]);
+      for (int k = 0; k < 3; ++k) ipc::registered_get(target_task, k, &names[k]);
       n = r.ports(names, disp, 3);
       return 0;
     }
@@ -1380,11 +1531,14 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       // (which, port descriptor)
       n = r.simple(ipc::host_special_set(arg<int32_t>(rq, 0), rq.nports ? rq.ports[0] : 0));
       return 0;
-    case gen::MIG_mach_ports_register:  // _kernelrpc_mach_ports_register3: three ports
+    case gen::MIG_mach_ports_register: {  // _kernelrpc_mach_ports_register3: three ports
+      const int target_task = require_task();
+      if (target_task < 0) return 0;
       for (uint32_t k = 0; k < 3 && k < rq.nports; ++k)
-        ipc::registered_set(static_cast<int>(rq.kobj_data), static_cast<int>(k), rq.ports[k]);
+        ipc::registered_set(target_task, static_cast<int>(k), rq.ports[k]);
       n = r.simple(KERN_SUCCESS);
       return 0;
+    }
     case gen::MIG_host_set_atm_diagnostic_flag:
       n = r.simple(KERN_SUCCESS);
       return 0;
@@ -1400,9 +1554,12 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       return 0;
     }
     case gen::MIG_task_suspend:
-    case gen::MIG_task_resume:
-      n = r.simple(proc::task_suspend_resume(static_cast<int>(rq.kobj_data), rq.id == gen::MIG_task_suspend));
+    case gen::MIG_task_resume: {
+      const int target_task = require_task();
+      if (target_task < 0) return 0;
+      n = r.simple(proc::task_suspend_resume(target_task, rq.id == gen::MIG_task_suspend));
       return 0;
+    }
     case gen::MIG_mach_make_memory_entry:
     case gen::MIG__mach_make_memory_entry:
     case gen::MIG_mach_make_memory_entry_64: {
@@ -1551,7 +1708,8 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       uint64_t size = arg<uint64_t>(rq, 8), mask = arg<uint64_t>(rq, 16);
       uint32_t flags = arg<uint32_t>(rq, 24);
       int32_t cur = arg<int32_t>(rq, 40);
-      int target_task = static_cast<int>(rq.kobj_data);
+      const int target_task = require_task();
+      if (target_task < 0) return 0;
       if (rq.nports && rq.ports[0]) {
         uint64_t idx = 0;
         if (ipc::kobject_of(rq.ports[0], &idx) != Kobj::kMemEntry) {
@@ -1636,7 +1794,8 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       uint64_t src = arg<uint64_t>(rq, 28);
       bool copy = arg<int32_t>(rq, 36) != 0;
       int cur = 0, max = 0;
-      int target_task = static_cast<int>(rq.kobj_data);
+      const int target_task = require_task();
+      if (target_task < 0) return 0;
       if (is_new) {
         // VM_FLAGS_USER_REMAP: FIXED(0) | ANYWHERE(1) | RANDOM_ADDR(8) | RESILIENT_CODESIGN(0x20) |
         // RESILIENT_MEDIA(0x40) | OVERWRITE(0x4000) | RETURN_DATA_ADDR(0x100000).
@@ -1847,6 +2006,78 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       n = kr ? r.simple(kr) : r.simple(KERN_SUCCESS, &refs, sizeof refs);
       return 0;
     }
+    case 3225:  // mach_port_kernel_object (32-bit object_addr)
+    case gen::MIG_mach_port_kobject_from_user: {  // 3230 (64-bit object_addr)
+      if (kind != Kobj::kTask || rq.data_size < 4 || static_cast<int>(rq.kobj_data) != ipc::current_task()) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      const uint32_t name = arg<uint32_t>(rq, 0);
+      uint32_t ptype = 0;
+      if (int kr = ipc::port_type(name, &ptype)) {
+        n = r.simple(kr);
+        return 0;
+      }
+      uint64_t kdata = 0;
+      const Kobj ko = ipc::kobject_of(name, &kdata);
+      // XNU osfmk/kern/ipc_kobject.h IKOT_* values.
+      uint32_t ikot = 0;  // IKOT_NONE
+      switch (ko) {
+        case Kobj::kThread: ikot = 1; break;             // IKOT_THREAD_CONTROL
+        case Kobj::kTask: ikot = 2; break;               // IKOT_TASK_CONTROL
+        case Kobj::kHost: ikot = 3; break;               // IKOT_HOST
+        case Kobj::kHostPriv: ikot = 4; break;           // IKOT_HOST_PRIV
+        case Kobj::kClock: ikot = 25; break;             // IKOT_CLOCK
+        case Kobj::kSemaphore: ikot = 27; break;         // IKOT_SEMAPHORE
+        case Kobj::kIoMain:
+        case Kobj::kIoObject:
+        case Kobj::kIoIterator:
+        case Kobj::kIoConnect: ikot = 29; break;         // IKOT_IOKIT_OBJECT
+        case Kobj::kMemEntry: ikot = 32; break;          // IKOT_NAMED_ENTRY
+        case Kobj::kTaskName: ikot = 37; break;          // IKOT_TASK_NAME
+        case Kobj::kVoucher: ikot = 39; break;           // IKOT_VOUCHER
+        case Kobj::kTaskIdentityToken: ikot = 50; break; // IKOT_TASK_ID_TOKEN
+        case Kobj::kKcdata: ikot = 52; break;            // IKOT_KCDATA
+        default: ikot = 0; break;
+      }
+      if (rq.id == 3225) {
+        struct {
+          uint32_t type;
+          uint32_t addr;
+        } out_v{ikot, 0};
+        n = r.simple(KERN_SUCCESS, &out_v, sizeof out_v);
+      } else {
+        struct {
+          uint32_t type;
+          uint64_t addr;
+        } __attribute__((packed)) out_v{ikot, 0};
+        n = r.simple(KERN_SUCCESS, &out_v, sizeof out_v);
+      }
+      return 0;
+    }
+    case gen::MIG_task_map_kcdata_object_64: {
+      if (kind != Kobj::kTask || static_cast<int>(rq.kobj_data) != ipc::current_task() || rq.nports != 1) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      uint64_t slot = 0;
+      if (ipc::kobject_of(rq.ports[0], &slot) != Kobj::kKcdata) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      uint64_t addr = 0, size = 0;
+      int kr = kcdata::map_into_self(slot, &addr, &size);
+      if (kr) {
+        n = r.simple(kr);
+        return 0;
+      }
+      struct {
+        uint64_t addr;
+        uint64_t size;
+      } out_v{addr, size};
+      n = r.simple(KERN_SUCCESS, &out_v, sizeof out_v);
+      return 0;
+    }
     case gen::MIG_mach_port_extract_right: {
       // (name, msgt_name) -> the right, taken from the caller's space as a message would
       // (MOVE_RECEIVE, MAKE_SEND, COPY_SEND, ...) and handed back in the reply.
@@ -1874,8 +2105,9 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       uint64_t addr = arg<uint64_t>(rq, 0);
       uint64_t size = arg<uint64_t>(rq, 8);
       uint64_t dst = arg<uint64_t>(rq, 16);
-      int32_t hp = proc::host_pid_of(ipc::pid_of_task(static_cast<int>(rq.kobj_data)));
-      if (hp <= 0 || (size > 0 && (!vm::range_in_guest(addr, size) || !vm::range_in_guest(dst, size)))) {
+      int32_t pid = ipc::pid_of_task(static_cast<int>(rq.kobj_data));
+      int32_t hp = proc::host_pid_of(pid);
+      if (hp <= 0 || (size > 0 && (!task_range_in_guest(pid, addr, size) || !vm::range_in_guest(dst, size)))) {
         n = r.simple(1);  // KERN_INVALID_ADDRESS
         return 0;
       }
@@ -1910,12 +2142,13 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
         return 0;
       }
       uint64_t addr = arg<uint64_t>(rq, 0), size = arg<uint64_t>(rq, 8);
-      int32_t hp = proc::host_pid_of(ipc::pid_of_task(static_cast<int>(rq.kobj_data)));
+      int32_t pid = ipc::pid_of_task(static_cast<int>(rq.kobj_data));
+      int32_t hp = proc::host_pid_of(pid);
       if (hp <= 0 || !size || size > (64u << 20)) {
         n = r.simple(KERN_INVALID_ARGUMENT);
         return 0;
       }
-      if (!vm::range_in_guest(addr, size)) {
+      if (!task_range_in_guest(pid, addr, size)) {
         n = r.simple(1);  // KERN_INVALID_ADDRESS
         return 0;
       }
@@ -1962,28 +2195,7 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
     }
     case gen::MIG_mach_port_get_context_from_user: {
       // (name) -> context (this task's own ports: another task's names are other ports here)
-      if (kind == Kobj::kTask && static_cast<int>(rq.kobj_data) != ipc::current_task()) {
-        n = r.simple(KERN_INVALID_ARGUMENT);
-        return 0;
-      }
-      uint64_t ctx = 0;
-      int kr = ipc::port_get_context(arg<uint32_t>(rq, 0), &ctx);
-      n = kr ? r.simple(kr) : r.simple(KERN_SUCCESS, &ctx, 8);
-      return 0;
-    }
-    case gen::MIG_mach_port_set_context: {
-      // (name: u32, context: u64 at offset 4 after NDR); this task's own ports, as above
-      if (kind == Kobj::kTask && static_cast<int>(rq.kobj_data) != ipc::current_task()) {
-        n = r.simple(KERN_INVALID_ARGUMENT);
-        return 0;
-      }
-      n = r.simple(ipc::port_set_context(arg<uint32_t>(rq, 0), arg<uint64_t>(rq, 4)));
-      return 0;
-    }
-    case gen::MIG_mach_port_set_attributes: {
-      // (name: u32, flavor: i32, port_infoCnt: u32, port_info[cnt]: i32[])
-      uint32_t cnt = rq.data_size >= 12 ? arg<uint32_t>(rq, 8) : 0;
-      if ((rq.bits & MACH_MSGH_BITS_COMPLEX) || rq.data_size < 12 || cnt > 10 || rq.data_size != 12 + 4 * cnt) {
+      if ((rq.bits & MACH_MSGH_BITS_COMPLEX) || rq.data_size != 4) {
         n = r.simple(-304 /*MIG_BAD_ARGUMENTS*/);
         return 0;
       }
@@ -1995,17 +2207,57 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
         n = r.simple(KERN_INVALID_ARGUMENT);
         return 0;
       }
-      int32_t info[10] = {};
-      if (cnt) memcpy(info, rq.data + 12, 4 * cnt);
-      n = r.simple(ipc::port_set_attributes(arg<uint32_t>(rq, 0), arg<int32_t>(rq, 4), info, cnt));
+      uint64_t ctx = 0;
+      int kr = ipc::port_get_context(arg<uint32_t>(rq, 0), &ctx);
+      n = kr ? r.simple(kr) : r.simple(KERN_SUCCESS, &ctx, 8);
       return 0;
     }
-    case gen::MIG_host_request_notification:  // calendar changes: never sent here
-      n = r.simple(KERN_SUCCESS);
+    case gen::MIG_mach_port_set_context: {
+      // (name: u32, context: u64 at offset 4 after NDR); this task's own ports, as above
+      if ((rq.bits & MACH_MSGH_BITS_COMPLEX) || rq.data_size != 12) {
+        n = r.simple(-304 /*MIG_BAD_ARGUMENTS*/);
+        return 0;
+      }
+      if (kind != Kobj::kTask) {
+        n = r.simple(16 /*KERN_INVALID_TASK*/);
+        return 0;
+      }
+      if (static_cast<int>(rq.kobj_data) != ipc::current_task()) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      n = r.simple(ipc::port_set_context(arg<uint32_t>(rq, 0), arg<uint64_t>(rq, 4)));
+      return 0;
+    }
+    case gen::MIG_mach_port_set_attributes: {
+      // (name: u32, flavor: i32, port_infoCnt: u32, port_info[cnt]: i32[]) in the space of the
+      // task the request was sent to. Another task's too: Firefox's IPC broker gives the
+      // receive right it made in a content process a queue limit of 1 this way
+      // (ipc_channel_posix.cc BrokerTransferSendRight), and a refusal ends every tab.
+      uint32_t cnt = rq.data_size >= 12 ? arg<uint32_t>(rq, 8) : 0;
+      if ((rq.bits & MACH_MSGH_BITS_COMPLEX) || rq.data_size < 12 || cnt > 10 || rq.data_size != 12 + 4 * cnt) {
+        n = r.simple(-304 /*MIG_BAD_ARGUMENTS*/);
+        return 0;
+      }
+      if (kind != Kobj::kTask) {
+        n = r.simple(16 /*KERN_INVALID_TASK*/);
+        return 0;
+      }
+      int32_t info[10] = {};
+      if (cnt) memcpy(info, rq.data + 12, 4 * cnt);
+      n = r.simple(ipc::port_set_attributes_task(static_cast<int>(rq.kobj_data), rq.kobj_pid,
+                                                 arg<uint32_t>(rq, 0), arg<int32_t>(rq, 4), info, cnt));
+      return 0;
+    }
+    case gen::MIG_host_request_notification:  // calendar changes (kernel/calendar.h)
+      if (rq.nports != 1 || rq.data_size < 4) n = r.simple(-304 /*MIG_BAD_ARGUMENTS*/);
+      else if (kind != Kobj::kHost && kind != Kobj::kHostPriv) n = r.simple(KERN_INVALID_ARGUMENT);
+      else n = r.simple(ipc::host_request_notification(arg<int32_t>(rq, 0), rq.ports[0], rq.port_disps[0]));
       return 0;
     case gen::MIG_clock_get_time: {
       struct timespec ts;
-      clock_gettime(CLOCK_MONOTONIC, &ts);
+      // The service's id: 0 SYSTEM_CLOCK (uptime), 1 CALENDAR_CLOCK (time since 1970).
+      clock_gettime(rq.kobj_data == 1 ? CLOCK_REALTIME : CLOCK_MONOTONIC, &ts);
       uint32_t v[2] = {static_cast<uint32_t>(ts.tv_sec), static_cast<uint32_t>(ts.tv_nsec)};
       n = r.simple(KERN_SUCCESS, v, 8);
       return 0;
@@ -2013,10 +2265,10 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
     // A garbage collector stopping the world (Boehm GC in Unity's IL2CPP): the thread is the
     // one the message was sent to, named by the port in the sender's space (this process's).
     case gen::MIG_thread_suspend:
-      n = r.simple(thread_suspend_port(rq.remote));
+      n = r.simple(kind == Kobj::kThread ? thread_suspend_port(rq.remote) : KERN_INVALID_ARGUMENT);
       return 0;
     case gen::MIG_thread_resume:
-      n = r.simple(thread_resume_port(rq.remote));
+      n = r.simple(kind == Kobj::kThread ? thread_resume_port(rq.remote) : KERN_INVALID_ARGUMENT);
       return 0;
     case gen::MIG_thread_terminate: {  // how thread_create_running's threads end
       n = r.simple(kind == Kobj::kThread ? thread_terminate_port(rq.remote) : KERN_INVALID_ARGUMENT);
@@ -2028,6 +2280,10 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
     }
     case gen::MIG_thread_get_state_to_user: {
       // (flavor, old_stateCnt) -> old_stateCnt, old_state[old_stateCnt]
+      if (kind != Kobj::kThread) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
       uint32_t flavor = arg<uint32_t>(rq, 0), count = arg<uint32_t>(rq, 4);
       uint32_t reply[1 + 132] = {};  // flavor 17 (ARM_NEON_STATE64) answers 132 words
       if (count > 132) count = 132;
@@ -2055,6 +2311,78 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       int kr = thread_info_port(rq.remote, flavor, reply + 1, &count);
       reply[0] = count;
       n = kr ? r.simple(kr) : r.simple(KERN_SUCCESS, reply, 4 * (1 + count));
+      return 0;
+    }
+    case gen::MIG_thread_get_mach_voucher: {
+      // (thr_act, which) -> voucher (MOVE_SEND); `which` is unused on XNU as well.
+      if ((rq.bits & MACH_MSGH_BITS_COMPLEX) || rq.size != 36 || rq.data_size != 4) {
+        n = r.simple(-304 /*MIG_BAD_ARGUMENTS*/);
+        return 0;
+      }
+      if (kind != Kobj::kThread) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      uint32_t name = 0;
+      int kr = ipc::thread_get_voucher(rq.remote, &name);
+      if (kr) {
+        n = r.simple(kr);
+        return 0;
+      }
+      uint32_t disp = MACH_MSG_TYPE_MOVE_SEND;
+      n = r.ports(&name, &disp, 1);
+      return 0;
+    }
+    case gen::MIG_thread_set_mach_voucher: {
+      // (thr_act, voucher[port]) -> RetCode: allowed on self or an unstarted peer thread.
+      uint32_t dcnt = 0;
+      if (rq.size >= 28) memcpy(&dcnt, rq.body, 4);
+      if (!(rq.bits & MACH_MSGH_BITS_COMPLEX) || rq.size != 40 || dcnt != 1 || rq.nports != 1 ||
+          rq.data_size != 0) {
+        n = r.simple(-304 /*MIG_BAD_ARGUMENTS*/);
+        return 0;
+      }
+      if (kind != Kobj::kThread) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      struct SetCtx {
+        ThreadHost* caller;
+        uint32_t voucher;
+        uint8_t disp;
+        int kr;
+        bool ran;
+      } sctx{c.th ? c.th : self_thread(), rq.ports[0], rq.port_disps[0], KERN_INVALID_ARGUMENT, false};
+      thread_with_port_key(
+          rq.remote,
+          [](ThreadHost* th, uint64_t key, void* ctx) {
+            auto* s = static_cast<SetCtx*>(ctx);
+            if (th == s->caller) {
+              s->kr = ipc::thread_set_voucher(key, s->voucher, s->disp, true);
+              s->ran = true;
+              return;
+            }
+            while (__atomic_exchange_n(&th->startup_lock, 1, __ATOMIC_ACQUIRE) != 0) sched_yield();
+            const bool eligible = __atomic_load_n(&th->unstarted, __ATOMIC_ACQUIRE) != 0;
+            s->kr = ipc::thread_set_voucher(key, s->voucher, s->disp, eligible);
+            __atomic_store_n(&th->startup_lock, 0, __ATOMIC_RELEASE);
+            s->ran = true;
+          },
+          &sctx);
+      if (!sctx.ran) sctx.kr = ipc::thread_set_voucher(0, rq.ports[0], rq.port_disps[0], false);
+      n = r.simple(sctx.kr);
+      return 0;
+    }
+    case gen::MIG_thread_swap_mach_voucher: {
+      // (thr_act, new_voucher[port], old_voucher[port]) -> RetCode (KERN_NOT_SUPPORTED on XNU).
+      uint32_t dcnt = 0;
+      if (rq.size >= 28) memcpy(&dcnt, rq.body, 4);
+      if (!(rq.bits & MACH_MSGH_BITS_COMPLEX) || rq.size != 52 || dcnt != 2 || rq.nports != 2 ||
+          rq.data_size != 0) {
+        n = r.simple(-304 /*MIG_BAD_ARGUMENTS*/);
+        return 0;
+      }
+      n = r.simple(kind == Kobj::kThread ? KERN_NOT_SUPPORTED : KERN_INVALID_ARGUMENT);
       return 0;
     }
     case gen::MIG_thread_policy: {
@@ -2289,7 +2617,12 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
 void before_fork() { g_cpuidle_mu.lock(); }
 
 void after_fork(bool child) {
-  if (child) g_cpuidle_track.clear();
+  if (child) {
+    g_cpuidle_track.clear();
+    // The parent may have forked while a thread held the memory-sample cache lock, and only the
+    // child's thread survived the fork: without this the child would never take it again.
+    reset_task_mem_cache();
+  }
   g_cpuidle_mu.unlock();
 }
 

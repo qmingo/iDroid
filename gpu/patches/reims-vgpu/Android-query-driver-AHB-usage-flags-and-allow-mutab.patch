@@ -1,0 +1,370 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: weishu <twsxtd@gmail.com>
+Date: Mon, 28 Dec 2026 13:09:03 +0800
+Subject: [PATCH] Android: query driver AHB usage flags and allow mutable sRGB
+ drawable views
+
+Query standard VkAndroidHardwareBufferUsageANDROID via
+vkGetPhysicalDeviceImageFormatProperties2 when allocating non-CPU-read
+AHardwareBuffers so the Vulkan driver's preferred compression flags (such
+as UBWC on Adreno) are included vendor-neutrally, falling back to the base
+usage if allocation fails.
+
+Also create AHB VkImages with MUTABLE_FORMAT and [R8G8B8A8_UNORM,
+R8G8B8A8_SRGB] when every image usage is supported on R8G8B8A8_SRGB, and
+expose a lazily cached Texture::srgb_drawable_view() on mutable drawables.
+
+Upstream-Status: Pending
+Signed-off-by: weishu <twsxtd@gmail.com>
+---
+ .../src/core/platform/resource.rs             |   5 +
+ .../src/rt_platform/ahb_swapchain.rs          | 183 +++++++++++++++---
+ .../src/rt_platform/texture.rs                |  51 ++++-
+ 3 files changed, 206 insertions(+), 33 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/core/platform/resource.rs b/crates/reims-vgpu-vulkan/src/core/platform/resource.rs
+index 24dbb384665408ef31118a89de20dca2cc9acadd..2dcf046a6c7118f20a3876622931d2dcfcfef0f4 100644
+--- a/crates/reims-vgpu-vulkan/src/core/platform/resource.rs
++++ b/crates/reims-vgpu-vulkan/src/core/platform/resource.rs
+@@ -422,6 +422,11 @@ pub trait Texture<P: Platform>: GpuResource<P> {
+     fn mipmap_level_count(&self) -> u64;
+     /// sel: newTextureViewWithPixelFormat:
+     fn new_texture_view(&self, pixel_format: u64) -> Option<P::Texture>;
++    /// Cached sRGB sibling view of a mutable drawable texture (`RGBA8Unorm` -> `RGBA8Unorm_sRGB`,
++    /// `BGRA8Unorm` -> `BGRA8Unorm_sRGB`), where supported; `None` by default.
++    fn srgb_drawable_view(&self) -> Option<P::Texture> {
++        None
++    }
+     /// sel: newTextureViewWithPixelFormat:resourceIndex: SPI
+     fn new_texture_view_at_index(
+         &self,
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/ahb_swapchain.rs b/crates/reims-vgpu-vulkan/src/rt_platform/ahb_swapchain.rs
+index 409caba23ba0b24b8aaa9b78e9db2cf3ea95f100..4e9265b7148bc34802229d4034530196684e5f4a 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/ahb_swapchain.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/ahb_swapchain.rs
+@@ -383,6 +383,77 @@ impl RtAhbSwapchain {
+         }
+         img_usage &= USAGE;
+ 
++        // Allow an sRGB sibling view on the AHB images when supported for every image usage so
++        // display colour matrices can run in hardware linear RGB (sRGB sampler decode + sRGB ROP
++        // encode) with zero LUT lookups in the fragment shader.
++        // SAFETY: live instance and physical device.
++        let srgb_props = unsafe {
++            instance.get_physical_device_format_properties(physical, vk::Format::R8G8B8A8_SRGB)
++        };
++        let srgb_opt = srgb_props.optimal_tiling_features;
++        let srgb_mutable_ok = srgb_opt.contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT)
++            && (!img_usage.contains(vk::ImageUsageFlags::TRANSFER_SRC)
++                || srgb_opt.contains(vk::FormatFeatureFlags::TRANSFER_SRC))
++            && (!img_usage.contains(vk::ImageUsageFlags::TRANSFER_DST)
++                || srgb_opt.contains(vk::FormatFeatureFlags::TRANSFER_DST))
++            && (!img_usage.contains(vk::ImageUsageFlags::SAMPLED)
++                || srgb_opt.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE));
++        let mut srgb_mutable = srgb_mutable_ok;
++
++        // Query the Vulkan driver's required/preferred AHardwareBuffer usage flags (e.g. UBWC /
++        // AFBC compression flags) via standard VkAndroidHardwareBufferUsageANDROID, unless the
++        // caller asked for CPU-readable linear buffers (PanVK fallback).
++        let query_ahb_usage = |mutable: bool| -> Option<u64> {
++            let srgb_formats = [vk::Format::R8G8B8A8_UNORM, vk::Format::R8G8B8A8_SRGB];
++            let mut ext_info = vk::PhysicalDeviceExternalImageFormatInfo::default()
++                .handle_type(vk::ExternalMemoryHandleTypeFlags::ANDROID_HARDWARE_BUFFER_ANDROID);
++            let mut fmt_list = vk::ImageFormatListCreateInfo::default().view_formats(&srgb_formats);
++            let mut info = vk::PhysicalDeviceImageFormatInfo2::default()
++                .format(vk::Format::R8G8B8A8_UNORM)
++                .ty(vk::ImageType::TYPE_2D)
++                .tiling(vk::ImageTiling::OPTIMAL)
++                .usage(img_usage)
++                .push_next(&mut ext_info);
++            if mutable {
++                info = info
++                    .flags(vk::ImageCreateFlags::MUTABLE_FORMAT)
++                    .push_next(&mut fmt_list);
++            }
++            let mut ahb_usage = vk::AndroidHardwareBufferUsageANDROID::default();
++            let mut props = vk::ImageFormatProperties2::default().push_next(&mut ahb_usage);
++            // SAFETY: live instance and physical device.
++            unsafe {
++                instance.get_physical_device_image_format_properties2(physical, &info, &mut props)
++            }
++            .ok()
++            .map(|_| ahb_usage.android_hardware_buffer_usage)
++        };
++        let cpu_access = (sink.usage & 0xff) != 0;
++        let queried_plain = query_ahb_usage(false);
++        let queried_mutable = if srgb_mutable {
++            query_ahb_usage(true)
++        } else {
++            None
++        };
++        if srgb_mutable && queried_mutable.is_none() && queried_plain.is_some() {
++            srgb_mutable = false;
++        }
++        let extra_usage = if cpu_access {
++            0
++        } else {
++            queried_mutable.or(queried_plain).unwrap_or(0)
++        };
++        let base_usage = sink.usage | AHB_USAGE_GPU_FRAMEBUFFER;
++        let mut alloc_usage = base_usage | extra_usage;
++        log::info!(
++            target: TARGET,
++            "AHB usage query: sink={:#x} plain={:?} mutable={:?} final={:#x}",
++            sink.usage,
++            queried_plain.map(|u| format!("{u:#x}")),
++            queried_mutable.map(|u| format!("{u:#x}")),
++            alloc_usage
++        );
++
+         // SAFETY: live instance and physical device.
+         let mem_props = unsafe { instance.get_physical_device_memory_properties(physical) };
+ 
+@@ -407,12 +478,12 @@ impl RtAhbSwapchain {
+             let cbs = unsafe { vk_dev.allocate_command_buffers(&cb_alloc) }
+                 .map_err(|e| refused("vkAllocateCommandBuffers", e))?;
+ 
+-            let ahb_desc = AHardwareBufferDesc {
++            let mut ahb_desc = AHardwareBufferDesc {
+                 width: sink.width,
+                 height: sink.height,
+                 layers: 1,
+                 format: AHB_FORMAT_R8G8B8A8_UNORM,
+-                usage: sink.usage | AHB_USAGE_GPU_FRAMEBUFFER,
++                usage: alloc_usage,
+                 stride: 0,
+                 rfu0: 0,
+                 rfu1: 0,
+@@ -421,7 +492,19 @@ impl RtAhbSwapchain {
+             for i in 0..count {
+                 let mut ahb: *mut c_void = ptr::null_mut();
+                 // SAFETY: valid descriptor and out pointer.
+-                let alloc_rc = unsafe { AHardwareBuffer_allocate(&ahb_desc, &mut ahb) };
++                let mut alloc_rc = unsafe { AHardwareBuffer_allocate(&ahb_desc, &mut ahb) };
++                if (alloc_rc != 0 || ahb.is_null()) && i == 0 && alloc_usage != base_usage {
++                    log::warn!(
++                        target: TARGET,
++                        "AHardwareBuffer_allocate failed ({alloc_rc}) with queried usage \
++                         {alloc_usage:#x}; falling back to {base_usage:#x}"
++                    );
++                    alloc_usage = base_usage;
++                    ahb_desc.usage = base_usage;
++                    ahb = ptr::null_mut();
++                    // SAFETY: valid descriptor and out pointer.
++                    alloc_rc = unsafe { AHardwareBuffer_allocate(&ahb_desc, &mut ahb) };
++                }
+                 if alloc_rc != 0 || ahb.is_null() {
+                     return Err(Refused(format!(
+                         "AHardwareBuffer_allocate failed ({alloc_rc})"
+@@ -459,31 +542,58 @@ impl RtAhbSwapchain {
+                     ));
+                 };
+ 
+-                let mut ext_img = vk::ExternalMemoryImageCreateInfo::default().handle_types(
+-                    vk::ExternalMemoryHandleTypeFlags::ANDROID_HARDWARE_BUFFER_ANDROID,
+-                );
+-                let img_info = vk::ImageCreateInfo::default()
+-                    .push_next(&mut ext_img)
+-                    .image_type(vk::ImageType::TYPE_2D)
+-                    .format(vk::Format::R8G8B8A8_UNORM)
+-                    .extent(vk::Extent3D {
+-                        width: sink.width,
+-                        height: sink.height,
+-                        depth: 1,
+-                    })
+-                    .mip_levels(1)
+-                    .array_layers(1)
+-                    .samples(vk::SampleCountFlags::TYPE_1)
+-                    .tiling(vk::ImageTiling::OPTIMAL)
+-                    .usage(img_usage)
+-                    .sharing_mode(vk::SharingMode::EXCLUSIVE)
+-                    .initial_layout(vk::ImageLayout::UNDEFINED);
+-                // SAFETY: valid image create info on live device.
+-                let image = match unsafe { vk_dev.create_image(&img_info, None) } {
+-                    Ok(img) => img,
+-                    Err(e) => {
+-                        unsafe { AHardwareBuffer_release(ahb) };
+-                        return Err(refused("vkCreateImage(AHB)", e));
++                let srgb_formats = [vk::Format::R8G8B8A8_UNORM, vk::Format::R8G8B8A8_SRGB];
++                let make_image = |mutable: bool| {
++                    let mut ext_img = vk::ExternalMemoryImageCreateInfo::default().handle_types(
++                        vk::ExternalMemoryHandleTypeFlags::ANDROID_HARDWARE_BUFFER_ANDROID,
++                    );
++                    let mut fmt_list =
++                        vk::ImageFormatListCreateInfo::default().view_formats(&srgb_formats);
++                    let mut img_info = vk::ImageCreateInfo::default()
++                        .push_next(&mut ext_img)
++                        .image_type(vk::ImageType::TYPE_2D)
++                        .format(vk::Format::R8G8B8A8_UNORM)
++                        .extent(vk::Extent3D {
++                            width: sink.width,
++                            height: sink.height,
++                            depth: 1,
++                        })
++                        .mip_levels(1)
++                        .array_layers(1)
++                        .samples(vk::SampleCountFlags::TYPE_1)
++                        .tiling(vk::ImageTiling::OPTIMAL)
++                        .usage(img_usage)
++                        .sharing_mode(vk::SharingMode::EXCLUSIVE)
++                        .initial_layout(vk::ImageLayout::UNDEFINED);
++                    if mutable {
++                        img_info = img_info
++                            .flags(vk::ImageCreateFlags::MUTABLE_FORMAT)
++                            .push_next(&mut fmt_list);
++                    }
++                    // SAFETY: valid image create info on live device.
++                    unsafe { vk_dev.create_image(&img_info, None) }
++                };
++                let (image, slot_srgb) = if srgb_mutable {
++                    match make_image(true) {
++                        Ok(img) => (img, true),
++                        Err(_) => {
++                            srgb_mutable = false;
++                            match make_image(false) {
++                                Ok(img) => (img, false),
++                                Err(e) => {
++                                    unsafe { AHardwareBuffer_release(ahb) };
++                                    return Err(refused("vkCreateImage(AHB)", e));
++                                }
++                            }
++                        }
++                    }
++                } else {
++                    match make_image(false) {
++                        Ok(img) => (img, false),
++                        Err(e) => {
++                            unsafe { AHardwareBuffer_release(ahb) };
++                            return Err(refused("vkCreateImage(AHB)", e));
++                        }
+                     }
+                 };
+ 
+@@ -526,17 +636,25 @@ impl RtAhbSwapchain {
+                     return Err(Refused("no texture index for AHB drawable".into()));
+                 };
+                 // SAFETY: image is bound on rt's device with matching format, extent, and usage.
++                let view_formats: &[vk::Format] = if slot_srgb { &srgb_formats } else { &[] };
+                 let made = unsafe {
+-                    rt_dev.new_external_drawable_texture(
++                    rt_dev.new_external_drawable_texture_with_views(
+                         &descriptor,
+                         tex_index,
+                         image,
+                         vk::Format::R8G8B8A8_UNORM,
+                         img_usage,
++                        view_formats,
+                     )
+                 };
+                 let texture = match made {
+-                    Ok(made) => texture::drawable(device, made, own),
++                    Ok(made) => {
++                        if slot_srgb {
++                            texture::drawable_mutable_srgb(device, made, own)
++                        } else {
++                            texture::drawable(device, made, own)
++                        }
++                    }
+                     Err(e) => {
+                         if let Some(own) = own {
+                             device.indices().give_back(own);
+@@ -669,10 +787,11 @@ impl RtAhbSwapchain {
+ 
+         log::info!(
+             target: TARGET,
+-            "a window's AHB ring presents directly, {} images ({}x{}) of R8G8B8A8_UNORM",
++            "a window's AHB ring presents directly, {} images ({}x{}) of R8G8B8A8_UNORM (srgb_views={})",
+             count,
+             sink.width,
+-            sink.height
++            sink.height,
++            srgb_mutable
+         );
+ 
+         Ok(RtAhbSwapchain {
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/texture.rs b/crates/reims-vgpu-vulkan/src/rt_platform/texture.rs
+index 49c90c002e2095d66afc65bc0b60842fbf588d99..fe38a57df506f45a768f1ade4bed42a11ec1ca53 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/texture.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/texture.rs
+@@ -323,6 +323,8 @@ pub struct RtTexture {
+     /// Guard keeping this texture's byte range registered in [`super::KnownBlocks`] when it lies
+     /// over a write-watched Shared pool block.
+     pool_watch: OnceLock<Arc<super::buffer::PoolWatchHold>>,
++    /// Cached sRGB sibling view of a mutable drawable texture (`None` for non-mutable textures).
++    srgb_view: OnceLock<Option<RtObj<RtTexture>>>,
+ }
+ 
+ /// rt's texture of an [`RtTexture`]: the one it was made with, and the one a retarget made of
+@@ -459,6 +461,7 @@ impl RtTexture {
+             two_plane: OnceLock::new(),
+             held: OnceLock::new(),
+             pool_watch: OnceLock::new(),
++            srgb_view: OnceLock::from(None),
+             named: super::fault::Named::default(),
+             viewed: None,
+             views: OnceLock::new(),
+@@ -1112,10 +1115,34 @@ pub(super) fn drawable(
+     device: &RtObj<RtDevice>,
+     texture: rt::Texture,
+     own: Option<u32>,
++) -> RtObj<RtTexture> {
++    drawable_with_srgb(device, texture, own, false)
++}
++
++/// Like [`drawable`], enabling lazy creation of an sRGB sibling view when the underlying Vulkan
++/// image was created with `MUTABLE_FORMAT` and lists its sRGB twin.
++#[cfg(target_os = "android")]
++pub(super) fn drawable_mutable_srgb(
++    device: &RtObj<RtDevice>,
++    texture: rt::Texture,
++    own: Option<u32>,
++) -> RtObj<RtTexture> {
++    drawable_with_srgb(device, texture, own, true)
++}
++
++fn drawable_with_srgb(
++    device: &RtObj<RtDevice>,
++    texture: rt::Texture,
++    own: Option<u32>,
++    srgb_mutable: bool,
+ ) -> RtObj<RtTexture> {
+     let made = Made::new(Call::Drawable);
+     let (options, usage) = (STORAGE_PRIVATE, USAGE_RENDER_TARGET);
+-    let drawable = RtObj::new(RtTexture::of(device, texture, options, usage, own, made));
++    let mut image = RtTexture::of(device, texture, options, usage, own, made);
++    if srgb_mutable {
++        image.srgb_view = OnceLock::new();
++    }
++    let drawable = RtObj::new(image);
+     super::fault::name_role_texture(&drawable, super::fault::Role::SwapchainImage);
+     drawable
+ }
+@@ -1756,6 +1783,28 @@ impl Texture<RtPlatform> for RtObj<RtTexture> {
+         )
+     }
+ 
++    fn srgb_drawable_view(&self) -> Option<RtObj<RtTexture>> {
++        let target = match self.pixel_format() {
++            70 => 71,
++            80 => 81,
++            _ => return None,
++        };
++        self.srgb_view
++            .get_or_init(|| {
++                self.view(
++                    "newTextureViewWithPixelFormat:",
++                    target,
++                    None,
++                    None,
++                    None,
++                    None,
++                    0,
++                )
++            })
++            .as_ref()
++            .map(RtObj::clone_ref)
++    }
++
+     fn new_texture_view_at_index(
+         &self,
+         pixel_format: u64,
