@@ -94,21 +94,15 @@ static IMP gOrigDockViewLayoutSubviews = NULL;
 static IMP gOrigDockListLayoutSubviews = NULL;
 static IMP gOrigBackdropLayoutSubviews = NULL;
 static IMP gOrigLibSearchLayout = NULL;
-static IMP gOrigLibSearchSetActiveAnim = NULL;
-static IMP gOrigLibSearchSetActive = NULL;
-static IMP gOrigLibSearchCancel = NULL;
-static IMP gOrigSearchFieldBecome = NULL;
-static IMP gOrigSearchFieldResign = NULL;
 static IMP gOrigSearchBarSetFrame = NULL;
 static IMP gOrigSearchBarSetBounds = NULL;
 static IMP gOrigSearchBarSetCenter = NULL;
 static IMP gOrigStatusBarLayoutSubviews = NULL;
 static IMP gOrigClassicModeFromSupportedTypes = NULL;
 static IMP gOrigAppSupportsVerticalBars = NULL;
-static IMP gOrigSetSysProvidesVBars = NULL;
-static IMP gOrigSetBarPosResolver = NULL;
+static IMP gOrigApplyBarResolvers = NULL;
+static IMP gOrigBarPosResolver = NULL;
 static BOOL gLibSearchActive = NO;
-static CFTimeInterval gLastSearchActivateTime = 0.0;
 static const void *kAdjustedKey = &kAdjustedKey;
 static const void *kWidgetLoggedKey = &kWidgetLoggedKey;
 static const void *kScrollMaskKey = &kScrollMaskKey;
@@ -410,33 +404,50 @@ static BOOL hookedAppSupportsVerticalBars(id self, SEL _cmd) {
   return r;
 }
 
-static void hookedSetSysProvidesVBars(id self, SEL _cmd, BOOL v) {
-  if (gOrigSetSysProvidesVBars) {
-    ((void (*)(id, SEL, BOOL))gOrigSetSysProvidesVBars)(self, _cmd, v);
-  }
+static id hookedBarPosResolver(id self, SEL _cmd, NSUInteger st, NSInteger pref,
+                               BOOL isPhone, BOOL vCompact, BOOL continuity) {
+  id res = gOrigBarPosResolver
+      ? ((id (*)(id, SEL, NSUInteger, NSInteger, BOOL, BOOL, BOOL))gOrigBarPosResolver)(
+            self, _cmd, st, pref, isPhone, vCompact, continuity)
+      : nil;
   static int cnt = 0;
-  if (cnt++ < 40) {
-    duoLog([NSString stringWithFormat:@"  -> [vbar] %@ setSystemProvidesVerticalBars:%d",
-        NSStringFromClass([self class]), (int)v]);
+  if (cnt++ < 30) {
+    NSInteger o1 = -1, o3 = -1, o4 = -1;
+    SEL prefSel = sel_registerName("preferredBarPositionForOrientation:");
+    if (res && [res respondsToSelector:prefSel]) {
+      o1 = ((NSInteger (*)(id, SEL, NSInteger))objc_msgSend)(res, prefSel, 1);
+      o3 = ((NSInteger (*)(id, SEL, NSInteger))objc_msgSend)(res, prefSel, 3);
+      o4 = ((NSInteger (*)(id, SEL, NSInteger))objc_msgSend)(res, prefSel, 4);
+    }
+    duoLog([NSString stringWithFormat:
+        @"  -> [vbar] barPosResolver(st=%lu pref=%ld isPhone=%d vCompact=%d cont=%d) -> o1=%ld o3=%ld o4=%ld",
+        (unsigned long)st, (long)pref, (int)isPhone, (int)vCompact, (int)continuity,
+        (long)o1, (long)o3, (long)o4]);
   }
+  return res;
 }
 
-static void hookedSetBarPosResolver(id self, SEL _cmd, id resolver) {
-  if (gOrigSetBarPosResolver) {
-    ((void (*)(id, SEL, id))gOrigSetBarPosResolver)(self, _cmd, resolver);
-  }
+static void hookedApplyBarResolvers(id self, SEL _cmd, id scene, id posR, id alignR, id scR, BOOL provides) {
   static int cnt = 0;
-  if (cnt++ < 40) {
-    NSInteger p1 = -1, p3 = -1, p4 = -1;
+  if (cnt++ < 30) {
+    NSInteger o3 = -1;
     SEL prefSel = sel_registerName("preferredBarPositionForOrientation:");
-    if (resolver && [resolver respondsToSelector:prefSel]) {
-      p1 = ((NSInteger (*)(id, SEL, NSInteger))objc_msgSend)(resolver, prefSel, 1);
-      p3 = ((NSInteger (*)(id, SEL, NSInteger))objc_msgSend)(resolver, prefSel, 3);
-      p4 = ((NSInteger (*)(id, SEL, NSInteger))objc_msgSend)(resolver, prefSel, 4);
+    if (posR && [posR respondsToSelector:prefSel]) {
+      o3 = ((NSInteger (*)(id, SEL, NSInteger))objc_msgSend)(posR, prefSel, 3);
     }
-    duoLog([NSString stringWithFormat:@"  -> [vbar] %@ setBarPositionResolver:%@ (o1=%ld o3=%ld o4=%ld)",
-        NSStringFromClass([self class]), resolver ? [resolver description] : @"nil",
-        (long)p1, (long)p3, (long)p4]);
+    NSString *sid = @"?";
+    SEL idSel = sel_registerName("identifier");
+    if (scene && [scene respondsToSelector:idSel]) {
+      id v = ((id (*)(id, SEL))objc_msgSend)(scene, idSel);
+      if ([v isKindOfClass:[NSString class]]) sid = (NSString *)v;
+    }
+    duoLog([NSString stringWithFormat:
+        @"  -> [vbar] applyBarResolvers scene=%@ provides=%d posR=%@(o3=%ld) scR=%d",
+        sid, (int)provides, posR ? NSStringFromClass([posR class]) : @"nil", (long)o3, scR != nil]);
+  }
+  if (gOrigApplyBarResolvers) {
+    ((void (*)(id, SEL, id, id, id, id, BOOL))gOrigApplyBarResolvers)(
+        self, _cmd, scene, posR, alignR, scR, provides);
   }
 }
 
@@ -551,98 +562,6 @@ static void hookedSearchBarSetFrame(id self, SEL _cmd, CGRect f) {
   if (gOrigSearchBarSetFrame) {
     ((void (*)(id, SEL, CGRect))gOrigSearchBarSetFrame)(self, _cmd, f);
   }
-}
-
-static void logShortStack(NSString *prefix) {
-  NSArray<NSString *> *syms = [NSThread callStackSymbols];
-  NSMutableString *s = [NSMutableString stringWithString:prefix];
-  NSUInteger limit = MIN(syms.count, (NSUInteger)8);
-  for (NSUInteger i = 1; i < limit; i++) {
-    [s appendFormat:@"\n    %@", syms[i]];
-  }
-  duoLog(s);
-}
-
-static void hookedLibSearchCancel(id self, SEL _cmd, id searchBar) {
-  gLastSearchActivateTime = 0.0;
-  if (gOrigLibSearchCancel) {
-    ((void (*)(id, SEL, id))gOrigLibSearchCancel)(self, _cmd, searchBar);
-  }
-}
-
-static void hookedLibSearchSetActiveAnim(id self, SEL _cmd, BOOL active, BOOL animated) {
-  if (innerIsShorterThanNative(NULL, NULL)) {
-    CFTimeInterval now = CACurrentMediaTime();
-    if (active) {
-      gLastSearchActivateTime = now;
-      gLibSearchActive = YES;
-      duoLog([NSString stringWithFormat:@"  -> [libSearch] setActive:YES animated:%d", (int)animated]);
-    } else {
-      CFTimeInterval dt = now - gLastSearchActivateTime;
-      if (gLastSearchActivateTime > 0.0 && dt >= 0.0 && dt < 0.9) {
-        logShortStack([NSString stringWithFormat:
-            @"  -> [libSearch] BLOCKED premature setActive:NO animated:%d (dt=%.3fs)",
-            (int)animated, dt]);
-        return;
-      }
-      gLibSearchActive = NO;
-      gLastSearchActivateTime = 0.0;
-    }
-  }
-  if (gOrigLibSearchSetActiveAnim) {
-    ((void (*)(id, SEL, BOOL, BOOL))gOrigLibSearchSetActiveAnim)(self, _cmd, active, animated);
-  }
-}
-
-static void hookedLibSearchSetActive(id self, SEL _cmd, BOOL active) {
-  if (innerIsShorterThanNative(NULL, NULL)) {
-    CFTimeInterval now = CACurrentMediaTime();
-    if (active) {
-      gLastSearchActivateTime = now;
-      gLibSearchActive = YES;
-      duoLog(@"  -> [libSearch] setActive:YES");
-    } else {
-      CFTimeInterval dt = now - gLastSearchActivateTime;
-      if (gLastSearchActivateTime > 0.0 && dt >= 0.0 && dt < 0.9) {
-        logShortStack([NSString stringWithFormat:
-            @"  -> [libSearch] BLOCKED premature setActive:NO (dt=%.3fs)", dt]);
-        return;
-      }
-      gLibSearchActive = NO;
-      gLastSearchActivateTime = 0.0;
-    }
-  }
-  if (gOrigLibSearchSetActive) {
-    ((void (*)(id, SEL, BOOL))gOrigLibSearchSetActive)(self, _cmd, active);
-  }
-}
-
-static BOOL hookedSearchFieldBecome(id self, SEL _cmd) {
-  BOOL ok = gOrigSearchFieldBecome ? ((BOOL (*)(id, SEL))gOrigSearchFieldBecome)(self, _cmd) : NO;
-  UIView *tf = (UIView *)self;
-  UIWindow *win = tf.window;
-  if (ok && win && win.bounds.size.width > win.bounds.size.height && win.bounds.size.width >= 700.0 &&
-      innerIsShorterThanNative(NULL, NULL)) {
-    gLastSearchActivateTime = CACurrentMediaTime();
-    gLibSearchActive = YES;
-    duoLog(@"  -> [libSearch] SBHSearchTextField becomeFirstResponder OK");
-  }
-  return ok;
-}
-
-static BOOL hookedSearchFieldResign(id self, SEL _cmd) {
-  UIView *tf = (UIView *)self;
-  UIWindow *win = tf.window;
-  if (win && win.bounds.size.width > win.bounds.size.height && win.bounds.size.width >= 700.0 &&
-      innerIsShorterThanNative(NULL, NULL)) {
-    CFTimeInterval dt = CACurrentMediaTime() - gLastSearchActivateTime;
-    if (gLastSearchActivateTime > 0.0 && dt >= 0.0 && dt < 0.9) {
-      logShortStack([NSString stringWithFormat:
-          @"  -> [libSearch] BLOCKED premature SBHSearchTextField resignFirstResponder (dt=%.3fs)", dt]);
-      return NO;
-    }
-  }
-  return gOrigSearchFieldResign ? ((BOOL (*)(id, SEL))gOrigSearchFieldResign)(self, _cmd) : YES;
 }
 
 static void hookedLibSearchViewDidLayoutSubviews(id self, SEL _cmd) {
@@ -1303,15 +1222,7 @@ __attribute__((constructor)) static void installDuoLayout(void) {
   Class libSearchCls = objc_lookUpClass("SBHLibrarySearchController");
   hookMethodSafe(libSearchCls,
       "viewDidLayoutSubviews", (IMP)hookedLibSearchViewDidLayoutSubviews, &gOrigLibSearchLayout, NULL);
-  hookMethodSafe(libSearchCls,
-      "setActive:animated:", (IMP)hookedLibSearchSetActiveAnim, &gOrigLibSearchSetActiveAnim, NULL);
-  hookMethodSafe(libSearchCls,
-      "setActive:", (IMP)hookedLibSearchSetActive, &gOrigLibSearchSetActive, NULL);
-  hookMethodSafe(libSearchCls,
-      "searchBarCancelButtonClicked:", (IMP)hookedLibSearchCancel, &gOrigLibSearchCancel, NULL);
   Class searchFieldCls = objc_lookUpClass("SBHSearchTextField");
-  hookMethodSafe(searchFieldCls, "becomeFirstResponder", (IMP)hookedSearchFieldBecome, &gOrigSearchFieldBecome, NULL);
-  hookMethodSafe(searchFieldCls, "resignFirstResponder", (IMP)hookedSearchFieldResign, &gOrigSearchFieldResign, NULL);
   hookMethodSafe(searchFieldCls, "setFrame:", (IMP)hookedSearchBarSetFrame, &gOrigSearchBarSetFrame, NULL);
   hookMethodSafe(searchFieldCls, "setBounds:", (IMP)hookedSearchBarSetBounds, &gOrigSearchBarSetBounds, NULL);
   hookMethodSafe(searchFieldCls, "setCenter:", (IMP)hookedSearchBarSetCenter, &gOrigSearchBarSetCenter, NULL);
@@ -1324,26 +1235,17 @@ __attribute__((constructor)) static void installDuoLayout(void) {
   hookMethodSafe(sbAppCls,
       "supportsVerticalBars", (IMP)hookedAppSupportsVerticalBars,
       &gOrigAppSupportsVerticalBars, NULL);
-  // Find the UIKit scene-settings bar-position class that implements setSystemProvidesVerticalBars:
-  unsigned int clsCount = 0;
-  Class *allClasses = objc_copyClassList(&clsCount);
-  SEL sysVBarSel = sel_registerName("setSystemProvidesVerticalBars:");
-  if (allClasses) {
-    for (unsigned int i = 0; i < clsCount; i++) {
-      Class c = allClasses[i];
-      if (!gOrigSetSysProvidesVBars && class_getInstanceMethod(c, sysVBarSel)) {
-        const char *cn = class_getName(c);
-        if (cn && (strstr(cn, "BarPosition") || strstr(cn, "SceneSettings") || strstr(cn, "VerticalBar"))) {
-          hookMethodSafe(c, "setSystemProvidesVerticalBars:",
-              (IMP)hookedSetSysProvidesVBars, &gOrigSetSysProvidesVBars, NULL);
-          hookMethodSafe(c, "setBarPositionResolver:",
-              (IMP)hookedSetBarPosResolver, &gOrigSetBarPosResolver, NULL);
-          duoLog([NSString stringWithFormat:@"  -> [vbar] hooked %s", cn]);
-          break;
-        }
-      }
-    }
-    free(allClasses);
+  Class barUtilCls = objc_lookUpClass("SBSceneBarPositionResolverUtility");
+  if (barUtilCls) {
+    Class barUtilMeta = object_getClass(barUtilCls);
+    hookMethodSafe(barUtilMeta,
+        "barPositionResolverForScreenType:preferredLandscapeBarPosition:isPhone:isVerticallyCompact:isContinuityDisplay:",
+        (IMP)hookedBarPosResolver, &gOrigBarPosResolver, NULL);
+    hookMethodSafe(barUtilMeta,
+        "applyBarPositionResolversToScene:positionResolver:alignmentResolver:sizeClassResolver:systemProvidesVerticalBars:",
+        (IMP)hookedApplyBarResolvers, &gOrigApplyBarResolvers, NULL);
+    duoLog([NSString stringWithFormat:@"  -> [vbar] hooked SBSceneBarPositionResolverUtility (%d/%d)",
+        gOrigBarPosResolver != NULL, gOrigApplyBarResolvers != NULL]);
   }
   duoLog([NSString stringWithFormat:
       @"installed DuoLayout (4+4 icon=%.2f widget=%.2f dock=%.2f dockW=%.1f clipR=%.1f hooks=%d/%d/%d/%d/%d/%d/%d/%d/%d/%d)",
