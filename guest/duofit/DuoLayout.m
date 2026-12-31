@@ -633,8 +633,9 @@ static void syncAppLibraryDockAndBackdrop(id folderView, UIScrollView *sv) {
   UIView *dv = [folderView respondsToSelector:dvSel] ? ((id (*)(id, SEL))objc_msgSend)(folderView, dvSel) : nil;
   if ([dv isKindOfClass:[UIView class]]) {
     if (progress > 0.01) {
-      CGFloat targetAlpha = 1.0 - progress;
-      if (targetAlpha < 0.0) targetAlpha = 0.0;
+      // Gently dim dock to subtle translucent state on App Library (rather than vanishing completely).
+      CGFloat targetAlpha = 1.0 - progress * 0.72;
+      if (targetAlpha < 0.28) targetAlpha = 0.28;
       if (fabs(dv.alpha - targetAlpha) > 0.01) dv.alpha = targetAlpha;
       gDimmedDock = YES;
     } else if (gDimmedDock) {
@@ -823,10 +824,13 @@ static void compactDockListFrame(id rootFolderView, CGSize rootSize) {
   if (bg && bg.window && MIN(bg.bounds.size.width, bg.bounds.size.height) > 30.0) {
     CGRect bgInSup = [dlv.superview convertRect:bg.bounds fromView:bg];
     CGPoint bgMid = CGPointMake(CGRectGetMidX(bgInSup), CGRectGetMidY(bgInSup));
-    pillInSup = CGRectMake(bgMid.x - pillInSup.size.width * 0.5,
-                           bgMid.y - pillInSup.size.height * 0.5,
-                           pillInSup.size.width,
-                           pillInSup.size.height);
+    // Match dlv's long/short axis to bgInSup's orientation (dockView is rotated 90 deg: 397x68).
+    BOOL bgHoriz = (bgInSup.size.width >= bgInSup.size.height);
+    CGFloat longDim = MAX(pillInSup.size.width, pillInSup.size.height);
+    CGFloat shortDim = MIN(pillInSup.size.width, pillInSup.size.height);
+    CGFloat dlW = bgHoriz ? longDim : shortDim;
+    CGFloat dlH = bgHoriz ? shortDim : longDim;
+    pillInSup = CGRectMake(bgMid.x - dlW * 0.5, bgMid.y - dlH * 0.5, dlW, dlH);
   }
   if (pillInSup.size.width > 20.0 && pillInSup.size.height > 20.0) {
     if (fabs(dlv.frame.origin.x - pillInSup.origin.x) > 0.5 ||
