@@ -104,6 +104,9 @@ static IMP gOrigSearchBarSetBounds = NULL;
 static IMP gOrigSearchBarSetCenter = NULL;
 static IMP gOrigStatusBarLayoutSubviews = NULL;
 static IMP gOrigClassicModeFromSupportedTypes = NULL;
+static IMP gOrigAppSupportsVerticalBars = NULL;
+static IMP gOrigSetSysProvidesVBars = NULL;
+static IMP gOrigSetBarPosResolver = NULL;
 static BOOL gLibSearchActive = NO;
 static CFTimeInterval gLastSearchActivateTime = 0.0;
 static const void *kAdjustedKey = &kAdjustedKey;
@@ -385,6 +388,56 @@ static NSInteger hookedClassicModeFromSupportedTypes(id self, SEL _cmd) {
   }
   duoLog([NSString stringWithFormat:@"  -> fullScreenApp %@ classicMode %ld -> -1", bid, (long)orig]);
   return -1;
+}
+
+static BOOL hookedAppSupportsVerticalBars(id self, SEL _cmd) {
+  BOOL r = gOrigAppSupportsVerticalBars
+      ? ((BOOL (*)(id, SEL))gOrigAppSupportsVerticalBars)(self, _cmd)
+      : NO;
+  static NSMutableSet<NSString *> *logged = nil;
+  if (!logged) logged = [NSMutableSet set];
+  NSString *bid = @"?";
+  SEL bidSel = sel_registerName("bundleIdentifier");
+  if ([self respondsToSelector:bidSel]) {
+    id b = ((id (*)(id, SEL))objc_msgSend)(self, bidSel);
+    if ([b isKindOfClass:[NSString class]]) bid = (NSString *)b;
+  }
+  NSString *key = [NSString stringWithFormat:@"%@:%d", bid, (int)r];
+  if (![logged containsObject:key]) {
+    [logged addObject:key];
+    duoLog([NSString stringWithFormat:@"  -> [vbar] app=%@ supportsVerticalBars=%d", bid, (int)r]);
+  }
+  return r;
+}
+
+static void hookedSetSysProvidesVBars(id self, SEL _cmd, BOOL v) {
+  if (gOrigSetSysProvidesVBars) {
+    ((void (*)(id, SEL, BOOL))gOrigSetSysProvidesVBars)(self, _cmd, v);
+  }
+  static int cnt = 0;
+  if (cnt++ < 40) {
+    duoLog([NSString stringWithFormat:@"  -> [vbar] %@ setSystemProvidesVerticalBars:%d",
+        NSStringFromClass([self class]), (int)v]);
+  }
+}
+
+static void hookedSetBarPosResolver(id self, SEL _cmd, id resolver) {
+  if (gOrigSetBarPosResolver) {
+    ((void (*)(id, SEL, id))gOrigSetBarPosResolver)(self, _cmd, resolver);
+  }
+  static int cnt = 0;
+  if (cnt++ < 40) {
+    NSInteger p1 = -1, p3 = -1, p4 = -1;
+    SEL prefSel = sel_registerName("preferredBarPositionForOrientation:");
+    if (resolver && [resolver respondsToSelector:prefSel]) {
+      p1 = ((NSInteger (*)(id, SEL, NSInteger))objc_msgSend)(resolver, prefSel, 1);
+      p3 = ((NSInteger (*)(id, SEL, NSInteger))objc_msgSend)(resolver, prefSel, 3);
+      p4 = ((NSInteger (*)(id, SEL, NSInteger))objc_msgSend)(resolver, prefSel, 4);
+    }
+    duoLog([NSString stringWithFormat:@"  -> [vbar] %@ setBarPositionResolver:%@ (o1=%ld o3=%ld o4=%ld)",
+        NSStringFromClass([self class]), resolver ? [resolver description] : @"nil",
+        (long)p1, (long)p3, (long)p4]);
+  }
 }
 
 static void hookedStatusBarLayoutSubviews(id self, SEL _cmd) {
@@ -1264,9 +1317,34 @@ __attribute__((constructor)) static void installDuoLayout(void) {
   hookMethodSafe(searchFieldCls, "setCenter:", (IMP)hookedSearchBarSetCenter, &gOrigSearchBarSetCenter, NULL);
   hookMethodSafe(objc_lookUpClass("_UIStatusBar"),
       "layoutSubviews", (IMP)hookedStatusBarLayoutSubviews, &gOrigStatusBarLayoutSubviews, NULL);
-  hookMethodSafe(objc_lookUpClass("SBApplication"),
+  Class sbAppCls = objc_lookUpClass("SBApplication");
+  hookMethodSafe(sbAppCls,
       "_classicModeFromSupportedTypes", (IMP)hookedClassicModeFromSupportedTypes,
       &gOrigClassicModeFromSupportedTypes, NULL);
+  hookMethodSafe(sbAppCls,
+      "supportsVerticalBars", (IMP)hookedAppSupportsVerticalBars,
+      &gOrigAppSupportsVerticalBars, NULL);
+  // Find the UIKit scene-settings bar-position class that implements setSystemProvidesVerticalBars:
+  unsigned int clsCount = 0;
+  Class *allClasses = objc_copyClassList(&clsCount);
+  SEL sysVBarSel = sel_registerName("setSystemProvidesVerticalBars:");
+  if (allClasses) {
+    for (unsigned int i = 0; i < clsCount; i++) {
+      Class c = allClasses[i];
+      if (!gOrigSetSysProvidesVBars && class_getInstanceMethod(c, sysVBarSel)) {
+        const char *cn = class_getName(c);
+        if (cn && (strstr(cn, "BarPosition") || strstr(cn, "SceneSettings") || strstr(cn, "VerticalBar"))) {
+          hookMethodSafe(c, "setSystemProvidesVerticalBars:",
+              (IMP)hookedSetSysProvidesVBars, &gOrigSetSysProvidesVBars, NULL);
+          hookMethodSafe(c, "setBarPositionResolver:",
+              (IMP)hookedSetBarPosResolver, &gOrigSetBarPosResolver, NULL);
+          duoLog([NSString stringWithFormat:@"  -> [vbar] hooked %s", cn]);
+          break;
+        }
+      }
+    }
+    free(allClasses);
+  }
   duoLog([NSString stringWithFormat:
       @"installed DuoLayout (4+4 icon=%.2f widget=%.2f dock=%.2f dockW=%.1f clipR=%.1f hooks=%d/%d/%d/%d/%d/%d/%d/%d/%d/%d)",
       gConf.iconScale, gConf.widgetScale, gConf.dockScale, gConf.dockWidth, gConf.clipRight,
