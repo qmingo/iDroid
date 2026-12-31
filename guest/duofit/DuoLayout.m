@@ -92,12 +92,20 @@ static IMP gOrigRootLayoutSubviews = NULL;
 static IMP gOrigFolderScrollDidScroll = NULL;
 static IMP gOrigDockViewLayoutSubviews = NULL;
 static IMP gOrigDockListLayoutSubviews = NULL;
+static IMP gOrigBackdropLayoutSubviews = NULL;
 static IMP gOrigLibSearchLayout = NULL;
+static IMP gOrigLibSearchSetActiveAnim = NULL;
+static IMP gOrigLibSearchSetActive = NULL;
+static IMP gOrigLibSearchCancel = NULL;
+static IMP gOrigSearchFieldBecome = NULL;
+static IMP gOrigSearchFieldResign = NULL;
 static IMP gOrigSearchBarSetFrame = NULL;
 static IMP gOrigSearchBarSetBounds = NULL;
 static IMP gOrigSearchBarSetCenter = NULL;
 static IMP gOrigStatusBarLayoutSubviews = NULL;
 static IMP gOrigClassicModeFromSupportedTypes = NULL;
+static BOOL gLibSearchActive = NO;
+static CFTimeInterval gLastSearchActivateTime = 0.0;
 static const void *kAdjustedKey = &kAdjustedKey;
 static const void *kWidgetLoggedKey = &kWidgetLoggedKey;
 static const void *kScrollMaskKey = &kScrollMaskKey;
@@ -294,10 +302,10 @@ static void syncScrollMask(UIScrollView *sv, CGFloat fallbackWidth) {
   if (maxX > 100.0) {
     CGFloat distToEnd = maxX - sb.origin.x;
     CGFloat fadeSpan = screenW * 0.45;
-    if (distToEnd <= 20.0) {
+    if (distToEnd <= 40.0) {
       clip = 0.0;
     } else if (distToEnd < fadeSpan) {
-      clip = clip * ((distToEnd - 20.0) / (fadeSpan - 20.0));
+      clip = clip * ((distToEnd - 40.0) / (fadeSpan - 40.0));
     }
   }
   CGFloat visW = screenW - clip;
@@ -438,7 +446,7 @@ static BOOL viewHasFirstResponder(UIView *v) {
 static void hookedSearchBarSetCenter(id self, SEL _cmd, CGPoint c) {
   UIView *tf = (UIView *)self;
   UIWindow *win = tf.window;
-  if (!viewHasFirstResponder(tf) &&
+  if (!gLibSearchActive && !viewHasFirstResponder(tf) &&
       win && win.bounds.size.width > win.bounds.size.height && win.bounds.size.width >= 700.0 &&
       innerIsShorterThanNative(NULL, NULL) && tf.superview) {
     CGFloat targetW = targetSearchBarWidth();
@@ -456,7 +464,7 @@ static void hookedSearchBarSetCenter(id self, SEL _cmd, CGPoint c) {
 static void hookedSearchBarSetBounds(id self, SEL _cmd, CGRect b) {
   UIView *tf = (UIView *)self;
   UIWindow *win = tf.window;
-  if (!viewHasFirstResponder(tf) &&
+  if (!gLibSearchActive && !viewHasFirstResponder(tf) &&
       win && win.bounds.size.width > win.bounds.size.height && win.bounds.size.width >= 700.0 &&
       innerIsShorterThanNative(NULL, NULL)) {
     CGFloat targetW = targetSearchBarWidth();
@@ -478,7 +486,7 @@ static void hookedSearchBarSetBounds(id self, SEL _cmd, CGRect b) {
 static void hookedSearchBarSetFrame(id self, SEL _cmd, CGRect f) {
   UIView *tf = (UIView *)self;
   UIWindow *win = tf.window;
-  if (!viewHasFirstResponder(tf) &&
+  if (!gLibSearchActive && !viewHasFirstResponder(tf) &&
       win && win.bounds.size.width > win.bounds.size.height && win.bounds.size.width >= 700.0 &&
       innerIsShorterThanNative(NULL, NULL)) {
     CGFloat targetW = targetSearchBarWidth();
@@ -490,6 +498,98 @@ static void hookedSearchBarSetFrame(id self, SEL _cmd, CGRect f) {
   if (gOrigSearchBarSetFrame) {
     ((void (*)(id, SEL, CGRect))gOrigSearchBarSetFrame)(self, _cmd, f);
   }
+}
+
+static void logShortStack(NSString *prefix) {
+  NSArray<NSString *> *syms = [NSThread callStackSymbols];
+  NSMutableString *s = [NSMutableString stringWithString:prefix];
+  NSUInteger limit = MIN(syms.count, (NSUInteger)8);
+  for (NSUInteger i = 1; i < limit; i++) {
+    [s appendFormat:@"\n    %@", syms[i]];
+  }
+  duoLog(s);
+}
+
+static void hookedLibSearchCancel(id self, SEL _cmd, id searchBar) {
+  gLastSearchActivateTime = 0.0;
+  if (gOrigLibSearchCancel) {
+    ((void (*)(id, SEL, id))gOrigLibSearchCancel)(self, _cmd, searchBar);
+  }
+}
+
+static void hookedLibSearchSetActiveAnim(id self, SEL _cmd, BOOL active, BOOL animated) {
+  if (innerIsShorterThanNative(NULL, NULL)) {
+    CFTimeInterval now = CACurrentMediaTime();
+    if (active) {
+      gLastSearchActivateTime = now;
+      gLibSearchActive = YES;
+      duoLog([NSString stringWithFormat:@"  -> [libSearch] setActive:YES animated:%d", (int)animated]);
+    } else {
+      CFTimeInterval dt = now - gLastSearchActivateTime;
+      if (gLastSearchActivateTime > 0.0 && dt >= 0.0 && dt < 0.9) {
+        logShortStack([NSString stringWithFormat:
+            @"  -> [libSearch] BLOCKED premature setActive:NO animated:%d (dt=%.3fs)",
+            (int)animated, dt]);
+        return;
+      }
+      gLibSearchActive = NO;
+      gLastSearchActivateTime = 0.0;
+    }
+  }
+  if (gOrigLibSearchSetActiveAnim) {
+    ((void (*)(id, SEL, BOOL, BOOL))gOrigLibSearchSetActiveAnim)(self, _cmd, active, animated);
+  }
+}
+
+static void hookedLibSearchSetActive(id self, SEL _cmd, BOOL active) {
+  if (innerIsShorterThanNative(NULL, NULL)) {
+    CFTimeInterval now = CACurrentMediaTime();
+    if (active) {
+      gLastSearchActivateTime = now;
+      gLibSearchActive = YES;
+      duoLog(@"  -> [libSearch] setActive:YES");
+    } else {
+      CFTimeInterval dt = now - gLastSearchActivateTime;
+      if (gLastSearchActivateTime > 0.0 && dt >= 0.0 && dt < 0.9) {
+        logShortStack([NSString stringWithFormat:
+            @"  -> [libSearch] BLOCKED premature setActive:NO (dt=%.3fs)", dt]);
+        return;
+      }
+      gLibSearchActive = NO;
+      gLastSearchActivateTime = 0.0;
+    }
+  }
+  if (gOrigLibSearchSetActive) {
+    ((void (*)(id, SEL, BOOL))gOrigLibSearchSetActive)(self, _cmd, active);
+  }
+}
+
+static BOOL hookedSearchFieldBecome(id self, SEL _cmd) {
+  BOOL ok = gOrigSearchFieldBecome ? ((BOOL (*)(id, SEL))gOrigSearchFieldBecome)(self, _cmd) : NO;
+  UIView *tf = (UIView *)self;
+  UIWindow *win = tf.window;
+  if (ok && win && win.bounds.size.width > win.bounds.size.height && win.bounds.size.width >= 700.0 &&
+      innerIsShorterThanNative(NULL, NULL)) {
+    gLastSearchActivateTime = CACurrentMediaTime();
+    gLibSearchActive = YES;
+    duoLog(@"  -> [libSearch] SBHSearchTextField becomeFirstResponder OK");
+  }
+  return ok;
+}
+
+static BOOL hookedSearchFieldResign(id self, SEL _cmd) {
+  UIView *tf = (UIView *)self;
+  UIWindow *win = tf.window;
+  if (win && win.bounds.size.width > win.bounds.size.height && win.bounds.size.width >= 700.0 &&
+      innerIsShorterThanNative(NULL, NULL)) {
+    CFTimeInterval dt = CACurrentMediaTime() - gLastSearchActivateTime;
+    if (gLastSearchActivateTime > 0.0 && dt >= 0.0 && dt < 0.9) {
+      logShortStack([NSString stringWithFormat:
+          @"  -> [libSearch] BLOCKED premature SBHSearchTextField resignFirstResponder (dt=%.3fs)", dt]);
+      return NO;
+    }
+  }
+  return gOrigSearchFieldResign ? ((BOOL (*)(id, SEL))gOrigSearchFieldResign)(self, _cmd) : YES;
 }
 
 static void hookedLibSearchViewDidLayoutSubviews(id self, SEL _cmd) {
@@ -507,6 +607,7 @@ static void hookedLibSearchViewDidLayoutSubviews(id self, SEL _cmd) {
   BOOL isAct = ([self respondsToSelector:activeSel] &&
                 ((BOOL (*)(id, SEL))objc_msgSend)(self, activeSel));
   if (!isAct) isAct = viewHasFirstResponder(v);
+  gLibSearchActive = isAct;
   if (isAct) return;
   SEL sbSel = sel_registerName("searchBar");
   if (![self respondsToSelector:sbSel]) return;
@@ -531,6 +632,34 @@ static void hookedLibSearchViewDidLayoutSubviews(id self, SEL _cmd) {
   }
 }
 
+static void syncAppLibraryDockAndBackdrop(id folderView, UIScrollView *sv) {
+  UIWindow *win = sv.window;
+  if (!win || win.bounds.size.width <= win.bounds.size.height || win.bounds.size.width < 700.0) return;
+  CGFloat maxX = sv.contentSize.width - sv.bounds.size.width;
+  if (maxX <= 100.0) return;
+  CGFloat distToEnd = maxX - sv.bounds.origin.x;
+  CGFloat fadeSpan = win.bounds.size.width * 0.45;
+  CGFloat progress = 0.0;
+  if (distToEnd <= 40.0) progress = 1.0;
+  else if (distToEnd < fadeSpan) progress = 1.0 - (distToEnd - 40.0) / (fadeSpan - 40.0);
+
+  static BOOL gDimmedDock = NO;
+  SEL dvSel = sel_registerName("dockView");
+  UIView *dv = [folderView respondsToSelector:dvSel] ? ((id (*)(id, SEL))objc_msgSend)(folderView, dvSel) : nil;
+  if ([dv isKindOfClass:[UIView class]]) {
+    if (progress > 0.01) {
+      // Gently dim dock to subtle translucent state on App Library (rather than vanishing completely).
+      CGFloat targetAlpha = 1.0 - progress * 0.72;
+      if (targetAlpha < 0.28) targetAlpha = 0.28;
+      if (fabs(dv.alpha - targetAlpha) > 0.01) dv.alpha = targetAlpha;
+      gDimmedDock = YES;
+    } else if (gDimmedDock) {
+      if (dv.alpha < 0.99) dv.alpha = 1.0;
+      gDimmedDock = NO;
+    }
+  }
+}
+
 static void hookedFolderScrollViewDidScroll(id self, SEL _cmd, id scrollView) {
   if (gOrigFolderScrollDidScroll) {
     ((void (*)(id, SEL, id))gOrigFolderScrollDidScroll)(self, _cmd, scrollView);
@@ -539,6 +668,7 @@ static void hookedFolderScrollViewDidScroll(id self, SEL _cmd, id scrollView) {
   UIScrollView *sv = (UIScrollView *)scrollView;
   if (objc_getAssociatedObject(sv, kScrollMaskKey)) {
     syncScrollMask(sv, sv.bounds.size.width);
+    syncAppLibraryDockAndBackdrop(self, sv);
     centerPageControl(self, sv.bounds.size);
   } else if (sv.window && sv.window.bounds.size.width > sv.window.bounds.size.height &&
              sv.window.bounds.size.width >= 700.0) {
@@ -575,6 +705,39 @@ static NSUInteger arrangeDockIconsInView(UIView *dlv) {
     }
   }
   return n;
+}
+
+static void hookedBackdropLayoutSubviews(id self, SEL _cmd) {
+  if (gOrigBackdropLayoutSubviews) {
+    ((void (*)(id, SEL))gOrigBackdropLayoutSubviews)(self, _cmd);
+  }
+  if (gLibSearchActive) return;
+  UIView *v = (UIView *)self;
+  UIWindow *win = v.window;
+  if (!win || win.bounds.size.width <= win.bounds.size.height || win.bounds.size.width < 700.0) return;
+  if (!innerIsShorterThanNative(NULL, NULL)) return;
+  // Only widen the App Library page backdrop inside SBIconScrollView; never touch the
+  // active-search backdrop inside SBFTouchPassThroughView (which dismisses keyboard on change).
+  Class iconScrollCls = objc_lookUpClass("SBIconScrollView");
+  if (!iconScrollCls || ![v.superview isKindOfClass:iconScrollCls]) return;
+  CGRect inWin = [win convertRect:v.bounds fromView:v];
+  CGFloat rightEdge = CGRectGetMaxX(inWin);
+  CGFloat winW = win.bounds.size.width;
+  if (inWin.size.height >= win.bounds.size.height - 20.0 &&
+      rightEdge >= winW - 140.0 && rightEdge < winW - 1.0) {
+    // Keep SBSearchBackdropView's own bounds/center untouched so search transitions and
+    // keyboard presentation stay native; only widen its inner MTMaterialView child to cover the right 39pt.
+    if (v.clipsToBounds) v.clipsToBounds = NO;
+    CGFloat deficit = (winW + 30.0) - rightEdge;
+    CGRect b = v.bounds;
+    CGFloat wantW = b.size.width + deficit;
+    for (UIView *sub in v.subviews) {
+      if (sub.bounds.size.height >= b.size.height - 10.0 &&
+          fabs(sub.frame.size.width - wantW) > 1.0) {
+        sub.frame = CGRectMake(b.origin.x, b.origin.y, wantW, b.size.height);
+      }
+    }
+  }
 }
 
 static void hookedDockViewLayoutSubviews(id self, SEL _cmd) {
@@ -850,6 +1013,7 @@ static void hookedRootLayoutSubviews(id self, SEL _cmd) {
         gConf.clipRight, svW, svW - gConf.clipRight]);
   }
   syncScrollMask(sv, svW);
+  syncAppLibraryDockAndBackdrop(self, sv);
 }
 
 static void adjustRootVisualConfig(id cfg, NSString *tag) {
@@ -1079,11 +1243,22 @@ __attribute__((constructor)) static void installDuoLayout(void) {
       "scrollViewDidScroll:", (IMP)hookedFolderScrollViewDidScroll, &gOrigFolderScrollDidScroll, NULL);
   hookMethodSafe(objc_lookUpClass("SBDockView"),
       "layoutSubviews", (IMP)hookedDockViewLayoutSubviews, &gOrigDockViewLayoutSubviews, NULL);
+  hookMethodSafe(objc_lookUpClass("SBSearchBackdropView"),
+      "layoutSubviews", (IMP)hookedBackdropLayoutSubviews, &gOrigBackdropLayoutSubviews, NULL);
   hookMethodSafe(objc_lookUpClass("SBDockIconListView"),
       "layoutSubviews", (IMP)hookedDockListLayoutSubviews, &gOrigDockListLayoutSubviews, NULL);
-  hookMethodSafe(objc_lookUpClass("SBHLibrarySearchController"),
+  Class libSearchCls = objc_lookUpClass("SBHLibrarySearchController");
+  hookMethodSafe(libSearchCls,
       "viewDidLayoutSubviews", (IMP)hookedLibSearchViewDidLayoutSubviews, &gOrigLibSearchLayout, NULL);
+  hookMethodSafe(libSearchCls,
+      "setActive:animated:", (IMP)hookedLibSearchSetActiveAnim, &gOrigLibSearchSetActiveAnim, NULL);
+  hookMethodSafe(libSearchCls,
+      "setActive:", (IMP)hookedLibSearchSetActive, &gOrigLibSearchSetActive, NULL);
+  hookMethodSafe(libSearchCls,
+      "searchBarCancelButtonClicked:", (IMP)hookedLibSearchCancel, &gOrigLibSearchCancel, NULL);
   Class searchFieldCls = objc_lookUpClass("SBHSearchTextField");
+  hookMethodSafe(searchFieldCls, "becomeFirstResponder", (IMP)hookedSearchFieldBecome, &gOrigSearchFieldBecome, NULL);
+  hookMethodSafe(searchFieldCls, "resignFirstResponder", (IMP)hookedSearchFieldResign, &gOrigSearchFieldResign, NULL);
   hookMethodSafe(searchFieldCls, "setFrame:", (IMP)hookedSearchBarSetFrame, &gOrigSearchBarSetFrame, NULL);
   hookMethodSafe(searchFieldCls, "setBounds:", (IMP)hookedSearchBarSetBounds, &gOrigSearchBarSetBounds, NULL);
   hookMethodSafe(searchFieldCls, "setCenter:", (IMP)hookedSearchBarSetCenter, &gOrigSearchBarSetCenter, NULL);
