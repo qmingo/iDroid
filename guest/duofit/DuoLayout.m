@@ -586,6 +586,76 @@ static void hookedIconScrollSetContentOffset(id self, SEL _cmd, CGPoint offset) 
   }
 }
 
+static void expandWindowBackdrops(UIView *root, UIWindow *win, CGSize winSize, int depth, BOOL shouldLog) {
+  if (!root || !win || depth > 9) return;
+  for (UIView *sub in root.subviews) {
+    if (!sub.hidden && sub.alpha > 0.01) {
+      CGRect inWin = [win convertRect:sub.bounds fromView:sub];
+      NSString *clsName = NSStringFromClass([sub class]);
+      BOOL isBackdrop = ([clsName rangeOfString:@"Material"].location != NSNotFound ||
+                         [clsName rangeOfString:@"Backdrop"].location != NSNotFound ||
+                         [clsName rangeOfString:@"VisualEffect"].location != NSNotFound ||
+                         [clsName rangeOfString:@"Library"].location != NSNotFound ||
+                         [clsName rangeOfString:@"Overlay"].location != NSNotFound);
+      if (shouldLog && inWin.size.height >= winSize.height - 20.0 && inWin.size.width >= 300.0) {
+        duoLog([NSString stringWithFormat:@"  -> [appLib d=%d] %@ sup=%@ inWin=(%.1f,%.1f,%.1f,%.1f) a=%.2f",
+            depth, clsName, NSStringFromClass([root class]),
+            inWin.origin.x, inWin.origin.y, inWin.size.width, inWin.size.height, sub.alpha]);
+      }
+      CGFloat rightEdge = CGRectGetMaxX(inWin);
+      if (isBackdrop && ![sub isKindOfClass:[UIScrollView class]] &&
+          inWin.size.height >= winSize.height - 20.0 &&
+          inWin.size.width >= winSize.width - 140.0 &&
+          rightEdge >= winSize.width - 140.0 && rightEdge < winSize.width - 2.0) {
+        CGFloat deficit = winSize.width - rightEdge;
+        CGRect f = sub.frame;
+        if (fabs(sub.transform.b) < 0.01 && fabs(sub.transform.c) < 0.01) {
+          sub.frame = CGRectMake(f.origin.x, f.origin.y, f.size.width + deficit, f.size.height);
+        }
+      }
+    }
+    expandWindowBackdrops(sub, win, winSize, depth + 1, shouldLog);
+  }
+}
+
+static void syncAppLibraryDockAndBackdrop(id folderView, UIScrollView *sv) {
+  UIWindow *win = sv.window;
+  if (!win || win.bounds.size.width <= win.bounds.size.height || win.bounds.size.width < 700.0) return;
+  CGFloat maxX = sv.contentSize.width - sv.bounds.size.width;
+  if (maxX <= 100.0) return;
+  CGFloat distToEnd = maxX - sv.bounds.origin.x;
+  CGFloat fadeSpan = win.bounds.size.width * 0.45;
+  CGFloat progress = 0.0;
+  if (distToEnd <= 20.0) progress = 1.0;
+  else if (distToEnd < fadeSpan) progress = 1.0 - (distToEnd - 20.0) / (fadeSpan - 20.0);
+
+  static BOOL gDimmedDock = NO;
+  SEL dvSel = sel_registerName("dockView");
+  UIView *dv = [folderView respondsToSelector:dvSel] ? ((id (*)(id, SEL))objc_msgSend)(folderView, dvSel) : nil;
+  if ([dv isKindOfClass:[UIView class]]) {
+    if (progress > 0.01) {
+      CGFloat targetAlpha = 1.0 - progress;
+      if (targetAlpha < 0.0) targetAlpha = 0.0;
+      if (fabs(dv.alpha - targetAlpha) > 0.01) dv.alpha = targetAlpha;
+      gDimmedDock = YES;
+    } else if (gDimmedDock) {
+      if (dv.alpha < 0.99) dv.alpha = 1.0;
+      gDimmedDock = NO;
+    }
+  }
+
+  if (progress > 0.5) {
+    static BOOL loggedTree = NO;
+    BOOL doLog = (!loggedTree && progress >= 0.99);
+    if (doLog) {
+      loggedTree = YES;
+      duoLog([NSString stringWithFormat:@"  -> [appLib tree] win=%.0fx%.0f maxX=%.1f offX=%.1f",
+          win.bounds.size.width, win.bounds.size.height, maxX, sv.bounds.origin.x]);
+    }
+    expandWindowBackdrops(win, win, win.bounds.size, 0, doLog);
+  }
+}
+
 static void hookedFolderScrollViewDidScroll(id self, SEL _cmd, id scrollView) {
   if (gOrigFolderScrollDidScroll) {
     ((void (*)(id, SEL, id))gOrigFolderScrollDidScroll)(self, _cmd, scrollView);
@@ -594,6 +664,7 @@ static void hookedFolderScrollViewDidScroll(id self, SEL _cmd, id scrollView) {
   UIScrollView *sv = (UIScrollView *)scrollView;
   if (objc_getAssociatedObject(sv, kScrollMaskKey)) {
     syncScrollMask(sv, sv.bounds.size.width);
+    syncAppLibraryDockAndBackdrop(self, sv);
     centerPageControl(self, sv.bounds.size);
   } else if (sv.window && sv.window.bounds.size.width > sv.window.bounds.size.height &&
              sv.window.bounds.size.width >= 700.0) {
@@ -888,6 +959,7 @@ static void hookedRootLayoutSubviews(id self, SEL _cmd) {
         gConf.clipRight, svW, svW - gConf.clipRight]);
   }
   syncScrollMask(sv, svW);
+  syncAppLibraryDockAndBackdrop(self, sv);
 }
 
 static void adjustRootVisualConfig(id cfg, NSString *tag) {
