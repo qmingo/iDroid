@@ -529,6 +529,13 @@ static void hookedLibSearchViewDidLayoutSubviews(id self, SEL _cmd) {
   UIWindow *win = v.window;
   if (!win || win.bounds.size.width <= win.bounds.size.height || win.bounds.size.width < 700.0) return;
   if (!innerIsShorterThanNative(NULL, NULL)) return;
+  // Do not touch constraints/scrollViews while search is active, otherwise SpringBoard
+  // dismisses the keyboard and resigns first responder immediately.
+  SEL activeSel = sel_registerName("isActive");
+  if ([self respondsToSelector:activeSel] &&
+      ((BOOL (*)(id, SEL))objc_msgSend)(self, activeSel)) {
+    return;
+  }
   lockNestedVerticalScrollViews(v, 0);
   expandLibraryBackdropToWindow(v, win.bounds.size);
   SEL sbSel = sel_registerName("searchBar");
@@ -540,6 +547,7 @@ static void hookedLibSearchViewDidLayoutSubviews(id self, SEL _cmd) {
   Class tfCls = objc_lookUpClass("SBHSearchTextField");
   for (UIView *sub in sb.subviews) {
     if (tfCls && ![sub isKindOfClass:tfCls]) continue;
+    if (sub.isFirstResponder) continue;
     CGRect sf = sub.frame;
     if (sf.size.width > targetW + 10.0) {
       CGFloat dx = sf.size.width - targetW;
