@@ -100,8 +100,6 @@ static IMP gOrigSearchBarSetCenter = NULL;
 static IMP gOrigStatusBarLayoutSubviews = NULL;
 static IMP gOrigClassicModeFromSupportedTypes = NULL;
 static IMP gOrigAppSupportsVerticalBars = NULL;
-static IMP gOrigApplyBarResolvers = NULL;
-static IMP gOrigBarPosResolver = NULL;
 static BOOL gLibSearchActive = NO;
 static const void *kAdjustedKey = &kAdjustedKey;
 static const void *kWidgetLoggedKey = &kWidgetLoggedKey;
@@ -414,53 +412,6 @@ static BOOL hookedAppSupportsVerticalBars(id self, SEL _cmd) {
     duoLog([NSString stringWithFormat:@"  -> [vbar] app=%@ supportsVerticalBars=%d -> %d", bid, (int)orig, (int)r]);
   }
   return r;
-}
-
-static id hookedBarPosResolver(id self, SEL _cmd, NSUInteger st, NSInteger pref,
-                               BOOL isPhone, BOOL vCompact, BOOL continuity) {
-  id res = gOrigBarPosResolver
-      ? ((id (*)(id, SEL, NSUInteger, NSInteger, BOOL, BOOL, BOOL))gOrigBarPosResolver)(
-            self, _cmd, st, pref, isPhone, vCompact, continuity)
-      : nil;
-  static int cnt = 0;
-  if (cnt++ < 30) {
-    NSInteger o1 = -1, o3 = -1, o4 = -1;
-    SEL prefSel = sel_registerName("preferredBarPositionForOrientation:");
-    if (res && [res respondsToSelector:prefSel]) {
-      o1 = ((NSInteger (*)(id, SEL, NSInteger))objc_msgSend)(res, prefSel, 1);
-      o3 = ((NSInteger (*)(id, SEL, NSInteger))objc_msgSend)(res, prefSel, 3);
-      o4 = ((NSInteger (*)(id, SEL, NSInteger))objc_msgSend)(res, prefSel, 4);
-    }
-    duoLog([NSString stringWithFormat:
-        @"  -> [vbar] barPosResolver(st=%lu pref=%ld isPhone=%d vCompact=%d cont=%d) -> o1=%ld o3=%ld o4=%ld",
-        (unsigned long)st, (long)pref, (int)isPhone, (int)vCompact, (int)continuity,
-        (long)o1, (long)o3, (long)o4]);
-  }
-  return res;
-}
-
-static void hookedApplyBarResolvers(id self, SEL _cmd, id scene, id posR, id alignR, id scR, BOOL provides) {
-  static int cnt = 0;
-  if (cnt++ < 30) {
-    NSInteger o3 = -1;
-    SEL prefSel = sel_registerName("preferredBarPositionForOrientation:");
-    if (posR && [posR respondsToSelector:prefSel]) {
-      o3 = ((NSInteger (*)(id, SEL, NSInteger))objc_msgSend)(posR, prefSel, 3);
-    }
-    NSString *sid = @"?";
-    SEL idSel = sel_registerName("identifier");
-    if (scene && [scene respondsToSelector:idSel]) {
-      id v = ((id (*)(id, SEL))objc_msgSend)(scene, idSel);
-      if ([v isKindOfClass:[NSString class]]) sid = (NSString *)v;
-    }
-    duoLog([NSString stringWithFormat:
-        @"  -> [vbar] applyBarResolvers scene=%@ provides=%d posR=%@(o3=%ld) scR=%d",
-        sid, (int)provides, posR ? NSStringFromClass([posR class]) : @"nil", (long)o3, scR != nil]);
-  }
-  if (gOrigApplyBarResolvers) {
-    ((void (*)(id, SEL, id, id, id, id, BOOL))gOrigApplyBarResolvers)(
-        self, _cmd, scene, posR, alignR, scR, provides);
-  }
 }
 
 static void hookedStatusBarLayoutSubviews(id self, SEL _cmd) {
@@ -1247,18 +1198,6 @@ __attribute__((constructor)) static void installDuoLayout(void) {
   hookMethodSafe(sbAppCls,
       "supportsVerticalBars", (IMP)hookedAppSupportsVerticalBars,
       &gOrigAppSupportsVerticalBars, NULL);
-  Class barUtilCls = objc_lookUpClass("SBSceneBarPositionResolverUtility");
-  if (barUtilCls) {
-    Class barUtilMeta = object_getClass(barUtilCls);
-    hookMethodSafe(barUtilMeta,
-        "barPositionResolverForScreenType:preferredLandscapeBarPosition:isPhone:isVerticallyCompact:isContinuityDisplay:",
-        (IMP)hookedBarPosResolver, &gOrigBarPosResolver, NULL);
-    hookMethodSafe(barUtilMeta,
-        "applyBarPositionResolversToScene:positionResolver:alignmentResolver:sizeClassResolver:systemProvidesVerticalBars:",
-        (IMP)hookedApplyBarResolvers, &gOrigApplyBarResolvers, NULL);
-    duoLog([NSString stringWithFormat:@"  -> [vbar] hooked SBSceneBarPositionResolverUtility (%d/%d)",
-        gOrigBarPosResolver != NULL, gOrigApplyBarResolvers != NULL]);
-  }
   duoLog([NSString stringWithFormat:
       @"installed DuoLayout (4+4 icon=%.2f widget=%.2f dock=%.2f dockW=%.1f clipR=%.1f hooks=%d/%d/%d/%d/%d/%d/%d/%d/%d/%d)",
       gConf.iconScale, gConf.widgetScale, gConf.dockScale, gConf.dockWidth, gConf.clipRight,
