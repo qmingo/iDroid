@@ -5128,8 +5128,10 @@ bool dns_publisher_alive() {
 // so a network handover before NetworkLink runs cannot expose the previous
 // network's plaintext DNS resolvers. When network-v4 is empty (IPv6-only
 // cellular with a stacked 464XLAT CLAT link), accept only the RFC 7335 CLAT
-// source prefix 192.0.0.0/29.
-bool network_v4_matches_source() {
+// source prefix 192.0.0.0/29. A bridge-only record suppresses direct DNS
+// publication to the guest. The Android resolver's UDP fallback still has
+// the original server list in network-dns.
+bool can_publish_host_dns4() {
   uint32_t src = net_ipv4_source();
   if (src == 0) return false;
   char v4_path[path::kMax + 32];
@@ -5143,7 +5145,7 @@ bool network_v4_matches_source() {
   while (fread(rec, sizeof rec, 1, f) == 1) {
     saw_any = true;
     if (rec[0] == src) {
-      matched = true;
+      matched = !(ntohl(rec[3]) & NetworkRoute::kDnsBridgeOnly);
       break;
     }
   }
@@ -5157,7 +5159,7 @@ bool network_v4_matches_source() {
 // the replaced inode. The kevent timer thread also samples the route in
 // case the panel is absent or has stopped publishing.
 size_t read_host_dns4_list(uint32_t out[4]) {
-  if (!dns_publisher_alive() || !network_v4_matches_source()) return 0;
+  if (!dns_publisher_alive() || !can_publish_host_dns4()) return 0;
   size_t n = 0;
   char dns_path[path::kMax + 32];
   int dlen = snprintf(dns_path, sizeof dns_path, "%s/../network-dns", path::root());

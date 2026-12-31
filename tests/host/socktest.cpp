@@ -1567,6 +1567,20 @@ static void necp_monitor() {
           consume(first, true) && consume(second, true) && next_gen > dns_gen &&
           !memcmp(next_uuid, dns_uuid, 16) && !ok.err &&
           plist.find("<string>8.8.8.8</string><string>8.8.4.4</string>") != std::string::npos);
+    // Only the route policy changes. The Android DNS servers stay in place.
+    auto change_dns = [&](uint32_t flags, const char* expected, const char* absent) {
+      uint32_t gen = 0;
+      if (!publish_route(true, 0x0a000001, flags) || !consume(first, true, &gen) ||
+          !consume(first, true) || !consume(second, true) || gen <= next_gen) return false;
+      next_gen = gen;
+      plist.clear();
+      return !copy_agent(first, dns_uuid, 2048, nullptr, &plist).err &&
+             plist.find(expected) != std::string::npos && plist.find(absent) == std::string::npos;
+    };
+    check("NECP route can select the local DNS bridge with the same source and servers",
+          change_dns(1 | trap::NetworkRoute::kDnsBridgeOnly, "127.0.0.1", "8.8.8.8"));
+    check("NECP disabling the bridge restores the published servers",
+          change_dns(1, "8.8.8.8", "127.0.0.1"));
     unlink(dns_file.c_str());
     trap::necp_route_tick();
     check("NECP clearing network-dns drains update",
@@ -3502,6 +3516,26 @@ int main() {
     check("dns4 filters IPv6/loopback and deduplicates IPv4",
           dr.err == 0 && *P<uint64_t>(kLen) == 8 &&
           *P<uint32_t>(kData) == want1.s_addr && *P<uint32_t>(kData + 4) == want2.s_addr);
+
+    // A bridge-only record applies just to its source, even on handover.
+    if (FILE* f = fopen(v4_file.c_str(), "wb")) {
+      uint32_t records[][4] = {
+          {htonl(0x0a000003u), 0, 0, htonl(0x07a7u)},
+          {active_src, 0, 0, htonl(0x0827u)},
+      };
+      fwrite(records, sizeof records, 1, f);
+      fclose(f);
+    }
+    route_addr = htonl(0x0a000003u);
+    *P<uint64_t>(kLen) = 16;
+    dr = trap::dns4(args);
+    check("dns4 bridge-only Wi-Fi hides direct servers without changing transport",
+          dr.err == 0 && *P<uint64_t>(kLen) == 0 && trap::network_route().functional_type() == 3);
+    route_addr = active_src;
+    *P<uint64_t>(kLen) = 16;
+    dr = trap::dns4(args);
+    check("dns4 still publishes the original servers for an unmarked source",
+          dr.err == 0 && *P<uint64_t>(kLen) == 8 && *P<uint32_t>(kData) == want1.s_addr);
 
     // Handover before NetworkLink runs: active source switched to a new IPv4 not in
     // network-v4, so the previous network's DNS must not be served.

@@ -250,7 +250,7 @@ push_host_tests() {
 
 export ANDROID_SERIAL="${ANDROID_SERIAL:-emulator-5554}"
 SDK="${ANDROID_HOME:-$HOME/dev/env/android-sdk}"
-NDK="${ANDROID_NDK:-$SDK/ndk/29.0.14206865}"
+NDK="${ANDROID_NDK:-$SDK/ndk/30.0.16248370}"
 CXX="$(ls -d "$NDK"/toolchains/llvm/prebuilt/*/bin 2>/dev/null | head -1)/clang++"
 TARGET="${IDROID_TARGET:-shell}"
 case "$TARGET" in
@@ -404,6 +404,7 @@ if [ -x "$CXX" ]; then
   link_test videosurfacetest tests/host/videosurfacetest.cpp kernel/bsd.cpp "$OBJ/log.o"
   link_test plainformtest  tests/host/plainformtest.cpp
   link_test isacompattest  -Wl,--wrap=getauxval tests/host/isacompattest.cpp kernel/isa_compat.cpp kernel/entry.S kernel/pacga.cpp
+  link_test lsetest        tests/host/lsetest.cpp  # run by hand, with the loops of a cache
   link_test rcpc2test      -Wl,--wrap=getauxval tests/host/rcpc2test.cpp kernel/isa_compat.cpp kernel/entry.S kernel/pacga.cpp
   link_test panelreadtest  tests/host/panelreadtest.cpp
   link_test panelclientstest tests/host/panelclientstest.cpp

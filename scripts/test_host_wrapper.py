@@ -262,7 +262,7 @@ class HostWrapperTest(unittest.TestCase):
         root, log_path = self.make_workspace()
         home = root / "home"
         sdk = root / "Android SDK"
-        pinned = Path("ndk/29.0.14206865")
+        pinned = Path("ndk/30.0.16248370")
         default = home / "dev/env/android-sdk" / pinned
         override = root / "custom NDK"
         bin_dir = Path("toolchains/llvm/prebuilt/test/bin")

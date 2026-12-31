@@ -162,10 +162,14 @@ enum Op : uint32_t {
   // linear RGB when the display backend defers colour to the GPU layer (kDisplayDefersColor).
   // Older hosts return kIOReturnUnsupported. Of no client.
   kDisplayColor = 24,
+  // Queries the GPU host's probed linear render-target plane layout (out[0..3]:
+  // alignment, size_alignment, rt_tile_bytes, rt_header_bytes). Older hosts return
+  // kIOReturnUnsupported. Of no client.
+  kSurfacePlaneLayout = 25,
   // Sets the host display's buffer size to in[0] x in[1] pixels (e.g. when a dual-panel device
   // switches between its outer and inner panels). No-op when the display is already that size.
   // Of no client.
-  kDisplayMode = 25,
+  kDisplayMode = 26,
 };
 inline constexpr uint64_t kOpenOneWay = 1u;
 inline constexpr uint64_t kOpenShmRpc = 2u;

@@ -10,7 +10,6 @@
 #include <stdint.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
-#include <sys/time.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -149,9 +148,6 @@ static CFFileDescriptorRef watch(int fd, CFFileDescriptorCallBack callback) {
 enum { kTextLimit = 65534 };
 
 static void clipboard(int fd, bool get) {
-  struct timeval timeout = {.tv_sec = 1};
-  if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) ||
-      setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout))) return;
   uint8_t data[kTextLimit + 2];
   unsigned n = 0;
   // Keep the pasteboard alive between copies. Creating and releasing the
@@ -191,12 +187,8 @@ static void clipboard(int fd, bool get) {
   data[0] = n >> 8;
   data[1] = n & 255;
   unsigned size = get && n <= kTextLimit ? n + 2 : 2;
-  for (unsigned sent = 0; sent < size;) {
-    ssize_t written = write(fd, data + sent, size - sent);
-    if (written < 0 && errno == EINTR) continue;
-    if (written <= 0) break;
-    sent += (unsigned)written;
-  }
+  int64_t send_deadline_us = mac_input_deadline_us(1000);
+  if (send_deadline_us >= 0) (void)mac_input_send_all(fd, data, size, send_deadline_us);
 }
 
 // Return the on-screen menu bar height as a fraction of the main display

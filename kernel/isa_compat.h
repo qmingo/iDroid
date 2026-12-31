@@ -2,6 +2,7 @@
 
 #pragma once
 
+#include <signal.h>
 #include <sys/ucontext.h>
 
 #include <cstdint>
@@ -17,7 +18,9 @@ const uint64_t* generic_key();
 void set_pacga_stubs(bool on);
 void set_soft_pacga(bool on);
 bool pacga_stubs();
-bool emulate(ucontext_t* uc);
+// Does the instruction that trapped in software. When its access to memory is what fails, fault
+// says how, as the processor's own would have (si_signo 0 otherwise).
+bool emulate(ucontext_t* uc, siginfo_t* fault);
 // Whether the firmware's code is arm64e_x1's (an iPhone Duo's): its Armv9.5 instructions get their
 // plain forms as their pages first trap, or are done in software. Set where the shared cache is
 // mapped, from its main file's name.

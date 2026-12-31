@@ -10,6 +10,7 @@
 #include <unistd.h>
 
 #include "base.h"
+#include "encoder_io.h"
 #ifdef IDROID_FTVC_ENCODER
 // The CarPlay ftvc path is built into H264H7.videoencoder alongside the
 // AirPlay HEVC path. It uses the mode 8 AVC wire format and registers only
@@ -65,17 +66,10 @@ struct Encoder {
 #endif
 };
 
+enum { kEncoderIoTimeoutMs = 2000 };
+
 static bool transfer(int fd, void *bytes, size_t count, bool sendFrame) {
-  uint8_t *p = bytes;
-  while (count) {
-    // ikernel suppresses SIGPIPE on send when the Android codec disconnects.
-    ssize_t n = sendFrame ? send(fd, p, count, 0) : read(fd, p, count);
-    if (n < 0 && errno == EINTR) continue;
-    if (n <= 0) return false;
-    p += n;
-    count -= n;
-  }
-  return true;
+  return encoder_io_transfer(fd, bytes, count, sendFrame, kEncoderIoTimeoutMs);
 }
 
 // Replies carry no frame identifiers. After a partial transfer the next reply
@@ -144,11 +138,10 @@ static bool configure(struct Encoder *e) {
     return false;
   }
   e->socket = fd;
-  struct timeval timeout = {2, 0};
   int one = 1;
   setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
-  setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
-  setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+  int fl = fcntl(fd, F_GETFL, 0);
+  if (fl < 0 || fcntl(fd, F_SETFL, fl | O_NONBLOCK) != 0) return false;
   uint32_t words[] = {htonl(e->width), htonl(e->height)};
   if (!transfer(fd, words, sizeof(words), true) || !transfer(fd, words, sizeof(words), false))
     return false;
@@ -170,11 +163,10 @@ static bool connectCodec(struct Encoder *e) {
   int fd = open(e->screen ? "/dev/idroid-screen-encoder" : "/dev/idroid-camera-encoder", O_RDWR | O_CLOEXEC);
   if (fd < 0) return false;
   e->socket = fd;
-  struct timeval timeout = {2, 0};
   int one = 1;
   setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
-  setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
-  setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+  int fl = fcntl(fd, F_GETFL, 0);
+  if (fl < 0 || fcntl(fd, F_SETFL, fl | O_NONBLOCK) != 0) return false;
   // The app says at once whether the phone has a hardware HEVC encoder.
   uint32_t ready;
   return !e->screen || transfer(fd, &ready, sizeof(ready), false);

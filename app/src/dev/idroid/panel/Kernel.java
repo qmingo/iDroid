@@ -159,7 +159,9 @@ final class Kernel {
         gpuRequired = false;
         visionPrepFailed = false;
         ExitReport.finish();
-        NetworkLink.start(c, home(c));
+        File networkHome = booted.home(c);
+        NetworkLink.start(c, networkHome, booted.ios()
+                && new File(networkHome, "network-dns-bridge-only").isFile());
         AndroidFolder.start(c, Device.current(c));
         if (runsWithoutHandle(c)) {
             Device current = Device.current(c);

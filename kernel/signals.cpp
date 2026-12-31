@@ -2333,6 +2333,12 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx, int fr
     return;
   }
   proc::stay_if_ending();  // (nor does a fault of such a thread count)
+  siginfo_t access;
+  if (sig == SIGILL && si->si_code == ILL_ILLOPC) {
+    access = {};
+    if (isa_compat::emulate(uc, &access)) return;
+    if (access.si_signo) sig = access.si_signo, si = &access;  // its memory operand is what is wrong
+  }
   switch (sig) {
     case SIGSYS: {
       ThreadHost* th = current_thread();
@@ -2347,7 +2353,6 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx, int fr
       return;
     }
     case SIGILL:
-      if (si->si_code == ILL_ILLOPC && isa_compat::emulate(uc)) return;
       if (emulate_sysreg(uc)) return;
       if (deliver_guest_fault(sig, si, uc)) return;
       crash_report(sig, si, uc, "illegal instruction");
