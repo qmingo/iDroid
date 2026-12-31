@@ -385,9 +385,21 @@ static NSInteger hookedClassicModeFromSupportedTypes(id self, SEL _cmd) {
 }
 
 static BOOL hookedAppSupportsVerticalBars(id self, SEL _cmd) {
-  BOOL r = gOrigAppSupportsVerticalBars
+  BOOL orig = gOrigAppSupportsVerticalBars
       ? ((BOOL (*)(id, SEL))gOrigAppSupportsVerticalBars)(self, _cmd)
       : NO;
+  BOOL r = orig;
+  // On shorter unfolded foldables (e.g. Fold6 2007x2334 = 669x778 pt), enable Duo's
+  // vertical side-rail bars for non-classic apps (System Settings, App Store, Bilibili, etc.)
+  // so UIKit receives systemProvidesVerticalBars=YES and barPosition=trailing (3) in landscape.
+  if (!r && innerIsShorterThanNative(NULL, NULL)) {
+    SEL isClassicSel = sel_registerName("isClassic");
+    BOOL classic = ([self respondsToSelector:isClassicSel] &&
+                    ((BOOL (*)(id, SEL))objc_msgSend)(self, isClassicSel));
+    if (!classic) {
+      r = YES;
+    }
+  }
   static NSMutableSet<NSString *> *logged = nil;
   if (!logged) logged = [NSMutableSet set];
   NSString *bid = @"?";
@@ -396,10 +408,10 @@ static BOOL hookedAppSupportsVerticalBars(id self, SEL _cmd) {
     id b = ((id (*)(id, SEL))objc_msgSend)(self, bidSel);
     if ([b isKindOfClass:[NSString class]]) bid = (NSString *)b;
   }
-  NSString *key = [NSString stringWithFormat:@"%@:%d", bid, (int)r];
+  NSString *key = [NSString stringWithFormat:@"%@:%d->%d", bid, (int)orig, (int)r];
   if (![logged containsObject:key]) {
     [logged addObject:key];
-    duoLog([NSString stringWithFormat:@"  -> [vbar] app=%@ supportsVerticalBars=%d", bid, (int)r]);
+    duoLog([NSString stringWithFormat:@"  -> [vbar] app=%@ supportsVerticalBars=%d -> %d", bid, (int)orig, (int)r]);
   }
   return r;
 }
