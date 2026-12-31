@@ -8714,10 +8714,10 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         // 10 = SleepDisplay(). ATVSystemState (SSDisplay) wakes the virtual HDMI link
         // through selector 9 before PineBoard closes its wake-complete latch.
         if (selector == 6 || selector == 9 || selector == 10) {
-          if (selector == 9) g_panel_on->store(true, std::memory_order_release);
-          else if (selector == 10) g_panel_on->store(false, std::memory_order_release);
+          if (selector == 9) g_displays->on[0].store(true, std::memory_order_release);
+          else if (selector == 10) g_displays->on[0].store(false, std::memory_order_release);
           else if (!scalars.empty())
-            g_panel_on->store(scalars[0] != 0, std::memory_order_release);
+            g_displays->on[0].store(scalars[0] != 0, std::memory_order_release);
         } else {
           out.ret = kIOReturnUnsupported;
           return true;
