@@ -140,7 +140,7 @@ jobs:
           if-no-files-found: error
 
   duofit:
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
@@ -148,7 +148,7 @@ jobs:
         id: duofit-cache
         with:
           path: build/duofit
-          key: duofit-macos-${{ hashFiles('guest/duofit/**') }}
+          key: duofit-macos15intel-${{ hashFiles('guest/duofit/**') }}
       - name: Build idroid-duo-layout.dylib
         if: steps.duofit-cache.outputs.cache-hit != 'true'
         run: |
