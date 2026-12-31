@@ -90,6 +90,7 @@ static IMP gOrigGridInfoForClassOrient = NULL;
 static IMP gOrigGridInfoForClass = NULL;
 static IMP gOrigRootLayoutSubviews = NULL;
 static IMP gOrigFolderScrollDidScroll = NULL;
+static IMP gOrigIconScrollSetContentOffset = NULL;
 static IMP gOrigDockListLayoutSubviews = NULL;
 static IMP gOrigLibSearchLayout = NULL;
 static IMP gOrigSearchBarSetFrame = NULL;
@@ -550,6 +551,40 @@ static void hookedLibSearchViewDidLayoutSubviews(id self, SEL _cmd) {
   }
 }
 
+static void hookedIconScrollSetContentOffset(id self, SEL _cmd, CGPoint offset) {
+  UIScrollView *sv = (UIScrollView *)self;
+  UIWindow *win = sv.window;
+  if (win && win.bounds.size.width > win.bounds.size.height && win.bounds.size.width >= 700.0 &&
+      innerIsShorterThanNative(NULL, NULL)) {
+    if (objc_getAssociatedObject(sv, kScrollMaskKey)) {
+      CGFloat maxX = sv.contentSize.width - sv.bounds.size.width;
+      CGFloat curX = sv.contentOffset.x;
+      if (maxX > 100.0 && fabs(curX - maxX) < 4.0 &&
+          !sv.tracking && !sv.dragging &&
+          offset.x < maxX - 10.0 && offset.x > maxX - 260.0) {
+        static int loggedJump = 0;
+        if (loggedJump < 5) {
+          loggedJump++;
+          duoLog([NSString stringWithFormat:@"  -> blocked rootScroll X jump %.1f -> %.1f (maxX=%.1f)",
+              curX, offset.x, maxX]);
+        }
+        offset.x = curX;
+      }
+    } else if (!sv.pagingEnabled && sv.bounds.size.height > 200.0 && fabs(offset.x) > 0.5) {
+      static int loggedVert = 0;
+      if (loggedVert < 5) {
+        loggedVert++;
+        duoLog([NSString stringWithFormat:@"  -> clamped vertScroll %@ X %.1f -> 0 (w=%.1f cw=%.1f)",
+            NSStringFromClass([sv class]), offset.x, sv.bounds.size.width, sv.contentSize.width]);
+      }
+      offset.x = 0.0;
+    }
+  }
+  if (gOrigIconScrollSetContentOffset) {
+    ((void (*)(id, SEL, CGPoint))gOrigIconScrollSetContentOffset)(self, _cmd, offset);
+  }
+}
+
 static void hookedFolderScrollViewDidScroll(id self, SEL _cmd, id scrollView) {
   if (gOrigFolderScrollDidScroll) {
     ((void (*)(id, SEL, id))gOrigFolderScrollDidScroll)(self, _cmd, scrollView);
@@ -644,6 +679,9 @@ static void compactDockListFrame(id rootFolderView, CGSize rootSize) {
           NSStringFromClass([bg class]), bg.bounds.size.width, bg.bounds.size.height, targetR]);
     }
   }
+
+  // If SpringBoard hid/faded the dock pill (e.g. App Library A-Z search list), do not pull icons back.
+  if (bg && (bg.hidden || bg.alpha < 0.05)) return;
 
   // Use the visible pill dimensions (68x272pt) centered on bg's live position in dlv.superview,
   // so the 4 icons stay tightly inside the 272pt pill AND slide together with dockBg on App Library.
@@ -982,6 +1020,8 @@ __attribute__((constructor)) static void installDuoLayout(void) {
       "layoutSubviews", (IMP)hookedRootLayoutSubviews, &gOrigRootLayoutSubviews, NULL);
   hookMethodSafe(objc_lookUpClass("SBFolderView"),
       "scrollViewDidScroll:", (IMP)hookedFolderScrollViewDidScroll, &gOrigFolderScrollDidScroll, NULL);
+  hookMethodSafe(objc_lookUpClass("SBIconScrollView"),
+      "setContentOffset:", (IMP)hookedIconScrollSetContentOffset, &gOrigIconScrollSetContentOffset, NULL);
   hookMethodSafe(objc_lookUpClass("SBDockIconListView"),
       "layoutSubviews", (IMP)hookedDockListLayoutSubviews, &gOrigDockListLayoutSubviews, NULL);
   hookMethodSafe(objc_lookUpClass("SBHLibrarySearchController"),
