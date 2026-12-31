@@ -365,6 +365,11 @@ final class Kernel {
             return State.FAILED;
         }
         cmd.addAll(gpu);
+        if (device.iphone()) {
+            // Leave safe mode, custom programs and developer CPU placement alone.
+            if (!safe && program.isEmpty() && !customArgs && panelPrefs.getBoolean(HOME_CORES, false))
+                cmd.add("--home-cores");
+        }
         if (device == Device.PHONE) {
             // The picture drawn on the CPU (or on a small-floor/adapter fallback under Auto
             // quality) is the lighter one (Gpu.start passed the same mode to gpu-host). Use the
@@ -380,9 +385,6 @@ final class Kernel {
                     prefs.edit().putInt("boot-scale", scale).commit();
                 else Log.w(TAG, "could not refresh MobileGestalt scale");
             }
-            // Leave safe mode, custom programs and developer CPU placement alone.
-            if (!safe && program.isEmpty() && !customArgs && panelPrefs.getBoolean(HOME_CORES, false))
-                cmd.add("--home-cores");
             if (display != null && !PhoneDisplay.overrides(extra)) {
                 cmd.add("--phone-display");
                 cmd.add(display.spec());

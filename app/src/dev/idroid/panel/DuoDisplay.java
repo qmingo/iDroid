@@ -66,6 +66,13 @@ final class DuoDisplay {
             }
         }
         if (!(fw > 0f) || !(fh > 0f)) {
+            float[] probed = probePanelInches(c, false);
+            if (probed != null) {
+                fw = probed[0];
+                fh = probed[1];
+            }
+        }
+        if (!(fw > 0f) || !(fh > 0f)) {
             android.content.SharedPreferences prefs = c.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
             fw = prefs.getFloat(FOLDED_WIDTH, 0f);
             fh = prefs.getFloat(FOLDED_HEIGHT, 0f);
@@ -95,6 +102,13 @@ final class DuoDisplay {
             if (in != null) {
                 uw = in[0];
                 uh = in[1];
+            }
+        }
+        if (!(uw > 0f) || !(uh > 0f)) {
+            float[] probed = probePanelInches(c, true);
+            if (probed != null) {
+                uw = probed[0];
+                uh = probed[1];
             }
         }
         if (!(uw > 0f) || !(uh > 0f)) {
@@ -140,8 +154,10 @@ final class DuoDisplay {
      * from the unfolded one's shape).
      */
     static int pictureTurns(Context c, int screenTurns) {
-        boolean unfolded = onUnfoldedScreen(c);
         float[] in = naturalInches(c);
+        boolean unfolded = in != null
+                ? DuoTurns.unfoldedScreen(Math.round(Math.min(in[0], in[1]) * 160f), 160f, 160)
+                : onUnfoldedScreen(c);
         android.content.SharedPreferences prefs = c.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
         if (in != null) {  // written where it changed only: this runs at every layout
             if (unfolded && (prefs.getFloat(UNFOLDED_WIDTH, 0f) != in[0]
@@ -166,6 +182,41 @@ final class DuoDisplay {
 
     private static final String UNFOLDED_WIDTH = "unfolded-width", UNFOLDED_HEIGHT = "unfolded-height",
             FOLDED_LONG = "folded-long", FOLDED_WIDTH = "folded-width", FOLDED_HEIGHT = "folded-height";
+
+    /**
+     * Probes all physical displays (including the currently disabled cover/inner panel on a
+     * foldable) so both outerSize() and innerSize() resolve accurately on cold boot from either
+     * screen, without waiting for the other screen to be opened once first.
+     */
+    private static float[] probePanelInches(Context c, boolean wantUnfolded) {
+        DisplayManager dm = c.getSystemService(DisplayManager.class);
+        if (dm == null) return null;
+        Display[] displays;
+        try {
+            displays = dm.getDisplays("android.hardware.display.category.ALL_INCLUDING_DISABLED");
+        } catch (RuntimeException e) {
+            displays = dm.getDisplays();
+        }
+        if (displays == null) return null;
+        int stableDensity = DisplayMetrics.DENSITY_DEVICE_STABLE;
+        for (Display d : displays) {
+            if (d == null) continue;
+            Display.Mode mode = d.getMode();
+            if (mode == null || mode.getPhysicalWidth() <= 0 || mode.getPhysicalHeight() <= 0) continue;
+            DisplayMetrics m = new DisplayMetrics();
+            d.getRealMetrics(m);
+            float dpi = (m.xdpi + m.ydpi) / 2f;
+            int density = stableDensity > 0 ? stableDensity : m.densityDpi;
+            int shorter = Math.min(mode.getPhysicalWidth(), mode.getPhysicalHeight());
+            boolean isUnfolded = DuoTurns.unfoldedScreen(shorter, dpi, density);
+            if (isUnfolded != wantUnfolded) continue;
+            float div = dpi > 0f ? dpi : density;
+            if (div > 0f) {
+                return new float[] {mode.getPhysicalWidth() / div, mode.getPhysicalHeight() / div};
+            }
+        }
+        return null;
+    }
 
     /** The screen in use's sides its own way up, in inches; null where not known. */
     private static float[] naturalInches(Context c) {

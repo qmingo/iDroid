@@ -1570,6 +1570,7 @@ public class MainActivity extends Activity {
         if (motionLink != null) motionLink.refreshDisplay(this);
         syncGuestDisplay();
         followDuoFold();
+        volumeHandler.postDelayed(this::followDuoFold, 300);
         if (panel != null) panel.windowModeChanged();
         if (newConfig.densityDpi != lastDensityDpi) {
             lastDensityDpi = newConfig.densityDpi;
@@ -2151,6 +2152,7 @@ public class MainActivity extends Activity {
         OrientationLockSync lock = orientationLock;
         if (lock != null) link.onPress(lock::onUserPress);
         panel.setLink(link);
+        followDuoFold();
     }
 
     /**
