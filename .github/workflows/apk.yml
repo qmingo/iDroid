@@ -57,6 +57,8 @@ jobs:
     outputs:
       key: ${{ steps.key.outputs.key }}
       hit: ${{ steps.kept.outputs.cache-hit }}
+      duofit_key: ${{ steps.duofit_key.outputs.key }}
+      duofit_hit: ${{ steps.duofit_kept.outputs.cache-hit }}
     steps:
       - uses: actions/checkout@v7
       # git's own list of those files (path, mode, content), so that a renamed source is another
@@ -78,6 +80,14 @@ jobs:
         with:
           path: build/ios
           key: ${{ steps.key.outputs.key }}
+          lookup-only: true
+      - id: duofit_key
+        run: echo "key=duofit-macos15intel-${{ hashFiles('guest/duofit/**') }}" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v6
+        id: duofit_kept
+        with:
+          path: build/duofit
+          key: ${{ steps.duofit_key.outputs.key }}
           lookup-only: true
 
   ios:
@@ -140,17 +150,13 @@ jobs:
           if-no-files-found: error
 
   duofit:
+    needs: ios-kept
+    if: needs.ios-kept.outputs.duofit_hit != 'true'
     runs-on: macos-15-intel
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/cache@v6
-        id: duofit-cache
-        with:
-          path: build/duofit
-          key: duofit-macos15intel-${{ hashFiles('guest/duofit/**') }}
       - name: Build idroid-duo-layout.dylib
-        if: steps.duofit-cache.outputs.cache-hit != 'true'
         run: |
           mkdir -p build/duofit
           xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=17.0 -Os -fobjc-arc -Wall -Werror \
@@ -168,11 +174,11 @@ jobs:
 
   build:
     needs: [ios-kept, ios, duofit]
-    # ios skipped is the kept parts found; without this a skipped need skips this.
+    # ios/duofit skipped is the kept parts found; without this a skipped need skips this.
     if: >-
       !cancelled() && needs.ios-kept.result == 'success'
       && (needs.ios.result == 'success' || needs.ios.result == 'skipped')
-      && needs.duofit.result == 'success'
+      && (needs.duofit.result == 'success' || needs.duofit.result == 'skipped')
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     outputs:
@@ -299,12 +305,23 @@ jobs:
           tar -xf build/ios/ios.tar -C build
           tar -tf build/ios/ios.tar | cut -d/ -f1-3 | sort -u
 
+      - uses: actions/cache/restore@v6
+        id: duofit-kept
+        with:
+          path: build/duofit
+          key: ${{ needs.ios-kept.outputs.duofit_key }}
       - uses: actions/download-artifact@v8
+        if: steps.duofit-kept.outputs.cache-hit != 'true'
         with:
           name: duofit
-          path: build/guest-installer
-      - name: Ensure idroid-duo-layout.dylib mode
-        run: chmod +x build/guest-installer/idroid-duo-layout.dylib && ls -la build/guest-installer/idroid-duo-layout.dylib
+          path: build/duofit
+      - uses: actions/cache/save@v6
+        if: steps.duofit-kept.outputs.cache-hit != 'true'
+        with:
+          path: build/duofit
+          key: ${{ needs.ios-kept.outputs.duofit_key }}
+      - name: Overlay idroid-duo-layout.dylib
+        run: cp build/duofit/idroid-duo-layout.dylib build/guest-installer/idroid-duo-layout.dylib && chmod +x build/guest-installer/idroid-duo-layout.dylib && ls -la build/guest-installer/idroid-duo-layout.dylib
 
       - name: GPU library
         if: steps.gpu-dist.outputs.cache-hit != 'true'
