@@ -474,14 +474,22 @@ static BOOL viewHasFirstResponder(UIView *v) {
 static void hookedSearchBarSetCenter(id self, SEL _cmd, CGPoint c) {
   UIView *tf = (UIView *)self;
   UIWindow *win = tf.window;
-  if (!gLibSearchActive && !viewHasFirstResponder(tf) &&
-      win && win.bounds.size.width > win.bounds.size.height && win.bounds.size.width >= 700.0 &&
+  if (win && win.bounds.size.width > win.bounds.size.height && win.bounds.size.width >= 700.0 &&
       innerIsShorterThanNative(NULL, NULL) && tf.superview) {
-    CGFloat targetW = targetSearchBarWidth();
-    CGFloat shift = (334.0 - targetW) * 0.5;
-    CGFloat supMid = tf.superview.bounds.size.width * 0.5;
-    if (shift > 5.0 && c.x < supMid + shift * 0.5) {
-      c.x += shift;
+    if (!gLibSearchActive && !viewHasFirstResponder(tf)) {
+      CGFloat targetW = targetSearchBarWidth();
+      CGFloat shift = (334.0 - targetW) * 0.5;
+      CGFloat supMid = tf.superview.bounds.size.width * 0.5;
+      if (shift > 5.0 && c.x < supMid + shift * 0.5) {
+        c.x += shift;
+      }
+    } else {
+      // Active A-Z search: align leading edge (299.3 -> 347.0pt) with A-Z icons while keeping
+      // trailing edge fixed at 573.5pt next to the "X" cancel button (center 436.4 -> 460.25pt).
+      CGPoint cInWin = [win convertPoint:c fromView:tf.superview];
+      if (cInWin.x > 380.0 && cInWin.x < 450.0) {
+        c.x += 23.85;
+      }
     }
   }
   if (gOrigSearchBarSetCenter) {
@@ -492,18 +500,24 @@ static void hookedSearchBarSetCenter(id self, SEL _cmd, CGPoint c) {
 static void hookedSearchBarSetBounds(id self, SEL _cmd, CGRect b) {
   UIView *tf = (UIView *)self;
   UIWindow *win = tf.window;
-  if (!gLibSearchActive && !viewHasFirstResponder(tf) &&
-      win && win.bounds.size.width > win.bounds.size.height && win.bounds.size.width >= 700.0 &&
-      innerIsShorterThanNative(NULL, NULL)) {
-    CGFloat targetW = targetSearchBarWidth();
-    if (b.size.width > targetW + 10.0 && b.size.height < 80.0) {
-      static BOOL loggedSB = NO;
-      if (!loggedSB) {
-        loggedSB = YES;
-        duoLog([NSString stringWithFormat:@"  -> SBHSearchTextField setBounds %.1fx%.1f -> %.1fx%.1f",
-            b.size.width, b.size.height, targetW, b.size.height]);
+  if (win && win.bounds.size.width > win.bounds.size.height && win.bounds.size.width >= 700.0 &&
+      innerIsShorterThanNative(NULL, NULL) && b.size.height < 80.0) {
+    if (!gLibSearchActive && !viewHasFirstResponder(tf)) {
+      CGFloat targetW = targetSearchBarWidth();
+      if (b.size.width > targetW + 10.0) {
+        static BOOL loggedSB = NO;
+        if (!loggedSB) {
+          loggedSB = YES;
+          duoLog([NSString stringWithFormat:@"  -> SBHSearchTextField setBounds %.1fx%.1f -> %.1fx%.1f",
+              b.size.width, b.size.height, targetW, b.size.height]);
+        }
+        b.size.width = targetW;
       }
-      b.size.width = targetW;
+    } else {
+      CGFloat activeW = 226.5;
+      if (b.size.width > activeW + 10.0 && b.size.width < 320.0) {
+        b.size.width = activeW;
+      }
     }
   }
   if (gOrigSearchBarSetBounds) {
@@ -514,13 +528,20 @@ static void hookedSearchBarSetBounds(id self, SEL _cmd, CGRect b) {
 static void hookedSearchBarSetFrame(id self, SEL _cmd, CGRect f) {
   UIView *tf = (UIView *)self;
   UIWindow *win = tf.window;
-  if (!gLibSearchActive && !viewHasFirstResponder(tf) &&
-      win && win.bounds.size.width > win.bounds.size.height && win.bounds.size.width >= 700.0 &&
-      innerIsShorterThanNative(NULL, NULL)) {
-    CGFloat targetW = targetSearchBarWidth();
-    if (f.size.width > targetW + 10.0 && f.size.height < 80.0) {
-      CGFloat dx = f.size.width - targetW;
-      f = CGRectMake(f.origin.x + dx, f.origin.y, targetW, f.size.height);
+  if (win && win.bounds.size.width > win.bounds.size.height && win.bounds.size.width >= 700.0 &&
+      innerIsShorterThanNative(NULL, NULL) && f.size.height < 80.0) {
+    if (!gLibSearchActive && !viewHasFirstResponder(tf)) {
+      CGFloat targetW = targetSearchBarWidth();
+      if (f.size.width > targetW + 10.0) {
+        CGFloat dx = f.size.width - targetW;
+        f = CGRectMake(f.origin.x + dx, f.origin.y, targetW, f.size.height);
+      }
+    } else {
+      CGFloat activeW = 226.5;
+      if (f.size.width > activeW + 10.0 && f.size.width < 320.0) {
+        CGFloat dx = f.size.width - activeW;
+        f = CGRectMake(f.origin.x + dx, f.origin.y, activeW, f.size.height);
+      }
     }
   }
   if (gOrigSearchBarSetFrame) {
