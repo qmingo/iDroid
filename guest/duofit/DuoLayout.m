@@ -295,10 +295,10 @@ static void syncScrollMask(UIScrollView *sv, CGFloat fallbackWidth) {
   if (maxX > 100.0) {
     CGFloat distToEnd = maxX - sb.origin.x;
     CGFloat fadeSpan = screenW * 0.45;
-    if (distToEnd <= 20.0) {
+    if (distToEnd <= 40.0) {
       clip = 0.0;
     } else if (distToEnd < fadeSpan) {
-      clip = clip * ((distToEnd - 20.0) / (fadeSpan - 20.0));
+      clip = clip * ((distToEnd - 40.0) / (fadeSpan - 40.0));
     }
   }
   CGFloat visW = screenW - clip;
@@ -606,12 +606,11 @@ static void expandWindowBackdrops(UIView *root, UIWindow *win, CGSize winSize, i
       if (isBackdrop && ![sub isKindOfClass:[UIScrollView class]] &&
           inWin.size.height >= winSize.height - 20.0 &&
           inWin.size.width >= winSize.width - 140.0 &&
-          rightEdge >= winSize.width - 140.0 && rightEdge < winSize.width - 2.0) {
-        CGFloat deficit = winSize.width - rightEdge;
-        CGRect f = sub.frame;
-        if (fabs(sub.transform.b) < 0.01 && fabs(sub.transform.c) < 0.01) {
-          sub.frame = CGRectMake(f.origin.x, f.origin.y, f.size.width + deficit, f.size.height);
-        }
+          rightEdge >= winSize.width - 140.0 && rightEdge < winSize.width + 10.0) {
+        CGFloat deficit = (winSize.width + 20.0) - rightEdge;
+        CGRect b = sub.bounds;
+        sub.bounds = CGRectMake(b.origin.x, b.origin.y, b.size.width + deficit, b.size.height);
+        sub.center = CGPointMake(sub.center.x + deficit * 0.5, sub.center.y);
       }
     }
     expandWindowBackdrops(sub, win, winSize, depth + 1, shouldLog);
@@ -626,8 +625,8 @@ static void syncAppLibraryDockAndBackdrop(id folderView, UIScrollView *sv) {
   CGFloat distToEnd = maxX - sv.bounds.origin.x;
   CGFloat fadeSpan = win.bounds.size.width * 0.45;
   CGFloat progress = 0.0;
-  if (distToEnd <= 20.0) progress = 1.0;
-  else if (distToEnd < fadeSpan) progress = 1.0 - (distToEnd - 20.0) / (fadeSpan - 20.0);
+  if (distToEnd <= 40.0) progress = 1.0;
+  else if (distToEnd < fadeSpan) progress = 1.0 - (distToEnd - 40.0) / (fadeSpan - 40.0);
 
   static BOOL gDimmedDock = NO;
   SEL dvSel = sel_registerName("dockView");
