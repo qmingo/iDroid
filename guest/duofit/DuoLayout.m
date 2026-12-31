@@ -93,6 +93,7 @@ static IMP gOrigFolderScrollDidScroll = NULL;
 static IMP gOrigIconScrollSetContentOffset = NULL;
 static IMP gOrigDockViewLayoutSubviews = NULL;
 static IMP gOrigDockListLayoutSubviews = NULL;
+static IMP gOrigBackdropLayoutSubviews = NULL;
 static IMP gOrigLibSearchLayout = NULL;
 static IMP gOrigSearchBarSetFrame = NULL;
 static IMP gOrigSearchBarSetBounds = NULL;
@@ -703,6 +704,31 @@ static NSUInteger arrangeDockIconsInView(UIView *dlv) {
   return n;
 }
 
+static void hookedBackdropLayoutSubviews(id self, SEL _cmd) {
+  if (gOrigBackdropLayoutSubviews) {
+    ((void (*)(id, SEL))gOrigBackdropLayoutSubviews)(self, _cmd);
+  }
+  UIView *v = (UIView *)self;
+  UIWindow *win = v.window;
+  if (!win || win.bounds.size.width <= win.bounds.size.height || win.bounds.size.width < 700.0) return;
+  if (!innerIsShorterThanNative(NULL, NULL)) return;
+  CGRect inWin = [win convertRect:v.bounds fromView:v];
+  CGFloat rightEdge = CGRectGetMaxX(inWin);
+  CGFloat winW = win.bounds.size.width;
+  if (inWin.size.height >= win.bounds.size.height - 20.0 &&
+      rightEdge >= winW - 140.0 && rightEdge < winW - 1.0) {
+    CGFloat deficit = (winW + 24.0) - rightEdge;
+    CGRect b = v.bounds;
+    v.bounds = CGRectMake(b.origin.x, b.origin.y, b.size.width + deficit, b.size.height);
+    v.center = CGPointMake(v.center.x + deficit * 0.5, v.center.y);
+    for (UIView *sub in v.subviews) {
+      if (sub.bounds.size.height >= b.size.height - 10.0) {
+        sub.frame = v.bounds;
+      }
+    }
+  }
+}
+
 static void hookedDockViewLayoutSubviews(id self, SEL _cmd) {
   if (gOrigDockViewLayoutSubviews) {
     ((void (*)(id, SEL))gOrigDockViewLayoutSubviews)(self, _cmd);
@@ -811,8 +837,8 @@ static void compactDockListFrame(id rootFolderView, CGSize rootSize) {
   // If SpringBoard hid/faded the dock pill (e.g. App Library A-Z search list), do not pull icons back.
   if (bg && (bg.hidden || bg.alpha < 0.05)) return;
 
-  // Use the visible pill dimensions (68x272pt) centered on bg's live position in dlv.superview,
-  // so the 4 icons stay tightly inside the 272pt pill AND slide together with dockBg on App Library.
+  // Use the exact visible pill frame in root coordinates (68x272pt, respecting asymmetric
+  // dockBgLeft=152 vs dockBgRight=245) so all 4 icons sit centered inside the pill immediately.
   CGFloat pillX = rootSize.width - (CGFloat)gConf.dockWidth + (CGFloat)gConf.dockBgTop;
   CGFloat pillW = (CGFloat)gConf.dockWidth - (CGFloat)gConf.dockBgTop - (CGFloat)gConf.dockBgBottom;
   CGFloat pillY = (CGFloat)gConf.dockBgRight;
@@ -821,17 +847,6 @@ static void compactDockListFrame(id rootFolderView, CGSize rootSize) {
 
   CGRect pillInRoot = CGRectMake(pillX, pillY, pillW, pillH);
   CGRect pillInSup = [dlv.superview convertRect:pillInRoot fromView:rfv];
-  if (bg && bg.window && MIN(bg.bounds.size.width, bg.bounds.size.height) > 30.0) {
-    CGRect bgInSup = [dlv.superview convertRect:bg.bounds fromView:bg];
-    CGPoint bgMid = CGPointMake(CGRectGetMidX(bgInSup), CGRectGetMidY(bgInSup));
-    // Match dlv's long/short axis to bgInSup's orientation (dockView is rotated 90 deg: 397x68).
-    BOOL bgHoriz = (bgInSup.size.width >= bgInSup.size.height);
-    CGFloat longDim = MAX(pillInSup.size.width, pillInSup.size.height);
-    CGFloat shortDim = MIN(pillInSup.size.width, pillInSup.size.height);
-    CGFloat dlW = bgHoriz ? longDim : shortDim;
-    CGFloat dlH = bgHoriz ? shortDim : longDim;
-    pillInSup = CGRectMake(bgMid.x - dlW * 0.5, bgMid.y - dlH * 0.5, dlW, dlH);
-  }
   if (pillInSup.size.width > 20.0 && pillInSup.size.height > 20.0) {
     if (fabs(dlv.frame.origin.x - pillInSup.origin.x) > 0.5 ||
         fabs(dlv.frame.origin.y - pillInSup.origin.y) > 0.5 ||
@@ -1194,6 +1209,8 @@ __attribute__((constructor)) static void installDuoLayout(void) {
       "setContentOffset:", (IMP)hookedIconScrollSetContentOffset, &gOrigIconScrollSetContentOffset, NULL);
   hookMethodSafe(objc_lookUpClass("SBDockView"),
       "layoutSubviews", (IMP)hookedDockViewLayoutSubviews, &gOrigDockViewLayoutSubviews, NULL);
+  hookMethodSafe(objc_lookUpClass("SBSearchBackdropView"),
+      "layoutSubviews", (IMP)hookedBackdropLayoutSubviews, &gOrigBackdropLayoutSubviews, NULL);
   hookMethodSafe(objc_lookUpClass("SBDockIconListView"),
       "layoutSubviews", (IMP)hookedDockListLayoutSubviews, &gOrigDockListLayoutSubviews, NULL);
   hookMethodSafe(objc_lookUpClass("SBHLibrarySearchController"),
