@@ -645,23 +645,16 @@ static void compactDockListFrame(id rootFolderView, CGSize rootSize) {
     }
   }
 
-  // Track the dock background view's live geometry so dock icons move together with the pill
-  // when SpringBoard slides the dock partially off-screen (e.g. on the App Library page).
-  // Note: dockView may be rotated 90 degrees so bg.bounds can be ~397x68 (landscape) or 68x397.
-  CGRect pillInSup = CGRectZero;
-  CGFloat bgMin = bg ? MIN(bg.bounds.size.width, bg.bounds.size.height) : 0.0;
-  CGFloat bgMax = bg ? MAX(bg.bounds.size.width, bg.bounds.size.height) : 0.0;
-  if (bg && bg.window && bgMin > 30.0 && bgMax > 150.0) {
-    pillInSup = [dlv.superview convertRect:bg.bounds fromView:bg];
-  } else {
-    CGFloat pillX = rootSize.width - (CGFloat)gConf.dockWidth + (CGFloat)gConf.dockBgTop;
-    CGFloat pillW = (CGFloat)gConf.dockWidth - (CGFloat)gConf.dockBgTop - (CGFloat)gConf.dockBgBottom;
-    CGFloat pillY = (CGFloat)gConf.dockBgRight;
-    CGFloat pillH = rootSize.height - (CGFloat)gConf.dockBgRight - (CGFloat)gConf.dockBgLeft;
-    if (pillW < 40.0 || pillH < 180.0) return;
-    CGRect pillInRoot = CGRectMake(pillX, pillY, pillW, pillH);
-    pillInSup = [dlv.superview convertRect:pillInRoot fromView:rfv];
-  }
+  // Compute the visible pill frame in root coordinates (68x272pt) rather than bg.bounds (~397x68pt),
+  // otherwise arrangeDockIconsInView spreads the 4 icons across 397pt and pushes the last 2 off-pill.
+  CGFloat pillX = rootSize.width - (CGFloat)gConf.dockWidth + (CGFloat)gConf.dockBgTop;
+  CGFloat pillW = (CGFloat)gConf.dockWidth - (CGFloat)gConf.dockBgTop - (CGFloat)gConf.dockBgBottom;
+  CGFloat pillY = (CGFloat)gConf.dockBgRight;
+  CGFloat pillH = rootSize.height - (CGFloat)gConf.dockBgRight - (CGFloat)gConf.dockBgLeft;
+  if (pillW < 40.0 || pillH < 180.0) return;
+
+  CGRect pillInRoot = CGRectMake(pillX, pillY, pillW, pillH);
+  CGRect pillInSup = [dlv.superview convertRect:pillInRoot fromView:rfv];
   if (pillInSup.size.width > 20.0 && pillInSup.size.height > 20.0) {
     if (fabs(dlv.frame.origin.x - pillInSup.origin.x) > 0.5 ||
         fabs(dlv.frame.origin.y - pillInSup.origin.y) > 0.5 ||
