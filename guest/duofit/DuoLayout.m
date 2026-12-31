@@ -606,37 +606,6 @@ static void hookedIconScrollSetContentOffset(id self, SEL _cmd, CGPoint offset) 
   }
 }
 
-static void expandWindowBackdrops(UIView *root, UIWindow *win, CGSize winSize, int depth, BOOL shouldLog) {
-  if (!root || !win || depth > 9) return;
-  for (UIView *sub in root.subviews) {
-    if (!sub.hidden && sub.alpha > 0.01) {
-      CGRect inWin = [win convertRect:sub.bounds fromView:sub];
-      NSString *clsName = NSStringFromClass([sub class]);
-      BOOL isBackdrop = ([clsName rangeOfString:@"Material"].location != NSNotFound ||
-                         [clsName rangeOfString:@"Backdrop"].location != NSNotFound ||
-                         [clsName rangeOfString:@"VisualEffect"].location != NSNotFound ||
-                         [clsName rangeOfString:@"Library"].location != NSNotFound ||
-                         [clsName rangeOfString:@"Overlay"].location != NSNotFound);
-      if (shouldLog && inWin.size.height >= winSize.height - 20.0 && inWin.size.width >= 300.0) {
-        duoLog([NSString stringWithFormat:@"  -> [appLib d=%d] %@ sup=%@ inWin=(%.1f,%.1f,%.1f,%.1f) a=%.2f",
-            depth, clsName, NSStringFromClass([root class]),
-            inWin.origin.x, inWin.origin.y, inWin.size.width, inWin.size.height, sub.alpha]);
-      }
-      CGFloat rightEdge = CGRectGetMaxX(inWin);
-      if (isBackdrop && ![sub isKindOfClass:[UIScrollView class]] &&
-          inWin.size.height >= winSize.height - 20.0 &&
-          inWin.size.width >= winSize.width - 140.0 &&
-          rightEdge >= winSize.width - 140.0 && rightEdge < winSize.width + 10.0) {
-        CGFloat deficit = (winSize.width + 20.0) - rightEdge;
-        CGRect b = sub.bounds;
-        sub.bounds = CGRectMake(b.origin.x, b.origin.y, b.size.width + deficit, b.size.height);
-        sub.center = CGPointMake(sub.center.x + deficit * 0.5, sub.center.y);
-      }
-    }
-    expandWindowBackdrops(sub, win, winSize, depth + 1, shouldLog);
-  }
-}
-
 static void syncAppLibraryDockAndBackdrop(id folderView, UIScrollView *sv) {
   UIWindow *win = sv.window;
   if (!win || win.bounds.size.width <= win.bounds.size.height || win.bounds.size.width < 700.0) return;
@@ -664,15 +633,20 @@ static void syncAppLibraryDockAndBackdrop(id folderView, UIScrollView *sv) {
     }
   }
 
-  if (progress > 0.5) {
-    static BOOL loggedTree = NO;
-    BOOL doLog = (!loggedTree && progress >= 0.99);
-    if (doLog) {
-      loggedTree = YES;
-      duoLog([NSString stringWithFormat:@"  -> [appLib tree] win=%.0fx%.0f maxX=%.1f offX=%.1f",
-          win.bounds.size.width, win.bounds.size.height, maxX, sv.bounds.origin.x]);
+  if (progress > 0.5 && !gLibSearchActive) {
+    Class iconScrollCls = objc_lookUpClass("SBIconScrollView");
+    for (UIView *sub in sv.subviews) {
+      if (iconScrollCls && [NSStringFromClass([sub class]) isEqualToString:@"SBSearchBackdropView"]) {
+        CGRect inWin = [win convertRect:sub.bounds fromView:sub];
+        CGFloat rightEdge = CGRectGetMaxX(inWin);
+        if (rightEdge >= win.bounds.size.width - 140.0 && rightEdge < win.bounds.size.width - 1.0) {
+          CGFloat deficit = (win.bounds.size.width + 24.0) - rightEdge;
+          CGRect b = sub.bounds;
+          sub.bounds = CGRectMake(b.origin.x, b.origin.y, b.size.width + deficit, b.size.height);
+          sub.center = CGPointMake(sub.center.x + deficit * 0.5, sub.center.y);
+        }
+      }
     }
-    expandWindowBackdrops(win, win, win.bounds.size, 0, doLog);
   }
 }
 
@@ -727,10 +701,15 @@ static void hookedBackdropLayoutSubviews(id self, SEL _cmd) {
   if (gOrigBackdropLayoutSubviews) {
     ((void (*)(id, SEL))gOrigBackdropLayoutSubviews)(self, _cmd);
   }
+  if (gLibSearchActive) return;
   UIView *v = (UIView *)self;
   UIWindow *win = v.window;
   if (!win || win.bounds.size.width <= win.bounds.size.height || win.bounds.size.width < 700.0) return;
   if (!innerIsShorterThanNative(NULL, NULL)) return;
+  // Only widen the App Library page backdrop inside SBIconScrollView; never touch the
+  // active-search backdrop inside SBFTouchPassThroughView (which dismisses keyboard on change).
+  Class iconScrollCls = objc_lookUpClass("SBIconScrollView");
+  if (!iconScrollCls || ![v.superview isKindOfClass:iconScrollCls]) return;
   CGRect inWin = [win convertRect:v.bounds fromView:v];
   CGFloat rightEdge = CGRectGetMaxX(inWin);
   CGFloat winW = win.bounds.size.width;
@@ -741,7 +720,8 @@ static void hookedBackdropLayoutSubviews(id self, SEL _cmd) {
     v.bounds = CGRectMake(b.origin.x, b.origin.y, b.size.width + deficit, b.size.height);
     v.center = CGPointMake(v.center.x + deficit * 0.5, v.center.y);
     for (UIView *sub in v.subviews) {
-      if (sub.bounds.size.height >= b.size.height - 10.0) {
+      if (sub.bounds.size.height >= b.size.height - 10.0 &&
+          fabs(sub.frame.size.width - v.bounds.size.width) > 1.0) {
         sub.frame = v.bounds;
       }
     }
