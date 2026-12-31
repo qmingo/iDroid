@@ -494,41 +494,6 @@ static void hookedSearchBarSetFrame(id self, SEL _cmd, CGRect f) {
   }
 }
 
-static void lockNestedVerticalScrollViews(UIView *root, int depth) {
-  if (!root || depth > 5) return;
-  for (UIView *sub in root.subviews) {
-    if ([sub isKindOfClass:[UIScrollView class]]) {
-      UIScrollView *sv = (UIScrollView *)sub;
-      if (!sv.pagingEnabled && sv.bounds.size.height > 200.0) {
-        if (!sv.directionalLockEnabled) sv.directionalLockEnabled = YES;
-        if (sv.alwaysBounceHorizontal) sv.alwaysBounceHorizontal = NO;
-        CGFloat bw = sv.bounds.size.width;
-        if (bw > 100.0 && sv.contentSize.width > bw + 0.5 && sv.contentSize.width < bw + 120.0) {
-          sv.contentSize = CGSizeMake(bw, sv.contentSize.height);
-        }
-      }
-    }
-    lockNestedVerticalScrollViews(sub, depth + 1);
-  }
-}
-
-static void expandLibraryBackdropToWindow(UIView *v, CGSize winSize) {
-  if (!v || winSize.width < 700.0) return;
-  UIView *cur = v;
-  for (int up = 0; up < 3 && cur; ++up, cur = cur.superview) {
-    for (UIView *sub in cur.subviews) {
-      if ([sub isKindOfClass:[UIScrollView class]]) continue;
-      CGRect f = sub.frame;
-      if (f.size.height >= winSize.height - 12.0 &&
-          f.size.width >= winSize.width - 120.0 &&
-          f.size.width < winSize.width - 2.0 &&
-          fabs(f.origin.x) <= 4.0) {
-        sub.frame = CGRectMake(f.origin.x, f.origin.y, winSize.width - f.origin.x, f.size.height);
-      }
-    }
-  }
-}
-
 static void hookedLibSearchViewDidLayoutSubviews(id self, SEL _cmd) {
   if (gOrigLibSearchLayout) {
     ((void (*)(id, SEL))gOrigLibSearchLayout)(self, _cmd);
@@ -538,7 +503,7 @@ static void hookedLibSearchViewDidLayoutSubviews(id self, SEL _cmd) {
   UIWindow *win = v.window;
   if (!win || win.bounds.size.width <= win.bounds.size.height || win.bounds.size.width < 700.0) return;
   if (!innerIsShorterThanNative(NULL, NULL)) return;
-  // Do not touch constraints/scrollViews while search is active, otherwise SpringBoard
+  // Do not touch constraints while search is active, otherwise SpringBoard
   // dismisses the keyboard and resigns first responder immediately.
   SEL activeSel = sel_registerName("isActive");
   BOOL isAct = ([self respondsToSelector:activeSel] &&
@@ -546,8 +511,6 @@ static void hookedLibSearchViewDidLayoutSubviews(id self, SEL _cmd) {
   if (!isAct) isAct = viewHasFirstResponder(v);
   gLibSearchActive = isAct;
   if (isAct) return;
-  lockNestedVerticalScrollViews(v, 0);
-  expandLibraryBackdropToWindow(v, win.bounds.size);
   SEL sbSel = sel_registerName("searchBar");
   if (![self respondsToSelector:sbSel]) return;
   UIView *sb = ((id (*)(id, SEL))objc_msgSend)(self, sbSel);
@@ -932,8 +895,6 @@ static void hookedRootLayoutSubviews(id self, SEL _cmd) {
   }
 
   unclipIconListViews(self);
-  if (!sv.directionalLockEnabled) sv.directionalLockEnabled = YES;
-  if (!gLibSearchActive) lockNestedVerticalScrollViews(sv, 0);
   compactDockListFrame(self, b.size);
   centerPageControl(self, b.size);
 
