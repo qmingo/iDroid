@@ -738,13 +738,34 @@ static void hookedDockViewLayoutSubviews(id self, SEL _cmd) {
   if (!win || !innerIsShorterThanNative(NULL, NULL)) return;
   CGFloat ww = win.bounds.size.width;
   CGFloat wh = win.bounds.size.height;
-  // Inner-screen portrait (669x778): run AFTER SBDockView finishes its own layout so our
-  // compact native-Duo pill (313x76pt) is not overwritten back to ~400x68pt.
-  if (!(wh > ww && ww >= 600.0 && gConf.pdockBgLeft > 50.0)) return;
   SEL bgSel = sel_registerName("backgroundView");
   SEL dlSel = sel_registerName("dockListView");
   UIView *bg = [dv respondsToSelector:bgSel] ? ((id (*)(id, SEL))objc_msgSend)(dv, bgSel) : nil;
   UIView *dlv = [dv respondsToSelector:dlSel] ? ((id (*)(id, SEL))objc_msgSend)(dv, dlSel) : nil;
+
+  // Inner-screen landscape (778x669): enforce the exact 68x272pt pill frame AFTER SBDockView
+  // lays itself out, so all 4 icons appear centered immediately on boot without needing a swipe.
+  if (ww > wh && ww >= 700.0) {
+    if ([dlv isKindOfClass:[UIView class]] && dlv.superview) {
+      CGFloat pillX = ww - (CGFloat)gConf.dockWidth + (CGFloat)gConf.dockBgTop;
+      CGFloat pillW = (CGFloat)gConf.dockWidth - (CGFloat)gConf.dockBgTop - (CGFloat)gConf.dockBgBottom;
+      CGFloat pillY = (CGFloat)gConf.dockBgRight;
+      CGFloat pillH = wh - (CGFloat)gConf.dockBgRight - (CGFloat)gConf.dockBgLeft;
+      if (pillW >= 40.0 && pillH >= 180.0) {
+        CGRect pillInWin = CGRectMake(pillX, pillY, pillW, pillH);
+        CGRect pillInSup = [dlv.superview convertRect:pillInWin fromView:win];
+        if (pillInSup.size.width > 20.0 && pillInSup.size.height > 20.0) {
+          dlv.frame = pillInSup;
+          arrangeDockIconsInView(dlv);
+        }
+      }
+    }
+    return;
+  }
+
+  // Inner-screen portrait (669x778): run AFTER SBDockView finishes its own layout so our
+  // compact native-Duo pill (313x76pt) is not overwritten back to ~400x68pt.
+  if (!(wh > ww && ww >= 600.0 && gConf.pdockBgLeft > 50.0)) return;
   CGFloat targetW = ww - 2.0 * (CGFloat)gConf.pdockBgLeft;
   CGFloat targetH = 76.0;
   if (targetW < 240.0 || targetW > 380.0 || ![bg isKindOfClass:[UIView class]]) return;
