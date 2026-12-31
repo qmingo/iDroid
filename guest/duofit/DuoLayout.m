@@ -34,6 +34,7 @@ typedef struct {
   double ltop, lleft, lbottom, lright;
   double ttop, tleft, tbottom, tright;
   double ptop, pleft, pbottom, pright;
+  double pdockBgLeft, pdockBgBottom;
   int dockCols;
   int dockRows;
   double dockTop, dockLeft, dockBottom, dockRight;
@@ -58,10 +59,12 @@ static DuoLayoutConf gConf = {
   .tleft = 26.0,
   .tbottom = 132.0,
   .tright = 26.0,
-  .ptop = 120.0,
-  .pleft = 75.0,
-  .pbottom = 235.0,
-  .pright = 120.0,
+  .ptop = 135.0,
+  .pleft = 148.0,
+  .pbottom = 260.0,
+  .pright = 148.0,
+  .pdockBgLeft = 178.0,
+  .pdockBgBottom = 8.0,
   .dockCols = 1,
   .dockRows = 4,
   .dockTop = 10.0,
@@ -133,6 +136,8 @@ static void loadConf(void) {
     else if (strcmp(key, "pleft") == 0) gConf.pleft = val;
     else if (strcmp(key, "pbottom") == 0) gConf.pbottom = val;
     else if (strcmp(key, "pright") == 0) gConf.pright = val;
+    else if (strcmp(key, "pdock_bg_left") == 0) gConf.pdockBgLeft = val;
+    else if (strcmp(key, "pdock_bg_bottom") == 0) gConf.pdockBgBottom = val;
     else if (strcmp(key, "dock_cols") == 0) gConf.dockCols = (int)val;
     else if (strcmp(key, "dock_rows") == 0) gConf.dockRows = (int)val;
     else if (strcmp(key, "dock_top") == 0) gConf.dockTop = val;
@@ -793,6 +798,38 @@ static void adjustRootVisualConfig(id cfg, NSString *tag) {
       duoLog([NSString stringWithFormat:@"  -> %@.rv lDockList (%.1f,%.1f,%.1f,%.1f) -> (%.1f,%.1f,%.1f,%.1f)",
           tag, orig.top, orig.left, orig.bottom, orig.right,
           adj.top, adj.left, adj.bottom, adj.right]);
+    }
+  }
+
+  // Portrait inner-screen dock: match native Duo compact width (~313pt on 669pt screen) and fuller height (~76pt).
+  if (gConf.pdockBgLeft > 50.0) {
+    SEL getPBg = sel_registerName("dockBackgroundViewInsets");
+    SEL setPBg = sel_registerName("setDockBackgroundViewInsets:");
+    if ([rv respondsToSelector:getPBg] && [rv respondsToSelector:setPBg]) {
+      Method gm = class_getInstanceMethod(object_getClass(rv), getPBg);
+      const char *enc = gm ? method_getTypeEncoding(gm) : NULL;
+      if (enc && strstr(enc, "dddd")) {
+        UIEdgeInsets orig = callGetInsets(rv, getPBg);
+        UIEdgeInsets adj = UIEdgeInsetsMake(0.0, gConf.pdockBgLeft, gConf.pdockBgBottom, gConf.pdockBgLeft);
+        callSetInsets(rv, setPBg, adj);
+        duoLog([NSString stringWithFormat:@"  -> %@.rv pDockBg (%.1f,%.1f,%.1f,%.1f) -> (%.1f,%.1f,%.1f,%.1f)",
+            tag, orig.top, orig.left, orig.bottom, orig.right,
+            adj.top, adj.left, adj.bottom, adj.right]);
+      }
+    }
+    SEL getPLs = sel_registerName("dockListViewInsets");
+    SEL setPLs = sel_registerName("setDockListViewInsets:");
+    if ([rv respondsToSelector:getPLs] && [rv respondsToSelector:setPLs]) {
+      Method gm = class_getInstanceMethod(object_getClass(rv), getPLs);
+      const char *enc = gm ? method_getTypeEncoding(gm) : NULL;
+      if (enc && strstr(enc, "dddd")) {
+        UIEdgeInsets orig = callGetInsets(rv, getPLs);
+        UIEdgeInsets adj = UIEdgeInsetsMake(0.0, gConf.pdockBgLeft + 8.0, gConf.pdockBgBottom, gConf.pdockBgLeft + 8.0);
+        callSetInsets(rv, setPLs, adj);
+        duoLog([NSString stringWithFormat:@"  -> %@.rv pDockList (%.1f,%.1f,%.1f,%.1f) -> (%.1f,%.1f,%.1f,%.1f)",
+            tag, orig.top, orig.left, orig.bottom, orig.right,
+            adj.top, adj.left, adj.bottom, adj.right]);
+      }
     }
   }
 }
