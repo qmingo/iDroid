@@ -46,14 +46,14 @@ typedef struct {
 } DuoLayoutConf;
 
 static DuoLayoutConf gConf = {
-  .iconScale = 0.82,
+  .iconScale = 0.86,
   .widgetScale = 0.82,
   .smallWScale = 0.97,
-  .dockScale = 0.78,
+  .dockScale = 0.80,
   .ltop = 78.0,
-  .lleft = 44.0,
+  .lleft = 60.0,
   .lbottom = 86.0,
-  .lright = 16.0,
+  .lright = -24.0,
   .ttop = 78.0,
   .tleft = 26.0,
   .tbottom = 86.0,
@@ -330,8 +330,8 @@ static void centerPageControl(id folderView, CGSize rootSize) {
 }
 
 static CGFloat targetSearchBarWidth(void) {
-  CGFloat w = floor(334.0 * gConf.widgetScale);
-  return (w >= 220.0 && w <= 320.0) ? w : 260.0;
+  CGFloat w = floor(316.0 * gConf.widgetScale);
+  return (w >= 210.0 && w <= 310.0) ? w : 259.0;
 }
 
 // Equivalent to upstream #4460 (fullScreenApps in tools/fwprep/cache.go) for iPhone Duo:
@@ -566,14 +566,51 @@ static void compactDockListFrame(id rootFolderView, CGSize rootSize) {
   if (![dlv isKindOfClass:[UIView class]] || !dlv.superview) return;
 
   UIView *rfv = (UIView *)rootFolderView;
-  CGFloat pillX = rootSize.width - (CGFloat)gConf.dockWidth + (CGFloat)gConf.dockBgTop;
-  CGFloat pillW = (CGFloat)gConf.dockWidth - (CGFloat)gConf.dockBgTop - (CGFloat)gConf.dockBgBottom;
-  CGFloat pillY = (CGFloat)gConf.dockBgRight;
-  CGFloat pillH = rootSize.height - (CGFloat)gConf.dockBgRight - (CGFloat)gConf.dockBgLeft;
-  if (pillW < 40.0 || pillH < 180.0) return;
+  UIView *bg = nil;
+  SEL dvSel = sel_registerName("dockView");
+  if ([rootFolderView respondsToSelector:dvSel]) {
+    UIView *dv = ((id (*)(id, SEL))objc_msgSend)(rootFolderView, dvSel);
+    SEL bgSel = sel_registerName("backgroundView");
+    if ([dv isKindOfClass:[UIView class]] && [dv respondsToSelector:bgSel]) {
+      UIView *cand = ((id (*)(id, SEL))objc_msgSend)(dv, bgSel);
+      if ([cand isKindOfClass:[UIView class]]) bg = cand;
+    }
+  }
 
-  CGRect pillInRoot = CGRectMake(pillX, pillY, pillW, pillH);
-  CGRect pillInSup = [dlv.superview convertRect:pillInRoot fromView:rfv];
+  // Enforce capsule corner radius on the dock background view (native Duo uses a full pill).
+  if (bg && gConf.dockRadius > 1.0) {
+    CGFloat maxR = MIN(bg.bounds.size.width, bg.bounds.size.height) * 0.5;
+    CGFloat targetR = maxR > 1.0 ? MIN((CGFloat)gConf.dockRadius, maxR) : (CGFloat)gConf.dockRadius;
+    SEL setCR = sel_registerName("_setContinuousCornerRadius:");
+    if ([bg respondsToSelector:setCR]) {
+      ((void (*)(id, SEL, CGFloat))objc_msgSend)(bg, setCR, targetR);
+    } else {
+      bg.layer.cornerRadius = targetR;
+      bg.layer.cornerCurve = kCACornerCurveContinuous;
+    }
+    if (!bg.clipsToBounds) bg.clipsToBounds = YES;
+    static BOOL loggedBg = NO;
+    if (!loggedBg && bg.bounds.size.width > 10.0) {
+      loggedBg = YES;
+      duoLog([NSString stringWithFormat:@"  -> dockBg %@ bounds=%.1fx%.1f r=%.1f",
+          NSStringFromClass([bg class]), bg.bounds.size.width, bg.bounds.size.height, targetR]);
+    }
+  }
+
+  // Track the dock background view's live geometry so dock icons move together with the pill
+  // when SpringBoard slides the dock partially off-screen (e.g. on the App Library page).
+  CGRect pillInSup = CGRectZero;
+  if (bg && bg.window && bg.bounds.size.width > 30.0 && bg.bounds.size.height > 150.0) {
+    pillInSup = [dlv.superview convertRect:bg.bounds fromView:bg];
+  } else {
+    CGFloat pillX = rootSize.width - (CGFloat)gConf.dockWidth + (CGFloat)gConf.dockBgTop;
+    CGFloat pillW = (CGFloat)gConf.dockWidth - (CGFloat)gConf.dockBgTop - (CGFloat)gConf.dockBgBottom;
+    CGFloat pillY = (CGFloat)gConf.dockBgRight;
+    CGFloat pillH = rootSize.height - (CGFloat)gConf.dockBgRight - (CGFloat)gConf.dockBgLeft;
+    if (pillW < 40.0 || pillH < 180.0) return;
+    CGRect pillInRoot = CGRectMake(pillX, pillY, pillW, pillH);
+    pillInSup = [dlv.superview convertRect:pillInRoot fromView:rfv];
+  }
   if (pillInSup.size.width > 20.0 && pillInSup.size.height > 20.0) {
     if (fabs(dlv.frame.origin.x - pillInSup.origin.x) > 0.5 ||
         fabs(dlv.frame.origin.y - pillInSup.origin.y) > 0.5 ||
@@ -584,36 +621,6 @@ static void compactDockListFrame(id rootFolderView, CGSize rootSize) {
   }
 
   NSUInteger n = arrangeDockIconsInView(dlv);
-
-  // Enforce capsule corner radius on the dock background view (native Duo uses a full pill).
-  if (gConf.dockRadius > 1.0) {
-    SEL dvSel = sel_registerName("dockView");
-    if ([rootFolderView respondsToSelector:dvSel]) {
-      UIView *dv = ((id (*)(id, SEL))objc_msgSend)(rootFolderView, dvSel);
-      SEL bgSel = sel_registerName("backgroundView");
-      if ([dv isKindOfClass:[UIView class]] && [dv respondsToSelector:bgSel]) {
-        UIView *bg = ((id (*)(id, SEL))objc_msgSend)(dv, bgSel);
-        if ([bg isKindOfClass:[UIView class]]) {
-          CGFloat maxR = MIN(bg.bounds.size.width, bg.bounds.size.height) * 0.5;
-          CGFloat targetR = maxR > 1.0 ? MIN((CGFloat)gConf.dockRadius, maxR) : (CGFloat)gConf.dockRadius;
-          SEL setCR = sel_registerName("_setContinuousCornerRadius:");
-          if ([bg respondsToSelector:setCR]) {
-            ((void (*)(id, SEL, CGFloat))objc_msgSend)(bg, setCR, targetR);
-          } else {
-            bg.layer.cornerRadius = targetR;
-            bg.layer.cornerCurve = kCACornerCurveContinuous;
-          }
-          if (!bg.clipsToBounds) bg.clipsToBounds = YES;
-          static BOOL loggedBg = NO;
-          if (!loggedBg && bg.bounds.size.width > 10.0) {
-            loggedBg = YES;
-            duoLog([NSString stringWithFormat:@"  -> dockBg %@ bounds=%.1fx%.1f r=%.1f",
-                NSStringFromClass([bg class]), bg.bounds.size.width, bg.bounds.size.height, targetR]);
-          }
-        }
-      }
-    }
-  }
 
   static BOOL loggedDL = NO;
   if (!loggedDL && n > 0) {
@@ -741,6 +748,37 @@ static void adjustRootVisualConfig(id cfg, NSString *tag) {
       duoLog([NSString stringWithFormat:@"  -> %@.rv lDockList (%.1f,%.1f,%.1f,%.1f) -> (%.1f,%.1f,%.1f,%.1f)",
           tag, orig.top, orig.left, orig.bottom, orig.right,
           adj.top, adj.left, adj.bottom, adj.right]);
+    }
+  }
+
+  // Scale the 3x3 mini-icon grid inside folder icons proportionally with iconScale so mini-icons
+  // keep native padding inside the scaled folder frame.
+  SEL fvSel = sel_registerName("folderIconVisualConfiguration");
+  if (gConf.iconScale > 0.4 && gConf.iconScale < 1.2 && [cfg respondsToSelector:fvSel]) {
+    id fv = ((id (*)(id, SEL))objc_msgSend)(cfg, fvSel);
+    if (fv) {
+      const char *pairs[2][2] = {
+        {"gridCellSize", "setGridCellSize:"},
+        {"gridCellSpacing", "setGridCellSpacing:"},
+      };
+      for (int i = 0; i < 2; ++i) {
+        SEL gs = sel_registerName(pairs[i][0]);
+        SEL ss = sel_registerName(pairs[i][1]);
+        if ([fv respondsToSelector:gs] && [fv respondsToSelector:ss]) {
+          Method gm = class_getInstanceMethod(object_getClass(fv), gs);
+          const char *enc = gm ? method_getTypeEncoding(gm) : NULL;
+          if (enc && strstr(enc, "dd")) {
+            CGSize orig = ((CGSize (*)(id, SEL))objc_msgSend)(fv, gs);
+            if (orig.width > 0 && orig.height > 0) {
+              CGSize adj = CGSizeMake(floor(orig.width * gConf.iconScale * 2.0) * 0.5,
+                                      floor(orig.height * gConf.iconScale * 2.0) * 0.5);
+              ((void (*)(id, SEL, CGSize))objc_msgSend)(fv, ss, adj);
+              duoLog([NSString stringWithFormat:@"  -> %@.fv %s %.1fx%.1f -> %.1fx%.1f",
+                  tag, pairs[i][0], orig.width, orig.height, adj.width, adj.height]);
+            }
+          }
+        }
+      }
     }
   }
 }
