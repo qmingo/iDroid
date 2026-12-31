@@ -29,6 +29,7 @@ typedef struct {
 typedef struct {
   double iconScale;
   double widgetScale;
+  double smallWScale;
   double dockScale;
   double ltop, lleft, lbottom, lright;
   double ttop, tleft, tbottom, tright;
@@ -40,21 +41,23 @@ typedef struct {
   double dockBgTop, dockBgLeft, dockBgBottom, dockBgRight;
   double dockListTop, dockListLeft, dockListBottom, dockListRight;
   double dockListH;
+  double dockRadius;
   double clipRight;
 } DuoLayoutConf;
 
 static DuoLayoutConf gConf = {
-  .iconScale = 0.78,
-  .widgetScale = 0.78,
-  .dockScale = 0.74,
-  .ltop = 48.0,
-  .lleft = 48.0,
-  .lbottom = 66.0,
+  .iconScale = 0.82,
+  .widgetScale = 0.82,
+  .smallWScale = 0.97,
+  .dockScale = 0.78,
+  .ltop = 78.0,
+  .lleft = 44.0,
+  .lbottom = 86.0,
   .lright = 16.0,
-  .ttop = 48.0,
-  .tleft = 32.0,
-  .tbottom = 66.0,
-  .tright = 32.0,
+  .ttop = 78.0,
+  .tleft = 26.0,
+  .tbottom = 86.0,
+  .tright = 26.0,
   .ptop = 120.0,
   .pleft = 75.0,
   .pbottom = 235.0,
@@ -65,17 +68,18 @@ static DuoLayoutConf gConf = {
   .dockLeft = 8.0,
   .dockBottom = 10.0,
   .dockRight = 8.0,
-  .dockWidth = 76.0,
-  .dockBgTop = 6.0,
-  .dockBgLeft = 154.0,
-  .dockBgBottom = 12.0,
-  .dockBgRight = 225.0,
+  .dockWidth = 84.0,
+  .dockBgTop = 0.0,
+  .dockBgLeft = 152.0,
+  .dockBgBottom = 16.0,
+  .dockBgRight = 245.0,
   .dockListTop = 0.0,
   .dockListLeft = 0.0,
-  .dockListBottom = 12.0,
+  .dockListBottom = 16.0,
   .dockListRight = 0.0,
-  .dockListH = 260.0,
-  .clipRight = 82.0,
+  .dockListH = 272.0,
+  .dockRadius = 34.0,
+  .clipRight = 90.0,
 };
 
 static IMP gOrigLayoutForLocation = NULL;
@@ -115,6 +119,7 @@ static void loadConf(void) {
     if (sscanf(line, " %63[^= \t] = %lf", key, &val) != 2) continue;
     if (strcmp(key, "icon_scale") == 0) gConf.iconScale = val;
     else if (strcmp(key, "widget_scale") == 0) gConf.widgetScale = val;
+    else if (strcmp(key, "small_w_scale") == 0) gConf.smallWScale = val;
     else if (strcmp(key, "dock_scale") == 0) gConf.dockScale = val;
     else if (strcmp(key, "ltop") == 0) gConf.ltop = val;
     else if (strcmp(key, "lleft") == 0) gConf.lleft = val;
@@ -144,6 +149,7 @@ static void loadConf(void) {
     else if (strcmp(key, "dock_list_bottom") == 0) gConf.dockListBottom = val;
     else if (strcmp(key, "dock_list_right") == 0) gConf.dockListRight = val;
     else if (strcmp(key, "dock_list_h") == 0) gConf.dockListH = val;
+    else if (strcmp(key, "dock_radius") == 0) gConf.dockRadius = val;
     else if (strcmp(key, "clip_right") == 0) gConf.clipRight = val;
   }
   fclose(fp);
@@ -230,19 +236,21 @@ static DuoIconImageInfo maybeScaleWidgetInfo(id layout, id gsc, DuoIconImageInfo
   // Regular app icons are <= 72pt; widgets (2x2, 4x2, 4x4, ...) are > 90pt.
   if (info.size.width <= 90.0 || info.size.height <= 90.0) return info;
 
-  double factor = gConf.widgetScale;
+  double wFactor = gConf.widgetScale;
+  double hFactor = gConf.widgetScale;
   // TodayView clips the 2-column Small (2x2) row to Medium (4x2)'s width, while the
-  // inter-column gap stays unscaled (~24pt). Trim Small slightly so 2*Small + gap <= Medium.
+  // inter-column gap stays unscaled (~24pt). Trim Small width slightly so 2*Small + gap <= Medium
+  // while keeping Small the exact same height as Medium (matching native Duo).
   if ([gsc isKindOfClass:[NSString class]] &&
       [(NSString *)gsc isEqualToString:@"SBHIconGridSizeClassSmall"] &&
-      info.size.width < 170.0) {
-    factor *= 0.93;
+      info.size.width < 170.0 && gConf.smallWScale > 0.7 && gConf.smallWScale <= 1.0) {
+    wFactor *= gConf.smallWScale;
   }
 
   DuoIconImageInfo next = info;
-  next.size.width = floor(info.size.width * factor);
-  next.size.height = floor(info.size.height * factor);
-  next.continuousCornerRadius = floor(info.continuousCornerRadius * factor);
+  next.size.width = floor(info.size.width * wFactor);
+  next.size.height = floor(info.size.height * hFactor);
+  next.continuousCornerRadius = floor(info.continuousCornerRadius * hFactor);
 
   NSMutableSet *logged = objc_getAssociatedObject(layout, kWidgetLoggedKey);
   if (!logged) {
@@ -576,6 +584,37 @@ static void compactDockListFrame(id rootFolderView, CGSize rootSize) {
   }
 
   NSUInteger n = arrangeDockIconsInView(dlv);
+
+  // Enforce capsule corner radius on the dock background view (native Duo uses a full pill).
+  if (gConf.dockRadius > 1.0) {
+    SEL dvSel = sel_registerName("dockView");
+    if ([rootFolderView respondsToSelector:dvSel]) {
+      UIView *dv = ((id (*)(id, SEL))objc_msgSend)(rootFolderView, dvSel);
+      SEL bgSel = sel_registerName("backgroundView");
+      if ([dv isKindOfClass:[UIView class]] && [dv respondsToSelector:bgSel]) {
+        UIView *bg = ((id (*)(id, SEL))objc_msgSend)(dv, bgSel);
+        if ([bg isKindOfClass:[UIView class]]) {
+          CGFloat maxR = MIN(bg.bounds.size.width, bg.bounds.size.height) * 0.5;
+          CGFloat targetR = maxR > 1.0 ? MIN((CGFloat)gConf.dockRadius, maxR) : (CGFloat)gConf.dockRadius;
+          SEL setCR = sel_registerName("_setContinuousCornerRadius:");
+          if ([bg respondsToSelector:setCR]) {
+            ((void (*)(id, SEL, CGFloat))objc_msgSend)(bg, setCR, targetR);
+          } else {
+            bg.layer.cornerRadius = targetR;
+            bg.layer.cornerCurve = kCACornerCurveContinuous;
+          }
+          if (!bg.clipsToBounds) bg.clipsToBounds = YES;
+          static BOOL loggedBg = NO;
+          if (!loggedBg && bg.bounds.size.width > 10.0) {
+            loggedBg = YES;
+            duoLog([NSString stringWithFormat:@"  -> dockBg %@ bounds=%.1fx%.1f r=%.1f",
+                NSStringFromClass([bg class]), bg.bounds.size.width, bg.bounds.size.height, targetR]);
+          }
+        }
+      }
+    }
+  }
+
   static BOOL loggedDL = NO;
   if (!loggedDL && n > 0) {
     loggedDL = YES;
@@ -664,6 +703,15 @@ static void adjustRootVisualConfig(id cfg, NSString *tag) {
     }
     duoLog([NSString stringWithFormat:@"  -> %@.rv dockViewHeight %.1f -> %.1f",
         tag, origDH, gConf.dockWidth]);
+  }
+
+  SEL getCR = sel_registerName("dockBackgroundViewCornerRadius");
+  SEL setCR = sel_registerName("setDockBackgroundViewCornerRadius:");
+  if (gConf.dockRadius > 1.0 && [rv respondsToSelector:getCR] && [rv respondsToSelector:setCR]) {
+    double origCR = callGetDouble(rv, getCR);
+    callSetDouble(rv, setCR, gConf.dockRadius);
+    duoLog([NSString stringWithFormat:@"  -> %@.rv dockBgRadius %.1f -> %.1f",
+        tag, origCR, gConf.dockRadius]);
   }
 
   SEL getBg = sel_registerName("landscapeDockBackgroundViewInsets");

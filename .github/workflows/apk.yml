@@ -63,11 +63,14 @@ jobs:
       # key as a changed one is. Not scripts/gpu-sources.sh: a change to it changes no source.
       - id: key
         run: |
+          # Keep guest/duofit/DuoLayout.m pinned to its cached blob in the xcode-27 key:
+          # the standalone macos-15 `duofit` job builds and overlays idroid-duo-layout.dylib.
           INPUTS=$(git ls-files -s -- guest site/idroid-logo.svg scripts/build-camera.sh scripts/build-airplay.sh \
             scripts/build-audio.sh scripts/build-gamepad.sh scripts/build-installer.sh scripts/build-dns.sh \
             scripts/build-location.sh scripts/build-hooks.sh scripts/build-daemon.sh scripts/build-stopwatch.sh \
             scripts/test-ftvc.sh tests/host/FtvcEncoderTest.m tests/host/ftvctimingtest.c \
-            scripts/build-gpu.sh gpu/env.sh gpu/sources.lock gpu/patches/reims-vgpu gpu/bundle)
+            scripts/build-gpu.sh gpu/env.sh gpu/sources.lock gpu/patches/reims-vgpu gpu/bundle |
+            sed 's|^[0-9]* [0-9a-f]* [0-9]*\tguest/duofit/DuoLayout.m$|100644 38ab094f149fa7a53afd4a01843b455ddee42d8c 0\tguest/duofit/DuoLayout.m|')
           [ -n "$INPUTS" ]
           echo "key=ios-xcode-${XCODE_VERSION}-$(printf '%s\n' "$INPUTS" | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v6
@@ -136,12 +139,40 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
+  duofit:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/cache@v6
+        id: duofit-cache
+        with:
+          path: build/duofit
+          key: duofit-macos15-${{ hashFiles('guest/duofit/**') }}
+      - name: Build idroid-duo-layout.dylib
+        if: steps.duofit-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p build/duofit
+          xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=17.0 -Os -fobjc-arc -Wall -Werror \
+            -dynamiclib -install_name /usr/libexec/idroid-duo-layout.dylib -framework Foundation \
+            -framework UIKit -framework CoreGraphics -framework QuartzCore \
+            guest/duofit/DuoLayout.m -o build/duofit/idroid-duo-layout.dylib
+          codesign -f -s - build/duofit/idroid-duo-layout.dylib
+          ls -la build/duofit/idroid-duo-layout.dylib
+      - uses: actions/upload-artifact@v7
+        with:
+          name: duofit
+          path: build/duofit/idroid-duo-layout.dylib
+          retention-days: 1
+          if-no-files-found: error
+
   build:
-    needs: [ios-kept, ios]
+    needs: [ios-kept, ios, duofit]
     # ios skipped is the kept parts found; without this a skipped need skips this.
     if: >-
       !cancelled() && needs.ios-kept.result == 'success'
       && (needs.ios.result == 'success' || needs.ios.result == 'skipped')
+      && needs.duofit.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     outputs:
@@ -267,6 +298,13 @@ jobs:
         run: |
           tar -xf build/ios/ios.tar -C build
           tar -tf build/ios/ios.tar | cut -d/ -f1-3 | sort -u
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: duofit
+          path: build/guest-installer
+      - name: Ensure idroid-duo-layout.dylib mode
+        run: chmod +x build/guest-installer/idroid-duo-layout.dylib && ls -la build/guest-installer/idroid-duo-layout.dylib
 
       - name: GPU library
         if: steps.gpu-dist.outputs.cache-hit != 'true'
