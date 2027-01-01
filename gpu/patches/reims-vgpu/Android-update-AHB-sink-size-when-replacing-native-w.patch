@@ -1,0 +1,41 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: qmingo <qmingo@163.com>
+Date: Thu, 1 Jan 2027 11:05:00 +0800
+Subject: [PATCH] Android: update AHB sink size when replacing native window
+
+When gpu-host resizes the display (for example when switching between a
+foldable's cover and inner panels), DisplayOut::replace_reader passes a
+new ANativeWindow of the new dimensions to rvg_android_replace_native_window.
+Under direct AHB presentation, Work::Replace replaced target.native but
+left target.ahb_sink's width and height at the boot panel's dimensions,
+so the rebuilt AhbRing kept allocating buffers of the old size and
+display.c never observed a frame size change.
+
+Sync target.ahb_sink's width/height and GIVEN.pixels from the new
+NativeWindow's pixels before rebuilding the presenter.
+
+Upstream-Status: Pending
+Signed-off-by: qmingo <qmingo@163.com>
+---
+ crates/reims-vgpu-window/src/native/android.rs | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/crates/reims-vgpu-window/src/native/android.rs b/crates/reims-vgpu-window/src/native/android.rs
+--- a/crates/reims-vgpu-window/src/native/android.rs
++++ b/crates/reims-vgpu-window/src/native/android.rs
+@@ -402,7 +402,15 @@ fn run(window: &Window, mut target: AndroidTarget) {
+         if let Work::Replace(next) = work {
+             // The host can delete the old reader once the last producer has gone.
+             drop(presenting);
+             drop(std::mem::replace(&mut target.native, next.native));
++            let (w, h) = target.native.pixels();
++            if w > 0 && h > 0 {
++                GIVEN.lock().pixels = Some((w, h));
++                if let Some(sink) = target.ahb_sink.as_mut() {
++                    sink.width = w;
++                    sink.height = h;
++                }
++            }
+             presenting = Presenting::new(window.port());
+             let _ = next.done.send(());
+             continue;
