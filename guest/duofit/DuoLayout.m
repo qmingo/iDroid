@@ -100,6 +100,7 @@ static IMP gOrigSearchBarSetCenter = NULL;
 static IMP gOrigStatusBarLayoutSubviews = NULL;
 static IMP gOrigClassicModeFromSupportedTypes = NULL;
 static IMP gOrigAppSupportsVerticalBars = NULL;
+static IMP gOrigIconListPointInside = NULL;
 static BOOL gLibSearchActive = NO;
 static __weak UIView *gLastRootDockView = nil;
 static const void *kAdjustedKey = &kAdjustedKey;
@@ -887,6 +888,32 @@ static void compactDockListFrame(id rootFolderView, CGSize rootSize) {
   }
 }
 
+static BOOL hookedIconListPointInside(id self, SEL _cmd, CGPoint pt, UIEvent *event) {
+  BOOL inside = gOrigIconListPointInside
+      ? ((BOOL (*)(id, SEL, CGPoint, UIEvent *))gOrigIconListPointInside)(self, _cmd, pt, event)
+      : NO;
+  if (inside) return YES;
+  if (gConf.lright >= 0.0) return NO;
+  UIView *v = (UIView *)self;
+  static Class dockListCls = Nil;
+  if (!dockListCls) dockListCls = objc_lookUpClass("SBDockIconListView");
+  if (dockListCls && [v isKindOfClass:dockListCls]) return NO;
+  UIWindow *win = v.window;
+  if (!win || !innerIsShorterThanNative(NULL, NULL)) return NO;
+  CGFloat ww = win.bounds.size.width;
+  CGFloat wh = win.bounds.size.height;
+  if (!(ww > wh && ww >= 700.0)) return NO;
+  // Negative landscape right inset (lright = -24) extends the rightmost column past
+  // SBIconListView's 324pt bounds; expand hit-testing rightwards while staying clear
+  // of the vertical Dock on the right edge.
+  CGRect ext = v.bounds;
+  ext.size.width += (CGFloat)(-gConf.lright) + 12.0;
+  if (!CGRectContainsPoint(ext, pt)) return NO;
+  CGPoint inWin = [v convertPoint:pt toView:win];
+  if (inWin.x >= ww - (CGFloat)gConf.dockWidth) return NO;
+  return YES;
+}
+
 static void unclipIconListViews(id folderView) {
   SEL ilvSel = sel_registerName("iconListViews");
   if (![folderView respondsToSelector:ilvSel]) return;
@@ -1229,6 +1256,8 @@ __attribute__((constructor)) static void installDuoLayout(void) {
       "layoutSubviews", (IMP)hookedBackdropLayoutSubviews, &gOrigBackdropLayoutSubviews, NULL);
   hookMethodSafe(objc_lookUpClass("SBDockIconListView"),
       "layoutSubviews", (IMP)hookedDockListLayoutSubviews, &gOrigDockListLayoutSubviews, NULL);
+  hookMethodSafe(objc_lookUpClass("SBIconListView"),
+      "pointInside:withEvent:", (IMP)hookedIconListPointInside, &gOrigIconListPointInside, NULL);
   Class libSearchCls = objc_lookUpClass("SBHLibrarySearchController");
   hookMethodSafe(libSearchCls,
       "viewDidLayoutSubviews", (IMP)hookedLibSearchViewDidLayoutSubviews, &gOrigLibSearchLayout, NULL);
